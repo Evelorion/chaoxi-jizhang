@@ -55,6 +55,8 @@ class AutoCapturePipelineStats {
     required this.parsedTotal,
     required this.unparsedCount,
     required this.droppedTotal,
+    this.needsAmountCount = 0,
+    this.notificationAccessEnabled = false,
   });
 
   final int pendingCount;
@@ -62,6 +64,10 @@ class AutoCapturePipelineStats {
   final int parsedTotal;
   final int unparsedCount;
   final int droppedTotal;
+
+  /// 看着像支付、但没认出金额的通知：不会丢，等你手动补记。
+  final int needsAmountCount;
+  final bool notificationAccessEnabled;
 
   static const empty = AutoCapturePipelineStats(
     pendingCount: 0,
@@ -80,6 +86,9 @@ class AutoCapturePipelineStats {
         droppedTotal:
             ((map['droppedTotal'] as num?)?.toInt() ?? 0) +
             ((map['pendingDroppedTotal'] as num?)?.toInt() ?? 0),
+        needsAmountCount: (map['needsAmountCount'] as num?)?.toInt() ?? 0,
+        notificationAccessEnabled:
+            map['notificationAccessEnabled'] as bool? ?? false,
       );
 }
 
@@ -174,23 +183,31 @@ class _AutoCapturePipelineCardState
     if (pending > 0) {
       return '有 $pending 条在等千问处理，切到后台也会继续整理';
     }
+    if (_stats.needsAmountCount > 0) {
+      return '有 ${_stats.needsAmountCount} 条通知没认出金额，点「通知原文」可以手动补记';
+    }
     if (_pendingReviewCount > 0) {
       return '有 $_pendingReviewCount 条千问没看懂，已记成待确认，改一次分类它就会记住';
     }
     return '队列已清空，新的支付通知会由千问生成账单';
   }
 
-  /// 自动记账走了哪条路：模板 / 商户缓存 / 千问。数字越大说明越省模型。
+  /// 自动记账走了哪条路：AI 现算 / 规则兜底 / AI 纠正了规则。
   String get _pathLine {
     final stats = ref.watch(ledgerControllerProvider).book?.capturePathStats;
     if (stats == null || stats.isEmpty) return '';
     final template = stats['template'] ?? 0;
     final cache = stats['cache'] ?? 0;
     final ai = stats['ai'] ?? 0;
-    final total = template + cache + ai;
+    final rule = stats['rule'] ?? 0;
+    final fixed = stats['ruleFixed'] ?? 0;
+    final total = ai + rule;
     if (total == 0) return '';
-    final saved = ((template + cache) * 100 / total).round();
-    return '已处理 $total 条：不用模型 $saved%（模板 $template · 商户缓存 $cache · 千问 $ai）';
+    final history = template + cache;
+    return '已处理 $total 条：AI 判断 $ai 条'
+        '${fixed > 0 ? ' · 纠正规则 $fixed 条' : ''}'
+        '${rule > 0 ? ' · 规则兜底 $rule 条' : ''}'
+        '${history > 0 ? ' · 参考历史结论 $history 条' : ''}';
   }
 
   /// 学到的东西：哪个 App 的通知来得慢、常见的通知顺序是什么。
@@ -227,6 +244,7 @@ class _AutoCapturePipelineCardState
       '收到支付通知 ${_stats.capturedTotal} 条',
       if (review > 0) '待确认 $review 条',
       '已识别 ${_stats.parsedTotal} 条',
+      if (_stats.needsAmountCount > 0) '缺金额 ${_stats.needsAmountCount} 条',
       if (_stats.unparsedCount > 0) '没认出 ${_stats.unparsedCount} 条',
       if (_stats.droppedTotal > 0) '因积压丢弃 ${_stats.droppedTotal} 条',
     ];
@@ -326,14 +344,15 @@ class _AutoCapturePipelineCardState
 }
 
 /// 通知原文列表：每条通知收到了什么、有没有被识别成账单。
-class RawNotificationsPage extends StatefulWidget {
+class RawNotificationsPage extends ConsumerStatefulWidget {
   const RawNotificationsPage({super.key});
 
   @override
-  State<RawNotificationsPage> createState() => _RawNotificationsPageState();
+  ConsumerState<RawNotificationsPage> createState() =>
+      _RawNotificationsPageState();
 }
 
-class _RawNotificationsPageState extends State<RawNotificationsPage> {
+class _RawNotificationsPageState extends ConsumerState<RawNotificationsPage> {
   static const _bridge = AndroidAutoCaptureBridge();
   List<RawNotificationRecord> _records = const [];
   bool _loading = true;
@@ -381,6 +400,113 @@ class _RawNotificationsPageState extends State<RawNotificationsPage> {
     await _load();
   }
 
+  /// 通知没认出金额时的手动补记：金额、收支、分类由你确认，
+  /// 剩下的标题、来源、原文都从通知里带过来，不用重新打字。
+  Future<void> _manualFill(RawNotificationRecord record) async {
+    final book = ref.read(ledgerControllerProvider).book;
+    if (book == null) return;
+    final amountController = TextEditingController();
+    var type = EntryType.expense;
+    var categoryId = resolveDefaultExpenseCategoryId(book.settings);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('补记这笔通知'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                record.body.isEmpty ? record.title : record.body,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12, color: Color(0xFF7A869C)),
+              ),
+              const SizedBox(height: 12),
+              SegmentedButton<EntryType>(
+                segments: const [
+                  ButtonSegment(value: EntryType.expense, label: Text('支出')),
+                  ButtonSegment(value: EntryType.income, label: Text('收入')),
+                ],
+                selected: {type},
+                onSelectionChanged: (selection) {
+                  setDialogState(() {
+                    type = selection.first;
+                    categoryId = type == EntryType.expense
+                        ? resolveDefaultExpenseCategoryId(book.settings)
+                        : categoriesForType(EntryType.income).first.id;
+                  });
+                },
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: amountController,
+                autofocus: true,
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true,
+                ),
+                decoration: const InputDecoration(labelText: '金额'),
+              ),
+              const SizedBox(height: 10),
+              DropdownButtonFormField<String>(
+                value: categoryId,
+                decoration: const InputDecoration(labelText: '分类'),
+                items: [
+                  for (final category in categoriesForType(type))
+                    DropdownMenuItem(
+                      value: category.id,
+                      child: Text(category.name),
+                    ),
+                ],
+                onChanged: (value) {
+                  if (value != null) setDialogState(() => categoryId = value);
+                },
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('先不记'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('记下来'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (confirmed != true) return;
+    final amount = double.tryParse(amountController.text.trim());
+    if (amount == null || amount <= 0) return;
+    final rawTitle = record.title.isNotEmpty ? record.title : record.sourceLabel;
+    final entry = LedgerEntry(
+      id: _uuid.v4(),
+      title: rawTitle.length > 24 ? rawTitle.substring(0, 24) : rawTitle,
+      merchant: record.sourceLabel,
+      note: record.body.length > 60
+          ? record.body.substring(0, 60)
+          : record.body,
+      amount: amount,
+      type: type,
+      categoryId: categoryId,
+      channel: PaymentChannel.other,
+      occurredAt: record.postedAt,
+      tags: const ['补记'],
+      autoCaptured: false,
+      sourceLabel: record.sourceLabel,
+    );
+    await ref.read(ledgerControllerProvider.notifier).addEntry(entry);
+    await _bridge.markRawNotificationStatus(
+      record.id,
+      status: 'parsed',
+      note: '手动补记',
+    );
+    await _load();
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -416,21 +542,25 @@ class _RawNotificationsPageState extends State<RawNotificationsPage> {
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
               itemCount: _records.length,
               separatorBuilder: (_, _) => const SizedBox(height: 10),
-              itemBuilder: (context, index) =>
-                  _RawNotificationTile(record: _records[index]),
+              itemBuilder: (context, index) => _RawNotificationTile(
+                record: _records[index],
+                onFillManually: () => _manualFill(_records[index]),
+              ),
             ),
     );
   }
 }
 
 class _RawNotificationTile extends StatelessWidget {
-  const _RawNotificationTile({required this.record});
+  const _RawNotificationTile({required this.record, this.onFillManually});
 
   final RawNotificationRecord record;
+  final VoidCallback? onFillManually;
 
   @override
   Widget build(BuildContext context) {
     final recognized = record.recognized;
+    final needsAmount = record.status == 'needs_amount';
     final noteText = record.note.isEmpty ? '' : '（${record.note}）';
     return _GlassCard(
       child: Column(
@@ -475,14 +605,30 @@ class _RawNotificationTile extends StatelessWidget {
               ),
             ),
           const SizedBox(height: 6),
-          Text(
-            recognized ? '已识别为账单$noteText' : '没能识别成账单$noteText',
-            style: TextStyle(
-              fontSize: 12,
-              color: recognized
-                  ? const Color(0xFF2E7D32)
-                  : const Color(0xFFE65100),
-            ),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  recognized
+                      ? '已识别为账单$noteText'
+                      : needsAmount
+                      ? '看起来是支付，但没认出金额$noteText'
+                      : '没能识别成账单$noteText',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: recognized
+                        ? const Color(0xFF2E7D32)
+                        : const Color(0xFFE65100),
+                  ),
+                ),
+              ),
+              if (needsAmount && onFillManually != null)
+                TextButton.icon(
+                  onPressed: onFillManually,
+                  icon: const Icon(Icons.edit_note_rounded, size: 18),
+                  label: const Text('补记'),
+                ),
+            ],
           ),
         ],
       ),

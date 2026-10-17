@@ -8,10 +8,14 @@ data class NotificationEvent(
     val title: String,
     val merchant: String,
     val counterpartyName: String = "",
+    /** 买的是什么（电商通知里的"商品：手机壳"），可能为空。 */
+    val itemName: String = "",
     val rawBody: String,
     val scenario: String,
     val detailSummary: String,
     val amount: Double?,
+    /** 币种代码（CNY/USD/HKD…），只来自通知原文，认不出才默认 CNY。 */
+    val currency: String,
     val entryType: String,
     val channel: String,
     val capturedAt: String,
@@ -28,6 +32,7 @@ data class NotificationEvent(
         put("title", title)
         put("merchant", merchant)
         put("counterpartyName", counterpartyName)
+        put("itemName", itemName)
         put("rawBody", rawBody)
         put("scenario", scenario)
         put("detailSummary", detailSummary)
@@ -36,6 +41,7 @@ data class NotificationEvent(
         } else {
             put("amount", amount)
         }
+        put("currency", currency)
         put("entryType", entryType)
         put("channel", channel)
         put("capturedAt", capturedAt)
@@ -54,10 +60,12 @@ data class NotificationEvent(
             title = json.optString("title"),
             merchant = json.optString("merchant"),
             counterpartyName = json.optString("counterpartyName"),
+            itemName = json.optString("itemName"),
             rawBody = json.optString("rawBody"),
             scenario = json.optString("scenario"),
             detailSummary = json.optString("detailSummary"),
             amount = if (json.isNull("amount")) null else json.optDouble("amount"),
+            currency = json.optString("currency", "CNY").ifBlank { "CNY" },
             entryType = json.optString("entryType"),
             channel = json.optString("channel"),
             capturedAt = json.optString("capturedAt"),

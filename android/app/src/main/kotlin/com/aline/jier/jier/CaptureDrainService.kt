@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 
 /**
  * 自动记账的"后台常驻"服务。
@@ -16,14 +17,48 @@ import android.os.IBinder
  * 它的作用不是自己跑模型，而是**让 App 进程在切后台/锁屏后不被立刻冻结**：
  * 只要队列里还有待处理的支付通知，就用一个前台服务把进程留住，
  * Flutter 侧的定时器就能继续把队列消化掉；队列空了就自己停掉，不白耗电。
+ *
+ * 说明清楚边界：这套机制保住的是"进程还活着"这一层；
+ * 用户手动「强制停止」或者系统回收进程之后，不会自己复活——
+ * 那种场景靠 [CaptureBacklogNotifier] 的提醒把用户叫回来。
  */
 class CaptureDrainService : Service() {
+    private var wakeLock: PowerManager.WakeLock? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        // 整理账单时设备熄屏也尽量别睡过去；只在服务活着期间持有。
+        runCatching {
+            val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "chaoxi:capture-drain").apply {
+                setReferenceCounted(false)
+                acquire(WAKE_LOCK_TIMEOUT_MS)
+            }
+        }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val pending = intent?.getIntExtra(EXTRA_PENDING, 0) ?: 0
         startForeground(NOTIFICATION_ID, buildNotification(pending))
-        return START_NOT_STICKY
+        // START_STICKY：被系统杀掉之后，还有队列就让他再起来一次。
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
+        wakeLock = null
+        super.onDestroy()
+    }
+
+    /**
+     * Android 15 起 dataSync 类型的前台服务有运行时长上限。
+     * 到点必须自己收尾，否则系统会直接抛异常；队列没处理完就交给提醒通知。
+     */
+    override fun onTimeout(startId: Int) {
+        CaptureBacklogNotifier.notifyPending(applicationContext, AutoCaptureStore.pendingCount(applicationContext))
+        stopSelf(startId)
     }
 
     private fun buildNotification(pending: Int): Notification {
@@ -64,19 +99,25 @@ class CaptureDrainService : Service() {
         const val CHANNEL_ID = "chaoxi_capture_drain"
         const val NOTIFICATION_ID = 8801
         const val EXTRA_PENDING = "pending"
+        private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L
 
         fun start(context: Context, pending: Int) {
-            val intent = Intent(context, CaptureDrainService::class.java)
-                .putExtra(EXTRA_PENDING, pending)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            runCatching {
+                val intent = Intent(context, CaptureDrainService::class.java)
+                    .putExtra(EXTRA_PENDING, pending)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
             }
         }
 
         fun stop(context: Context) {
-            context.stopService(Intent(context, CaptureDrainService::class.java))
+            runCatching {
+                context.stopService(Intent(context, CaptureDrainService::class.java))
+            }
+            CaptureBacklogNotifier.clear(context)
         }
     }
 }

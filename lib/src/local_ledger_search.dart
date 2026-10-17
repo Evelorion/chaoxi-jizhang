@@ -185,13 +185,18 @@ List<LedgerSearchHit> searchLedgerFuzzy(
   return hits.take(limit).toList();
 }
 
+/// 给模型看的金额：人民币用"28.00元"，外币带上币种，避免被当成人民币。
+String _promptAmountText(LedgerEntry entry) => entry.currency.isPrimary
+    ? '${entry.amount.toStringAsFixed(2)}元'
+    : entry.currency.format(entry.amount);
+
 /// 把候选流水写成给模型看的一行行数据（模型只负责说人话）。
 String describeSearchHits(List<LedgerSearchHit> hits) {
   if (hits.isEmpty) return '没有找到相关的流水。';
   final lines = <String>[
     for (var i = 0; i < hits.length; i++)
       '${i + 1}. ${_compactDateFormatter.format(hits[i].entry.occurredAt)} '
-          '${hits[i].entry.title} ${hits[i].entry.amount.toStringAsFixed(2)}元 '
+          '${hits[i].entry.title} ${_promptAmountText(hits[i].entry)} '
           '商户：${hits[i].entry.merchant.isEmpty ? '未记录' : hits[i].entry.merchant}'
           '${hits[i].entry.note.isEmpty ? '' : ' 备注：${_shortLocalAiText(hits[i].entry.note, 24)}'}',
   ];

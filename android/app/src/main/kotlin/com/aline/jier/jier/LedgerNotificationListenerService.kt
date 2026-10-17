@@ -1,146 +1,135 @@
 package com.aline.jier.jier
 
 import android.app.Notification
+import android.content.ComponentName
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
 
+/**
+ * 通知监听。
+ *
+ * 这一层只做三件事：**先存原文、再入队、然后立刻返回**。
+ * 不加载模型、不做网络、不做重活 —— 所以它不会被系统判成卡顿，也不会丢通知。
+ *
+ * "抓不全"的三处修法都在这里：
+ * 1. 不再用十几个写死的包名当门槛（见 [SourceRegistry] / [NotificationSourcePolicy]）：
+ *    不认识的 App 只要内容像一笔钱也照收；
+ * 2. 断线重连时会补捞状态栏里还挂着的支付通知（[onListenerConnected]）；
+ * 3. 同一条通知被系统重复投递时按指纹去重，避免同一笔记两次。
+ */
 class LedgerNotificationListenerService : NotificationListenerService() {
     private companion object {
-        /**
-         * 需要关注的应用。只有这些应用的通知才会进入原文收件箱，
-         * 微信聊天之类的无关内容不会被保存下来。
-         */
-        val WATCHED_PACKAGES = setOf(
-            "com.tencent.mm",
-            "com.eg.android.AlipayGphone",
-            "com.google.android.apps.walletnfcrel",
-            "com.google.android.apps.nbu.paisa.user",
-            "com.taobao.taobao",
-            "com.jingdong.app.mall",
-            "com.xunmeng.pinduoduo",
-            "com.taobao.idlefish",
-            // 六大国有银行
-            "com.icbc",
-            "com.icbc.im",
-            "com.chinamworld.main",
-            "com.android.bankabc",
-            "com.chinamworld.bocmbci",
-            "com.bankcomm.Bankcomm",
-            "com.yitong.mbank.psbc",
-        )
+        const val TAG = "JierAutoCapture"
+
+        /** 重连时只补捞最近半小时内的通知，太久远的宁可不猜。 */
+        const val CATCH_UP_WINDOW_MS = 30 * 60 * 1000L
+    }
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        Log.d(TAG, "listener connected")
+        runCatching { catchUpMissedNotifications() }
+            .onFailure { Log.w(TAG, "catchUp failed", it) }
+    }
+
+    override fun onListenerDisconnected() {
+        super.onListenerDisconnected()
+        Log.w(TAG, "listener disconnected, requesting rebind")
+        // 有些系统会把监听服务停掉，但不会自动重连；这里主动要一次。
+        runCatching {
+            requestRebind(ComponentName(this, LedgerNotificationListenerService::class.java))
+        }
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        sbn ?: return
+        val posted = sbn ?: return
+        runCatching { considerNotification(posted, fromCatchUp = false) }
+            .onFailure { Log.w(TAG, "considerNotification failed", it) }
+    }
+
+    /** 断线期间状态栏里可能还挂着支付通知，连上就补一次。 */
+    private fun catchUpMissedNotifications() {
+        val active = activeNotifications ?: return
+        val cutoff = System.currentTimeMillis() - CATCH_UP_WINDOW_MS
+        active
+            .filter { it.postTime >= cutoff }
+            .sortedBy { it.postTime }
+            .forEach { item ->
+                runCatching { considerNotification(item, fromCatchUp = true) }
+            }
+    }
+
+    private fun considerNotification(sbn: StatusBarNotification, fromCatchUp: Boolean) {
         val notification = sbn.notification ?: return
         if (notification.flags and Notification.FLAG_GROUP_SUMMARY != 0) {
             return
         }
 
-        val extras = notification.extras ?: return
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
-        val titleBig = extras.getCharSequence(Notification.EXTRA_TITLE_BIG)?.toString().orEmpty()
-        val conversationTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString().orEmpty()
-        val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString().orEmpty()
-        val summaryText = extras.getCharSequence(Notification.EXTRA_SUMMARY_TEXT)?.toString().orEmpty()
-        val infoText = extras.getCharSequence(Notification.EXTRA_INFO_TEXT)?.toString().orEmpty()
-        val tickerText = notification.tickerText?.toString().orEmpty()
-        val profileId = resolveProfileId(sbn)
-        val textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
-            ?.map { it?.toString().orEmpty().trim() }
-            ?.filter { it.isNotBlank() }
-            .orEmpty()
-        val body = buildString {
-            append(extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty())
-            val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty()
-            if (bigText.isNotBlank() && !contains(bigText)) {
-                append(' ')
-                append(bigText)
-            }
-            textLines.forEach { line ->
-                if (!contains(line)) {
-                    append(' ')
-                    append(line)
-                }
-            }
-            if (subText.isNotBlank() && !contains(subText)) {
-                append(' ')
-                append(subText)
-            }
-            if (summaryText.isNotBlank() && !contains(summaryText)) {
-                append(' ')
-                append(summaryText)
-            }
-            if (infoText.isNotBlank() && !contains(infoText)) {
-                append(' ')
-                append(infoText)
-            }
-            if (tickerText.isNotBlank() && !contains(tickerText)) {
-                append(' ')
-                append(tickerText)
-            }
-        }.trim()
+        val texts = readNotificationTexts(notification)
+        if (texts.merged.isBlank()) return
 
-        if (title.isBlank() && body.isBlank()) {
+        val decision = NotificationSourcePolicy.decide(
+            applicationContext,
+            sbn.packageName,
+            texts.merged,
+        )
+        if (!decision.accepted) {
             return
         }
 
-        val potentialPayment = looksLikePotentialPayment(
-            sbn.packageName,
-            title,
-            titleBig,
-            conversationTitle,
-            subText,
-            summaryText,
-            body,
-        )
-        if (potentialPayment) {
-            Log.d(
-                "JierAutoCapture",
-                "dispatch package=${sbn.packageName} profile=$profileId",
-            )
+        // 同一条通知被系统重投（更新、分组刷新）时不再重复处理。
+        val dedupeKey = sbn.key.orEmpty()
+        val fingerprint = "${texts.merged}|${MoneyParser.extract(texts.merged)?.amount}"
+        if (!NotificationDedupe.shouldProcess(applicationContext, dedupeKey, fingerprint)) {
+            return
         }
+
+        val profileId = resolveProfileId(sbn)
+        Log.d(
+            TAG,
+            "dispatch package=${sbn.packageName} profile=$profileId source=${decision.source} " +
+                "catchUp=$fromCatchUp reason=${decision.reason}",
+        )
 
         // 第一步：先原样存下这条通知，后面的解析和 AI 都基于它。
         // 解析失败、应用被系统杀掉，原文都还在。
-        val rawId = if (sbn.packageName in WATCHED_PACKAGES && potentialPayment) {
-            RawNotificationStore.append(
-                context = applicationContext,
-                packageName = sbn.packageName,
-                title = title,
-                body = body,
-                profileId = profileId,
-                postedAtMillis = sbn.postTime,
-            )
-        } else {
-            ""
-        }
+        val rawId = RawNotificationStore.append(
+            context = applicationContext,
+            packageName = sbn.packageName,
+            title = texts.title,
+            body = texts.body,
+            profileId = profileId,
+            postedAtMillis = sbn.postTime,
+        )
 
         val capture = NotificationParser.parse(
             packageName = sbn.packageName,
             profileId = profileId,
-            title = title,
-            body = body,
+            title = texts.title,
+            body = texts.body,
             postedAt = sbn.postTime,
-            titleBig = titleBig,
-            conversationTitle = conversationTitle,
-            subText = subText,
-            summaryText = summaryText,
+            titleBig = texts.titleBig,
+            conversationTitle = texts.conversationTitle,
+            subText = texts.subText,
+            summaryText = texts.summaryText,
+            sourceOverride = decision.source,
         )
 
         if (capture == null) {
-            if (potentialPayment) {
-                RawNotificationStore.markStatus(
-                    applicationContext,
-                    rawId,
-                    "unparsed",
-                    "看着像支付，但没能识别出金额或方向",
-                )
-                Log.d(
-                    "JierAutoCapture",
-                    "skipped package=${sbn.packageName} profile=$profileId"
-                )
+            val paymentish = NotificationSourcePolicy.looksLikePayment(texts.merged)
+            RawNotificationStore.markStatus(
+                applicationContext,
+                rawId,
+                if (paymentish) "needs_amount" else "unparsed",
+                if (paymentish) {
+                    "看着像一笔支付，但没认出金额；可以在通知原文里手动补记"
+                } else {
+                    "不像支付通知，已忽略"
+                },
+            )
+            if (paymentish) {
+                Log.d(TAG, "needs amount package=${sbn.packageName} profile=$profileId")
             }
             return
         }
@@ -149,7 +138,11 @@ class LedgerNotificationListenerService : NotificationListenerService() {
             applicationContext,
             rawId,
             "parsed",
-            capture.scenario,
+            if (capture.currency == MoneyParser.DEFAULT_CURRENCY) {
+                capture.scenario
+            } else {
+                "${capture.scenario} · ${capture.currency}"
+            },
         )
         handleNotificationEvent(capture)
     }
@@ -167,8 +160,14 @@ class LedgerNotificationListenerService : NotificationListenerService() {
             AutoCaptureStore.upsert(applicationContext, capture)
             NotificationCorrelationStore.upsertRecentCapture(applicationContext, capture)
             Log.d(
-                "JierAutoCapture",
-                "captured source=${capture.source} profile=${capture.profileId}",
+                TAG,
+                "captured source=${capture.source} profile=${capture.profileId} " +
+                    "currency=${capture.currency}",
+            )
+            // 队列里堆了东西就提醒一句：点一下就能回到 App 里把账整理完。
+            CaptureBacklogNotifier.notifyPending(
+                applicationContext,
+                AutoCaptureStore.pendingCount(applicationContext),
             )
             return
         }
@@ -177,103 +176,92 @@ class LedgerNotificationListenerService : NotificationListenerService() {
             val updatedCapture = CaptureLinking.mergeCapture(resolvedCapture, event)
             AutoCaptureStore.upsert(applicationContext, updatedCapture)
             NotificationCorrelationStore.upsertRecentCapture(applicationContext, updatedCapture)
-            Log.d(
-                "JierAutoCapture",
-                "enriched source=${event.source} profile=${event.profileId}",
+            Log.d(TAG, "enriched source=${event.source} profile=${event.profileId}")
+            CaptureBacklogNotifier.notifyPending(
+                applicationContext,
+                AutoCaptureStore.pendingCount(applicationContext),
             )
             return
         }
 
         NotificationCorrelationStore.enqueuePendingEvent(applicationContext, event)
         Log.d(
-            "JierAutoCapture",
+            TAG,
             "pending source=${event.source} profile=${event.profileId} kind=${event.eventKind}",
         )
     }
 
-    private fun looksLikePotentialPayment(
-        packageName: String,
-        title: String,
-        titleBig: String,
-        conversationTitle: String,
-        subText: String,
-        summaryText: String,
-        body: String,
-    ): Boolean {
-        if (packageName !in WATCHED_PACKAGES) {
-            return false
-        }
+    private data class NotificationTexts(
+        val title: String,
+        val titleBig: String,
+        val conversationTitle: String,
+        val subText: String,
+        val summaryText: String,
+        val body: String,
+    ) {
+        val merged: String
+            get() = listOf(title, titleBig, conversationTitle, subText, summaryText, body)
+                .filter { it.isNotBlank() }
+                .joinToString(" ")
+                .trim()
+    }
 
-        val merged = listOf(title, titleBig, conversationTitle, subText, summaryText, body)
-            .filter { it.isNotBlank() }
-            .joinToString(" ")
-            .lowercase()
-        val keywords = listOf(
-            "微信",
-            "微信支付",
-            "微信轉帳",
-            "微信转账",
-            "支付宝",
-            "支付寶",
-            "google pay",
-            "gpay",
-            "淘宝",
-            "京东",
-            "拼多多",
-            "闲鱼",
-            "閒魚",
-            "转账",
-            "轉帳",
-            "收款",
-            "付款",
-            "支付",
-            "收钱",
-            "收錢",
-            "到账",
-            "到帳",
-            "已收款",
-            "已被接收",
-            "已支付",
-            "退款成功",
-            "paid",
-            "received",
-            "transfer",
-            // 银行通知关键词
-            "消费",
-            "消費",
-            "动账",
-            "動賬",
-            "入账",
-            "入帳",
-            "扣款",
-            "交易",
-            "尾号",
-            "尾號",
-            "余额",
-            "餘額",
-            "工资",
-            "工資",
-            "储蓄卡",
-            "信用卡",
-            "人民币",
-            "人民幣",
+    private fun readNotificationTexts(notification: Notification): NotificationTexts {
+        val extras = notification.extras
+        val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+        val titleBig = extras?.getCharSequence(Notification.EXTRA_TITLE_BIG)?.toString().orEmpty()
+        val conversationTitle =
+            extras?.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString().orEmpty()
+        val subText = extras?.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString().orEmpty()
+        val summaryText = extras?.getCharSequence(Notification.EXTRA_SUMMARY_TEXT)?.toString().orEmpty()
+        val infoText = extras?.getCharSequence(Notification.EXTRA_INFO_TEXT)?.toString().orEmpty()
+        val tickerText = notification.tickerText?.toString().orEmpty()
+        val textLines = extras?.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+            ?.map { it?.toString().orEmpty().trim() }
+            ?.filter { it.isNotBlank() }
+            .orEmpty()
+
+        val body = buildString {
+            append(extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty())
+            val bigText = extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty()
+            if (bigText.isNotBlank() && !contains(bigText)) {
+                append(' ')
+                append(bigText)
+            }
+            textLines.forEach { line ->
+                if (!contains(line)) {
+                    append(' ')
+                    append(line)
+                }
+            }
+            listOf(subText, summaryText, infoText, tickerText).forEach { extra ->
+                if (extra.isNotBlank() && !contains(extra)) {
+                    append(' ')
+                    append(extra)
+                }
+            }
+        }.trim()
+
+        return NotificationTexts(
+            title = title.replace('\n', ' ').trim(),
+            titleBig = titleBig.replace('\n', ' ').trim(),
+            conversationTitle = conversationTitle.replace('\n', ' ').trim(),
+            subText = subText.replace('\n', ' ').trim(),
+            summaryText = summaryText.replace('\n', ' ').trim(),
+            body = body,
         )
-        return keywords.any { merged.contains(it.lowercase()) }
     }
 
     private fun resolveProfileId(sbn: StatusBarNotification): Int {
         val userText = sbn.user?.toString().orEmpty()
         return try {
             ProfileIdResolver.parse(userText) ?: run {
-                Log.e(
-                    "JierAutoCapture",
-                    "profile parse fallback package=${sbn.packageName} rawUser=$userText",
-                )
+                Log.e(TAG, "profile parse fallback package=${sbn.packageName} rawUser=$userText")
                 0
             }
         } catch (error: Throwable) {
             Log.e(
-                "JierAutoCapture",
+                TAG,
                 "profile parse crash-safe fallback package=${sbn.packageName} rawUser=$userText",
                 error,
             )

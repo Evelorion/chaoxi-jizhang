@@ -95,8 +95,8 @@ LedgerStatsIndex buildLedgerStatsIndex(LedgerBook book) {
   for (final entry in book.entries) {
     final dayKey = LedgerStatsIndex.dayKey(entry.occurredAt);
     final monthKey = LedgerStatsIndex.monthKey(entry.occurredAt);
-    days[dayKey] = _mergeBucket(days[dayKey], entry);
-    months[monthKey] = _mergeBucket(months[monthKey], entry);
+    days[dayKey] = _mergeBucket(days[dayKey], entry, book.settings);
+    months[monthKey] = _mergeBucket(months[monthKey], entry, book.settings);
   }
   return LedgerStatsIndex(
     days: days,
@@ -105,15 +105,21 @@ LedgerStatsIndex buildLedgerStatsIndex(LedgerBook book) {
   );
 }
 
-LedgerBucketStats _mergeBucket(LedgerBucketStats? current, LedgerEntry entry) {
+LedgerBucketStats _mergeBucket(
+  LedgerBucketStats? current,
+  LedgerEntry entry,
+  VaultSettings settings,
+) {
   final base = current ?? const LedgerBucketStats();
   final byCategory = {...base.byCategory};
   final categoryCounts = {...base.categoryCounts};
+  // 统计口径和总额一致：外币按设置好的汇率折算，没设汇率就不计入。
+  final amount = entryAmountInCny(entry, settings) ?? 0;
   if (entry.type == EntryType.expense) {
     byCategory.update(
       entry.categoryId,
-      (old) => old + entry.amount,
-      ifAbsent: () => entry.amount,
+      (old) => old + amount,
+      ifAbsent: () => amount,
     );
     categoryCounts.update(
       entry.categoryId,
@@ -122,8 +128,8 @@ LedgerBucketStats _mergeBucket(LedgerBucketStats? current, LedgerEntry entry) {
     );
   }
   return LedgerBucketStats(
-    expense: base.expense + (entry.type == EntryType.expense ? entry.amount : 0),
-    income: base.income + (entry.type == EntryType.income ? entry.amount : 0),
+    expense: base.expense + (entry.type == EntryType.expense ? amount : 0),
+    income: base.income + (entry.type == EntryType.income ? amount : 0),
     count: base.count + 1,
     byCategory: byCategory,
     categoryCounts: categoryCounts,

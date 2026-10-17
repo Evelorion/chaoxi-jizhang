@@ -25,6 +25,16 @@ class MainActivity : FlutterFragmentActivity() {
         applyScreenCaptureAllowed(loadScreenCaptureAllowed())
     }
 
+    override fun onResume() {
+        super.onResume()
+        AppVisibility.setForeground(applicationContext, true)
+    }
+
+    override fun onPause() {
+        AppVisibility.setForeground(applicationContext, false)
+        super.onPause()
+    }
+
     override fun getRenderMode(): RenderMode {
         return RenderMode.texture
     }
@@ -110,6 +120,36 @@ class MainActivity : FlutterFragmentActivity() {
                 startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                 result.success(null)
             }
+            // 后台不处理账单，多半是被系统的省电策略冻住了。
+            // 这里只负责把用户送到"电池优化"页面，不替他做任何决定。
+            "openBatteryOptimizationSettings" -> {
+                val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                runCatching { startActivity(intent) }
+                    .onFailure {
+                        startActivity(
+                            Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                        )
+                    }
+                result.success(null)
+            }
+            // 通知来源：认识的 App + 用户确认过的 App + 见过的陌生 App。
+            "listNotificationSources" -> {
+                result.success(notificationSourcesSnapshot())
+            }
+            "setNotificationSourceEnabled" -> {
+                val packageName = call.argument<String>("packageName").orEmpty()
+                val enabled = call.argument<Boolean>("enabled") ?: true
+                NotificationSourcePolicy.setEnabled(applicationContext, packageName, enabled)
+                result.success(notificationSourcesSnapshot())
+            }
+            "markRawNotificationStatus" -> {
+                val id = call.argument<String>("id").orEmpty()
+                val status = call.argument<String>("status").orEmpty()
+                val note = call.argument<String>("note").orEmpty()
+                RawNotificationStore.markStatus(applicationContext, id, status, note)
+                result.success(null)
+            }
             "fetchPendingAutoRecords" -> {
                 result.success(AutoCaptureStore.peek(applicationContext).map { it.toMap() })
             }
@@ -144,6 +184,8 @@ class MainActivity : FlutterFragmentActivity() {
                 stats["pendingCount"] = AutoCaptureStore.pendingCount(applicationContext)
                 stats["pendingDroppedTotal"] =
                     AutoCaptureStore.droppedTotal(applicationContext)
+                stats["notificationAccessEnabled"] = isNotificationListenerEnabled()
+                stats["sourceCount"] = NotificationSourcePolicy.seen(applicationContext).size
                 result.success(stats)
             }
             else -> result.notImplemented()
@@ -182,6 +224,37 @@ class MainActivity : FlutterFragmentActivity() {
         } else {
             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
+    }
+
+    private fun notificationSourcesSnapshot(): List<Map<String, Any?>> {
+        val seen = NotificationSourcePolicy.seen(applicationContext).associateBy { it.packageName }
+        val known = SourceRegistry.all().map { app ->
+            mapOf(
+                "packageName" to app.packageName,
+                "label" to app.label,
+                "source" to app.source,
+                "known" to true,
+                "trusted" to false,
+                "enabled" to NotificationSourcePolicy.isEnabled(applicationContext, app.packageName),
+                "capturedCount" to (seen[app.packageName]?.count ?: 0),
+                "lastSeenMillis" to (seen[app.packageName]?.lastSeenMillis ?: 0L),
+            )
+        }
+        val strangers = NotificationSourcePolicy.seen(applicationContext)
+            .filter { !SourceRegistry.isKnown(it.packageName) }
+            .map { item ->
+                mapOf(
+                    "packageName" to item.packageName,
+                    "label" to item.label,
+                    "source" to SourceRegistry.SOURCE_OTHER_PAY,
+                    "known" to false,
+                    "trusted" to item.trusted,
+                    "enabled" to NotificationSourcePolicy.isEnabled(applicationContext, item.packageName),
+                    "capturedCount" to item.count,
+                    "lastSeenMillis" to item.lastSeenMillis,
+                )
+            }
+        return known + strangers
     }
 
     private fun isNotificationListenerEnabled(): Boolean {

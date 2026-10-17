@@ -295,13 +295,6 @@ object NotificationParser {
         Regex("""(?:于|於|在)\s*([^，,。:：;；]{2,36}?)(?:店铺|店鋪|下单|下單|付款|支付)"""),
     )
 
-    private val amountRegexes = listOf(
-        Regex("""(?:¥|￥|\$|HK\$|MOP\$|NT\$|USD|CNY|RMB)\s*$AMOUNT_PATTERN""", RegexOption.IGNORE_CASE),
-        Regex("""$AMOUNT_PATTERN\s*(?:元|圓|块|塊)""", RegexOption.IGNORE_CASE),
-        Regex("""(?:金额|金額|amount)[：: ]*$AMOUNT_PATTERN""", RegexOption.IGNORE_CASE),
-        Regex("""(?:转账|轉帳|转賬|轉賬|收款|付款|支付|收钱|收錢|到账|到帳|退款|paid|received|debited|credited|refund)[^\d¥￥$]{0,20}(?:金额|金額|amount)?[：: ]*(?:¥|￥|\$|HK\$|MOP\$|NT\$)?\s*$AMOUNT_PATTERN""", RegexOption.IGNORE_CASE),
-    )
-
     private val merchantishKeywords = listOf(
         "店",
         "店铺",
@@ -332,8 +325,9 @@ object NotificationParser {
         conversationTitle: String = "",
         subText: String = "",
         summaryText: String = "",
+        sourceOverride: String? = null,
     ): NotificationEvent? {
-        val source = detectSource(packageName) ?: return null
+        val source = sourceOverride ?: detectSource(packageName) ?: return null
         val normalizedTitle = title.replace('\n', ' ').trim()
         val normalizedBody = body.replace('\n', ' ').trim()
         val normalizedTitleBig = titleBig.replace('\n', ' ').trim()
@@ -361,7 +355,10 @@ object NotificationParser {
             return null
         }
 
-        val amount = extractAmount(merged)
+        // 金额和币种一起认：$12.34、12.34 USD、HK$88、36.80元 都能对上号。
+        val money = MoneyParser.extract(merged)
+        val amount = money?.amount
+        val currency = money?.currencyCode ?: MoneyParser.DEFAULT_CURRENCY
         val eventKind = inferEventKind(source, merged, amount)
         if (amount == null && eventKind == "capture") {
             return null
@@ -397,6 +394,7 @@ object NotificationParser {
             body = normalizedBody,
             counterpartyName = counterpartyName,
         )
+        val itemName = extractItemName(merged)
         val mergeKey = buildMergeKey(
             counterpartyName,
             merchant,
@@ -414,8 +412,10 @@ object NotificationParser {
             scenario = scenario,
             merchant = merchant,
             counterpartyName = counterpartyName,
+            itemName = itemName,
             entryType = entryType,
             amount = amount,
+            currency = currency,
             rawNotification = merged,
             eventKind = eventKind,
         )
@@ -429,10 +429,12 @@ object NotificationParser {
             title = CaptureLinking.sourceLabel(source),
             merchant = merchant,
             counterpartyName = counterpartyName,
+            itemName = itemName,
             rawBody = merged.take(420),
             scenario = scenario,
             detailSummary = detailSummary.take(420),
             amount = amount,
+            currency = currency,
             entryType = entryType,
             channel = inferChannel(source, merged),
             capturedAt = isoTime,
@@ -505,17 +507,7 @@ object NotificationParser {
         }
     }
 
-    private fun extractAmount(text: String): Double? {
-        amountRegexes.forEach { regex ->
-            val match = regex.find(text) ?: return@forEach
-            val amountText = match.groupValues.getOrNull(1)?.replace(",", "") ?: return@forEach
-            val amount = amountText.toDoubleOrNull()
-            if (amount != null && amount > 0) {
-                return amount
-            }
-        }
-        return null
-    }
+    private fun extractAmount(text: String): Double? = MoneyParser.extractAmount(text)
 
     private fun inferEntryType(source: String, text: String, amount: Double?, eventKind: String): String {
         val lowercase = text.lowercase()
@@ -650,6 +642,13 @@ object NotificationParser {
         return ""
     }
 
+    /** 电商通知一长串："店铺：X 商品：Y 卖家：Z"。
+     *  商家名只取第一段，别把"商品"也吃进去。 */
+    private fun trimAtItemLabels(value: String): String {
+        val marker = Regex("""\s*(?:商品|宝贝|寶貝|订单|訂單|订单号|訂單號|价格|價格|数量|數量)\s*[:：]?""")
+        return value.split(marker).firstOrNull()?.trim().orEmpty()
+    }
+
     private fun extractMerchant(
         source: String,
         scenario: String,
@@ -668,7 +667,7 @@ object NotificationParser {
         if (CaptureLinking.isShoppingSource(source)) {
             shoppingMerchantRegexes.forEach { regex ->
                 val match = regex.find(merged)?.groupValues?.getOrNull(1).orEmpty()
-                val cleaned = sanitizeCounterparty(match)
+                val cleaned = trimAtItemLabels(sanitizeCounterparty(match))
                 if (looksLikeMerchantCandidate(cleaned)) {
                     return cleaned
                 }
@@ -697,6 +696,37 @@ object NotificationParser {
         } else {
             UNKNOWN_COUNTERPARTY
         }
+    }
+
+    /** 电商通知里"买的是什么"的常见写法。 */
+    private val itemRegexes = listOf(
+        Regex("""(?:商品名称|商品名|商品|宝贝名称|宝贝|購買商品|购买商品)[：:\s]+([^，,。;；|]{2,24})"""),
+        Regex("""你购买的?[「“"]?([^」”"，,。;；]{2,24})"""),
+        Regex("""(?:入手|拍了|买了)[了]?[：:\s]*([^，,。;；|]{2,24})"""),
+    )
+
+    /** 从通知里认出"买的是什么"；认不出返回空串 —— 宁可不填，也不编一个商品名。 */
+    private fun extractItemName(text: String): String {
+        itemRegexes.forEach { regex ->
+            val raw = regex.find(text)?.groupValues?.getOrNull(1).orEmpty()
+            val cleaned = cleanItemName(raw)
+            if (cleaned.isNotBlank()) return cleaned
+        }
+        return ""
+    }
+
+    private fun cleanItemName(raw: String): String {
+        var value = raw
+            .replace(Regex("""【[^】]*】"""), " ")
+            .replace(Regex("""[「」“”\"'《》【】\[\]]"""), " ")
+            .split(Regex("""\s*(?:卖家|賣家|店铺|店鋪|商家|订单|訂單|价格|價格|数量|數量|共)\s*[:：]?"""))[0]
+            .replace(Regex("""\s+"""), " ")
+            .trim(' ', '，', ',', '。', ':', '：', '·', '|', '-')
+        if (value.length < 2) return ""
+        // 金额、时间、卡号不是商品名。
+        if (Regex("""[¥￥\$]""").containsMatchIn(value)) return ""
+        if (Regex("""^\d+(\.\d+)?\s*(?:元|块|塊)?$""").containsMatchIn(value)) return ""
+        return value.take(24)
     }
 
     private fun sanitizeCounterparty(raw: String): String {
@@ -842,7 +872,11 @@ object NotificationParser {
         )
         return mapping.firstOrNull { (_, keywords) ->
             keywords.any { lowercase.contains(it.lowercase()) }
-        }?.first ?: if (source == "bank") "daily" else "shopping"
+        }?.first ?: if (source == "bank" || source == "wallet" || source == "otherPay") {
+            "daily"
+        } else {
+            "shopping"
+        }
     }
 
     private fun buildDetailSummary(
@@ -850,8 +884,10 @@ object NotificationParser {
         scenario: String,
         merchant: String,
         counterpartyName: String,
+        itemName: String,
         entryType: String,
         amount: Double?,
+        currency: String,
         rawNotification: String,
         eventKind: String,
     ): String {
@@ -881,6 +917,11 @@ object NotificationParser {
                 )
                 append(counterpartyName)
             }
+            if (itemName.isNotBlank()) {
+                append('\n')
+                append("商品：")
+                append(itemName)
+            }
             if (merchant.isNotBlank() && merchant != UNKNOWN_COUNTERPARTY && merchant != counterpartyName) {
                 append('\n')
                 append(
@@ -893,8 +934,14 @@ object NotificationParser {
             }
             if (amount != null) {
                 append('\n')
-                append("金额：¥")
+                append("金额：")
+                append(MoneyParser.symbolFor(currency))
                 append(String.format(Locale.US, "%.2f", amount))
+                if (currency != MoneyParser.DEFAULT_CURRENCY) {
+                    append("（")
+                    append(MoneyParser.labelFor(currency))
+                    append("）")
+                }
             }
             append('\n')
             append("通知：")

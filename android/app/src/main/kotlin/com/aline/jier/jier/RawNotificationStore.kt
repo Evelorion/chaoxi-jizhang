@@ -76,26 +76,8 @@ object RawNotificationStore {
     private const val KEY_DROPPED_TOTAL = "dropped_total"
     private const val MAX_RECORDS = 120
 
-    private val packageLabels = mapOf(
-        "com.tencent.mm" to "微信",
-        "com.eg.android.AlipayGphone" to "支付宝",
-        "com.google.android.apps.walletnfcrel" to "Google Pay",
-        "com.google.android.apps.nbu.paisa.user" to "Google Pay",
-        "com.taobao.taobao" to "淘宝",
-        "com.jingdong.app.mall" to "京东",
-        "com.xunmeng.pinduoduo" to "拼多多",
-        "com.taobao.idlefish" to "闲鱼",
-        "com.icbc" to "工商银行",
-        "com.icbc.im" to "工商银行",
-        "com.chinamworld.main" to "建设银行",
-        "com.android.bankabc" to "农业银行",
-        "com.chinamworld.bocmbci" to "中国银行",
-        "com.bankcomm.Bankcomm" to "交通银行",
-        "com.yitong.mbank.psbc" to "邮储银行",
-    )
-
-    fun labelFor(packageName: String): String =
-        packageLabels[packageName] ?: packageName
+    /** 应用名统一从 [SourceRegistry] 取，避免"加了一个银行却忘了加名字"。 */
+    fun labelFor(packageName: String): String = SourceRegistry.labelFor(packageName)
 
     /** 收到通知时立刻调用，返回记录编号用于之后更新状态。 */
     fun append(
@@ -188,7 +170,8 @@ object RawNotificationStore {
                 "parsedTotal" to prefs.getInt(KEY_PARSED_TOTAL, 0),
                 "droppedTotal" to prefs.getInt(KEY_DROPPED_TOTAL, 0),
                 "inboxCount" to inbox.size,
-                "unparsedCount" to inbox.count { it.status != "parsed" },
+                "unparsedCount" to inbox.count { it.status != "parsed" && it.status != "needs_amount" },
+                "needsAmountCount" to inbox.count { it.status == "needs_amount" },
             )
         }
     }

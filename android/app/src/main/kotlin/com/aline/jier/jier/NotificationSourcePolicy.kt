@@ -1,0 +1,338 @@
+package com.aline.jier.jier
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * 一条通知要不要收、按什么来源收。
+ *
+ * 这条策略就是"通知抓不全"的修法：
+ * - 认识的 App：照常收，来源用登记表里的；
+ * - 不认识的 App：只要内容足够像一笔钱（有金额 + 支付动作词），也收，
+ *   来源先记成「其他应用」，同时登记到「通知来源」列表里等用户确认；
+ * - 用户手动关掉的应用：一条都不收。
+ */
+object NotificationSourcePolicy {
+    const val PREFS_NAME = "jier_notification_sources"
+    private const val KEY_DISABLED = "disabled_packages"
+    private const val KEY_TRUSTED = "trusted_packages"
+    private const val KEY_SEEN = "seen_packages"
+
+    data class Decision(
+        val accepted: Boolean,
+        val source: String,
+        val packageName: String,
+        val label: String,
+        val known: Boolean,
+        val reason: String,
+    )
+
+    data class SeenSource(
+        val packageName: String,
+        val label: String,
+        val count: Int,
+        val lastSeenMillis: Long,
+        val accepted: Boolean,
+        val trusted: Boolean,
+        val known: Boolean,
+    )
+
+    private val strongActions = listOf(
+        "付款成功",
+        "支付成功",
+        "已支付",
+        "支付寶",
+        "支付宝",
+        "微信支付",
+        "消费",
+        "消費",
+        "扣款",
+        "交易成功",
+        "转账",
+        "轉帳",
+        "轉賬",
+        "收款",
+        "收钱",
+        "收錢",
+        "到账",
+        "到帳",
+        "入账",
+        "入帳",
+        "退款",
+        "已扣费",
+        "已扣費",
+        "paid",
+        "charged",
+        "debited",
+        "credited",
+        "purchase",
+        "payment",
+        "refund",
+        "transfer",
+        "spent",
+        "withdrew",
+    )
+
+    fun isEnabled(context: Context, packageName: String): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return !stringSet(prefs, KEY_DISABLED).contains(packageName)
+    }
+
+    fun setEnabled(context: Context, packageName: String, enabled: Boolean) {
+        if (packageName.isBlank()) return
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val disabled = stringSet(prefs, KEY_DISABLED).toMutableSet()
+        val trusted = stringSet(prefs, KEY_TRUSTED).toMutableSet()
+        if (enabled) {
+            disabled -= packageName
+            if (!SourceRegistry.isKnown(packageName)) trusted += packageName
+        } else {
+            disabled += packageName
+            trusted -= packageName
+        }
+        prefs.edit()
+            .putStringSet(KEY_DISABLED, disabled)
+            .putStringSet(KEY_TRUSTED, trusted)
+            .apply()
+    }
+
+    fun decide(context: Context, packageName: String, text: String): Decision {
+        val known = SourceRegistry.isKnown(packageName)
+        val trusted = stringSet(
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+            KEY_TRUSTED,
+        ).contains(packageName)
+        val label = SourceRegistry.labelFor(packageName)
+
+        if (packageName == context.packageName) {
+            return Decision(false, SourceRegistry.SOURCE_OTHER_PAY, packageName, label, known, "自己的通知")
+        }
+        if (!isEnabled(context, packageName)) {
+            return Decision(false, SourceRegistry.SOURCE_OTHER_PAY, packageName, label, known, "用户关掉了这个来源")
+        }
+        val registered = SourceRegistry.lookup(packageName)
+        if (registered != null) {
+            // 微信 / QQ 平时全是聊天，光有金额不能说明是付款（"老板转了200元"）。
+            // 这两个 App 必须出现支付类措辞才收，避免把聊天记成账单。
+            val accepted = if (packageName in messagingPackages) {
+                looksLikeChatPayment(text)
+            } else {
+                looksLikePayment(text)
+            }
+            return Decision(
+                accepted = accepted,
+                source = registered.source,
+                packageName = packageName,
+                label = registered.label,
+                known = true,
+                reason = if (accepted) "已登记来源" else "已登记来源，但不像支付通知",
+            )
+        }
+        if (trusted) {
+            return Decision(
+                accepted = looksLikePayment(text),
+                source = SourceRegistry.SOURCE_OTHER_PAY,
+                packageName = packageName,
+                label = label,
+                known = false,
+                reason = "用户信任的未登记应用",
+            )
+        }
+        // 未登记的应用：只有"像一笔钱"才收，避免把聊天、广告全部纳进来。
+        val strong = looksLikeStrongPayment(text)
+        if (strong) {
+            recordSeen(context, packageName, accepted = true)
+            return Decision(
+                accepted = true,
+                source = SourceRegistry.SOURCE_OTHER_PAY,
+                packageName = packageName,
+                label = label,
+                known = false,
+                reason = "未登记应用，但内容像一笔支付",
+            )
+        }
+        if (looksLikePayment(text)) {
+            recordSeen(context, packageName, accepted = false)
+        }
+        return Decision(
+            accepted = false,
+            source = SourceRegistry.SOURCE_OTHER_PAY,
+            packageName = packageName,
+            label = label,
+            known = false,
+            reason = "未登记应用，且不像支付通知",
+        )
+    }
+
+    private val messagingPackages = setOf("com.tencent.mm", "com.tencent.mobileqq")
+
+    private val chatPaymentPhrases = listOf(
+        "微信支付",
+        "付款成功",
+        "支付成功",
+        "已支付",
+        "转账",
+        "轉帳",
+        "轉賬",
+        "收款",
+        "零钱",
+        "到账",
+        "到帳",
+        "收款码",
+        "收款碼",
+        "向你转账",
+        "向你轉帳",
+        "对方已收款",
+        "對方已收款",
+        "已被接收",
+        "已被领取",
+    )
+
+    private val chatTransferConfirmations = listOf("已被接收", "对方已收款", "對方已收款", "已被领取", "已被領取")
+
+    /** 聊天类 App 专用：必须有支付措辞，且有金额（或属于转账确认）。 */
+    fun looksLikeChatPayment(text: String): Boolean {
+        if (text.isBlank()) return false
+        if (chatPaymentPhrases.none { text.contains(it) }) return false
+        if (MoneyParser.extract(text) != null) return true
+        return chatTransferConfirmations.any { text.contains(it) }
+    }
+
+    fun looksLikePayment(text: String): Boolean {
+        if (text.isBlank()) return false
+        val lower = text.lowercase()
+        if (strongActions.any { lower.contains(it) }) return true
+        if (MoneyParser.extract(text) != null) return true
+        // 只留真正像"账"的词。聊天里随口说的"3元"不算，否则群聊会把收件箱刷满。
+        return listOf("余额", "餘額", "尾号", "尾號", "账单", "賬單", "入账", "扣费", "扣費")
+            .any { lower.contains(it) }
+    }
+
+    /** 有金额、又有明确的收付款动作 —— 未登记应用靠这个判断值不值得收。 */
+    fun looksLikeStrongPayment(text: String): Boolean {
+        if (text.isBlank()) return false
+        val hasAmount = MoneyParser.extract(text) != null
+        if (!hasAmount) return false
+        val lower = text.lowercase()
+        return strongActions.any { lower.contains(it) }
+    }
+
+    fun recordSeen(context: Context, packageName: String, accepted: Boolean) {
+        if (packageName.isBlank()) return
+        synchronized(this) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val list = readSeen(prefs).toMutableList()
+            val index = list.indexOfFirst { it.optString("packageName") == packageName }
+            val now = System.currentTimeMillis()
+            if (index >= 0) {
+                val item = list[index]
+                item.put("count", item.optInt("count", 0) + 1)
+                item.put("lastSeenMillis", now)
+                item.put("accepted", accepted)
+                item.put("label", SourceRegistry.labelFor(packageName))
+                list[index] = item
+            } else {
+                list += JSONObject().apply {
+                    put("packageName", packageName)
+                    put("label", SourceRegistry.labelFor(packageName))
+                    put("count", 1)
+                    put("lastSeenMillis", now)
+                    put("accepted", accepted)
+                }
+            }
+            val trimmed = list.sortedByDescending { it.optLong("lastSeenMillis", 0) }.take(60)
+            val array = JSONArray()
+            trimmed.forEach { array.put(it) }
+            prefs.edit().putString(KEY_SEEN, array.toString()).apply()
+        }
+    }
+
+    fun seen(context: Context): List<SeenSource> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val disabled = stringSet(prefs, KEY_DISABLED)
+        val trusted = stringSet(prefs, KEY_TRUSTED)
+        return readSeen(prefs).mapNotNull { item ->
+            val packageName = item.optString("packageName")
+            if (packageName.isBlank()) return@mapNotNull null
+            SeenSource(
+                packageName = packageName,
+                label = item.optString("label").ifBlank { SourceRegistry.labelFor(packageName) },
+                count = item.optInt("count", 0),
+                lastSeenMillis = item.optLong("lastSeenMillis", 0),
+                accepted = item.optBoolean("accepted", false),
+                trusted = trusted.contains(packageName),
+                known = SourceRegistry.isKnown(packageName) && !disabled.contains(packageName),
+            )
+        }
+    }
+
+    fun clearSeen(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_SEEN)
+            .apply()
+    }
+
+    private fun readSeen(prefs: android.content.SharedPreferences): List<JSONObject> {
+        val raw = prefs.getString(KEY_SEEN, "[]") ?: "[]"
+        val array = runCatching { JSONArray(raw) }.getOrElse { JSONArray() }
+        return buildList {
+            for (index in 0 until array.length()) {
+                array.optJSONObject(index)?.let(::add)
+            }
+        }
+    }
+
+    private fun stringSet(prefs: android.content.SharedPreferences, key: String): Set<String> {
+        val raw = prefs.getStringSet(key, emptySet()).orEmpty()
+        return raw.filter { it.isNotBlank() }.toSet()
+    }
+}
+
+/**
+ * 同一条通知可能被系统重复投递（更新、分组刷新）。
+ * 这里按「通知 key + 文本指纹」去重，避免同一笔账记两次。
+ */
+object NotificationDedupe {
+    private const val PREFS_NAME = "jier_notification_dedupe"
+    private const val KEY_RECENT = "recent_signatures"
+    private const val MAX_RECORDS = 200
+    private const val TTL_MS = 12 * 60 * 60 * 1000L
+
+    fun shouldProcess(context: Context, notificationKey: String, signature: String): Boolean {
+        val base = notificationKey.ifBlank { signature }
+        if (base.isBlank()) return true
+        // 同一条通知被系统重投（内容没变）时指纹相同 → 只处理第一次；
+        // 内容变了（付款中 → 付款成功）指纹不同 → 当成新事件处理。
+        val fingerprint = if (signature.isBlank()) base else "$base|$signature"
+        synchronized(this) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val now = System.currentTimeMillis()
+            val entries = readEntries(prefs)
+                .filter { now - it.second <= TTL_MS }
+                .toMutableList()
+            val duplicate = entries.any { it.first == fingerprint }
+            entries.removeAll { it.first == fingerprint }
+            entries += fingerprint to now
+            val array = JSONArray()
+            entries.takeLast(MAX_RECORDS).forEach { (name, timestamp) ->
+                array.put(JSONObject().apply { put("key", name); put("at", timestamp) })
+            }
+            prefs.edit().putString(KEY_RECENT, array.toString()).apply()
+            return !duplicate
+        }
+    }
+
+    private fun readEntries(prefs: android.content.SharedPreferences): List<Pair<String, Long>> {
+        val raw = prefs.getString(KEY_RECENT, "[]") ?: "[]"
+        val array = runCatching { JSONArray(raw) }.getOrElse { JSONArray() }
+        return buildList {
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val key = item.optString("key")
+                if (key.isNotBlank()) add(key to item.optLong("at", 0))
+            }
+        }
+    }
+}

@@ -197,7 +197,12 @@ String _compactLedgerLine(LedgerEntry entry) {
   final counterparty = entry.counterpartyName.trim().isEmpty
       ? ''
       : ' 付款方:${_shortLocalAiText(entry.counterpartyName, 10)}';
-  return '$time $type${entry.amount.toStringAsFixed(2)}元 '
+  // 人民币保持"28.00元"这种给模型看的写法；外币才用带符号的格式，
+  // 免得模型把 US$12.34 当成人民币去算。
+  final amountText = entry.currency.isPrimary
+      ? '${entry.amount.toStringAsFixed(2)}元'
+      : entry.currency.format(entry.amount);
+  return '$time $type$amountText '
       '${categoryForId(entry.categoryId).name} $title$merchantText$counterparty';
 }
 /// 洞察页入口：打字问账本。

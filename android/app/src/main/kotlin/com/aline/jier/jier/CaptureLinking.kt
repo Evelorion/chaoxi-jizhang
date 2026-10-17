@@ -25,10 +25,12 @@ object CaptureLinking {
             ),
             merchant = event.merchant,
             counterpartyName = event.counterpartyName,
+            itemName = event.itemName,
             rawBody = event.rawBody.take(420),
             scenario = event.scenario,
             detailSummary = event.detailSummary.take(420),
             amount = amount,
+            currency = event.currency,
             entryType = event.entryType,
             channel = event.channel,
             source = event.source,
@@ -115,6 +117,15 @@ object CaptureLinking {
             else -> event.defaultCategoryId.ifBlank { existing.defaultCategoryId }
         }
 
+        // 币种：谁写了具体币种就听谁的，不能被"没写币种、默认人民币"的那条冲掉。
+        val currency = chooseCurrency(existing, event)
+        // 买的是什么：电商通知里的商品信息最准，其次才是支付通知里顺带写的。
+        val primaryItemName = chooseItemName(
+            existing.itemName,
+            event.itemName,
+            existing.source,
+            event.source,
+        )
         val postedAtMillis = minOf(existing.postedAtMillis, event.postedAtMillis)
         val capturedAt = Instant.ofEpochMilli(postedAtMillis)
             .atOffset(ZoneOffset.UTC)
@@ -129,10 +140,12 @@ object CaptureLinking {
             ),
             merchant = primaryMerchant,
             counterpartyName = primaryCounterpartyName,
+            itemName = primaryItemName,
             rawBody = mergeParagraphs(existing.rawBody, event.rawBody).take(420),
             scenario = primaryScenario,
             detailSummary = mergeParagraphs(existing.detailSummary, event.detailSummary).take(420),
             channel = primaryChannel,
+            currency = currency,
             source = primarySource,
             capturedAt = capturedAt,
             postedAtMillis = postedAtMillis,
@@ -151,6 +164,10 @@ object CaptureLinking {
         if (delta > matchWindowMillis(capture, event)) return false
 
         if (event.amount != null && abs(capture.amount - event.amount) > 0.009) {
+            return false
+        }
+        // 金额一样但币种不同（$5 和 ¥5）绝不能合并成同一笔。
+        if (event.amount != null && event.currency != capture.currency) {
             return false
         }
 
@@ -188,6 +205,8 @@ object CaptureLinking {
         "pinduoduo" -> "拼多多"
         "xianyu" -> "闲鱼"
         "bank" -> "银行卡"
+        "wallet" -> "数字钱包"
+        "otherPay" -> "其他应用"
         else -> "通知"
     }
 
@@ -211,7 +230,7 @@ object CaptureLinking {
 
     fun isShoppingSource(source: String): Boolean = source in shoppingSources
 
-    private val paymentSources = setOf("wechat", "alipay", "googlePay", "bank")
+    private val paymentSources = setOf("wechat", "alipay", "googlePay", "bank", "wallet", "otherPay")
     private val shoppingSources = setOf("taobao", "jd", "pinduoduo", "xianyu")
 
     private fun stableCaptureId(event: NotificationEvent): String {
@@ -249,6 +268,21 @@ object CaptureLinking {
             existing.isBlank() || existingGeneric -> incoming
             promoteIncoming -> incoming
             incoming.length > existing.length -> incoming
+            else -> existing
+        }
+    }
+
+    /** 商品名：购物来源（淘宝/京东…）写的比支付来源更可信。 */
+    private fun chooseItemName(
+        existing: String,
+        incoming: String,
+        existingSource: String,
+        incomingSource: String,
+    ): String {
+        return when {
+            existingSource in shoppingSources && existing.isNotBlank() -> existing
+            incomingSource in shoppingSources && incoming.isNotBlank() -> incoming
+            incoming.isNotBlank() -> incoming
             else -> existing
         }
     }
@@ -337,11 +371,28 @@ object CaptureLinking {
         }
     }
 
-    private fun sourcePriority(source: String): Int = when {
-        source in paymentSources && source != "bank" -> 30
-        source == "bank" -> 25
-        source in shoppingSources -> 20
+    private fun sourcePriority(source: String): Int = when (source) {
+        "wechat", "alipay", "googlePay" -> 30
+        "wallet" -> 28
+        "bank" -> 25
+        "taobao", "jd", "pinduoduo", "xianyu" -> 20
+        "otherPay" -> 10
         else -> 0
+    }
+
+    /**
+     * 币种取值。
+     *
+     * 银行通知写"12.34 USD"，微信通知只写"付款成功 12.34"（默认人民币）：
+     * 合并时如果按"来源优先级"取微信，就会把美元改回人民币 —— 那是错账。
+     * 所以规则是：**明确的外币 > 默认人民币**；两边都是外币时听银行的。
+     */
+    private fun chooseCurrency(existing: LedgerCapture, event: NotificationEvent): String {
+        if (existing.currency == event.currency) return existing.currency
+        val fallback = MoneyParser.DEFAULT_CURRENCY
+        if (existing.currency == fallback) return event.currency
+        if (event.currency == fallback) return existing.currency
+        return if (existing.source == "bank") existing.currency else event.currency
     }
 
     private fun chooseMergeKey(existing: String, incoming: String): String {

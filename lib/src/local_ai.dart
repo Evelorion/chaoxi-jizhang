@@ -313,6 +313,8 @@ class AiCaptureFields {
     this.note = '',
     this.mood = ExpenseMood.none,
     this.categoryConfidence = 1,
+    /// 买的具体是什么（例如"手机壳"）。电商通知 + 支付通知合并时，千问可以从两边一起推断。
+    this.item = '',
   });
 
   final String categoryId;
@@ -329,6 +331,23 @@ class AiCaptureFields {
 
   /// 模型对分类的把握（0~1）。太低时先标「待确认」，等你改一次就记住了。
   final double categoryConfidence;
+
+  /// 商品 / 用途（可选）。标题里没有时会补进标题。
+  final String item;
+}
+
+/// 交给千问的"线索"：规则初判 + 历史结论。
+/// 规则是用户写的，历史是千问以前判的；两者都只是提示，最终由这一轮的千问决定。
+class CaptureAiHint {
+  const CaptureAiHint({
+    this.ruleCategoryId = '',
+    this.rulePattern = '',
+    this.historyCategoryId,
+  });
+
+  final String ruleCategoryId;
+  final String rulePattern;
+  final String? historyCategoryId;
 }
 
 /// 把用户配置的分类规则写进提示词：命中关键词就必须用指定的分类和标签。
@@ -345,6 +364,38 @@ String _describeCaptureRules(List<CategorizationRule> rules) {
   ];
   return '用户自己设置的分类规则（命中就用指定的分类和标签，优先于你的判断）：\n'
       '${lines.join('\n')}\n';
+}
+
+
+/// 把一条通知写成给千问看的一行：**固定 10 列**，空着的列留空，
+/// 这样小模型不用猜"这一列是什么"。
+String _capturePromptLine(
+  int index,
+  AutoCaptureRecord capture,
+  CaptureAiHint? hint,
+) {
+  final sources = <String>{
+    capture.source.label,
+    ...capture.relatedSources.map((item) => item.label),
+  }.join('+');
+  final ruleCell = hint == null || hint.ruleCategoryId.isEmpty
+      ? ''
+      : hint.rulePattern.isEmpty
+      ? hint.ruleCategoryId
+      : '${hint.ruleCategoryId}（命中${hint.rulePattern}）';
+  final bodyLimit = capture.relatedSources.isEmpty ? 70 : 110;
+  return [
+    '$index',
+    capture.entryType == EntryType.income ? '收入' : '支出',
+    _shortLocalAiText(capture.title, 24),
+    _shortLocalAiText(capture.merchant, 18),
+    _shortLocalAiText(capture.counterpartyName, 12),
+    _shortLocalAiText(capture.itemName, 18),
+    sources,
+    ruleCell,
+    hint?.historyCategoryId ?? '',
+    _shortLocalAiText(capture.rawBody, bodyLimit),
+  ].join('|');
 }
 
 /// 默认填写规范，用户可以在设置里改。
@@ -374,6 +425,7 @@ Future<LocalAiCaptureBatch?> classifyCapturesWithAi(
   LocalAiModel model, {
   String spec = defaultAiCaptureSpec,
   List<CategorizationRule> rules = const [],
+  Map<String, CaptureAiHint> hints = const {},
 }) async {
   if (!localAiInferenceSupported || captures.isEmpty) {
     return const LocalAiCaptureBatch.empty();
@@ -390,11 +442,7 @@ Future<LocalAiCaptureBatch?> classifyCapturesWithAi(
       final batch = captures.skip(start).take(6).toList();
       final lines = <String>[
         for (var i = 0; i < batch.length; i++)
-          '$i|${batch[i].entryType == EntryType.income ? '收入' : '支出'}'
-              '|${_shortLocalAiText(batch[i].title, 24)}'
-              '|${_shortLocalAiText(batch[i].merchant, 18)}'
-              '|${_shortLocalAiText(batch[i].counterpartyName, 12)}'
-              '|${_shortLocalAiText(batch[i].rawBody, 70)}',
+          _capturePromptLine(i, batch[i], hints[batch[i].id]),
       ];
       final categoryIds = appCategories.map((c) => c.id).join(',');
       final response = await llama
@@ -410,24 +458,29 @@ Future<LocalAiCaptureBatch?> classifyCapturesWithAi(
                 role: 'user',
                 content:
                     '按「新增支出」表单的字段，为每条支付通知生成一条完整账单。\n'
-                    '表单字段：标题 t｜商户 m｜付款人/收款方 p｜分类 c｜标签 g｜备注 n｜心情 d\n'
+                    '表单字段：标题 t｜商户 m｜付款人/收款方 p｜分类 c｜标签 g｜备注 n｜心情 d｜商品 i\n'
                     '（金额、支付渠道、地址由应用负责，你不要输出）\n'
                     '心情 d 只能从这些里选一个：none 无心情｜angry 冲动解压｜happy 开心庆祝｜'
                     'tired 疲惫犒劳｜sad emo抚慰｜chill 平静松弛\n'
                     '风格要求：$spec\n'
                     '${_describeCaptureRules(rules)}'
-                    '每行格式：序号|收支|标题|商家|对象|通知原文。\n'
+                    '每行格式：序号|收支|标题|商家|对象|商品|来源|规则初判|历史|通知原文（空着的列表示没有信息）。\n'
+                    '规则初判和历史只是线索：如果通知内容明显不属于那个分类，必须改成正确的分类。\n'
+                    '如果一条记录同时有电商和支付来源（同笔来源出现淘宝/京东/拼多多），'
+                    '说明是"在平台下单、用微信或支付宝付款"：标题写成「平台 商品」，'
+                    '商品 i 填买的东西，分类按商品实质判断。\n'
                     '可用分类ID：$categoryIds。\n'
                     '只输出 JSON，键是序号，值是对象：'
-                    '{"t":"标题","m":"商户","p":"付款人/收款方","c":"分类ID","cc":0.9,"g":["标签"],"n":"备注","d":"心情"}\n'
+                    '{"t":"标题","m":"商户","p":"付款人/收款方","c":"分类ID","cc":0.9,"g":["标签"],"n":"备注","d":"心情","i":"商品"}\n'
                     'cc 是你对分类的把握（0~1），拿不准就写小一点。\n'
-                    '示例：{"0":{"t":"麦当劳 午餐","m":"麦当劳","p":"","c":"food","g":["外卖"],"n":"工作日午餐","d":"chill"}}\n'
+                    '示例：{"0":{"t":"淘宝 手机壳","m":"山野杂货店","p":"","c":"shopping","cc":0.9,"g":["网购"],"n":"淘宝下单","d":"chill","i":"手机壳"}}\n'
                     '实事求是：通知里没写的信息一律留空（p 没有明确写出对方就填空字符串），'
                     '严禁把商家名抄成付款方，严禁编造。分类必须是上面列表里的 ID。\n${lines.join('\n')}\n/no_think',
               ),
             ],
             template: 'chatml',
-            maxTokens: 300,
+            // 多了商品 i 字段，给一点余量，减少 JSON 被截断的概率。
+            maxTokens: 360,
             temperature: 0.1,
           )
           .join();
@@ -570,6 +623,7 @@ Map<String, AiCaptureFields> parseAiCaptureFields(
         categoryId: categoryId,
         title: title,
         merchant: merchant,
+        item: _cleanAiField(raw['i'], 20),
         // 实事求是：付款人/收款方必须是通知里真实写出的"对方"。
         // 模型把商家名或标题抄进来时一律丢掉，宁可为空也不编。
         counterparty: _cleanAiCounterparty(raw['p'], title, merchant),

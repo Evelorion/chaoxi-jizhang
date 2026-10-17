@@ -43,6 +43,9 @@ part 'local_ledger_query.dart';
 part 'local_ledger_search.dart';
 part 'local_ledger_alerts.dart';
 part 'local_ledger_stats.dart';
+part 'local_currency.dart';
+part 'ui_ai_assistant.dart';
+part 'ui_settings_extras.dart';
 
 const _uuid = Uuid();
 const _ledgerFileName = 'chaoxi_vault.enc';
@@ -206,6 +209,8 @@ bool isCaptureTemplateTrusted(CaptureTemplate? template) =>
 int captureCorrelationScore(LedgerEntry entry, AutoCaptureRecord capture) {
   if (entry.autoProfileId != capture.profileId) return 0;
   if (entry.type != capture.entryType) return 0;
+  // 币种不同就不是同一笔：US$5 和 ¥5 不能靠"金额一样"合并。
+  if (entry.currency != capture.currency) return 0;
   var score = 0;
   final sameAmount =
       entry.amount > 0 &&
@@ -508,13 +513,22 @@ class _LedgerRootPageState extends ConsumerState<LedgerRootPage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final controller = ref.read(ledgerControllerProvider.notifier);
+    final inBackground = state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached;
+    controller.setAppInBackground(inBackground);
     if (state == AppLifecycleState.resumed) {
       controller.refreshNotificationPermission();
       controller.refreshBiometricAvailability();
       controller.syncAutoCapturedEntries(silent: true);
+      return;
     }
     if (state == AppLifecycleState.paused) {
       controller.lockIfQuickLockEnabled();
+    }
+    if (state == AppLifecycleState.hidden) {
+      // 新的生命周期回调：多窗口 / 被盖住时也继续把队列消化掉。
+      controller.syncAutoCapturedEntries(silent: true);
     }
   }
 
@@ -676,13 +690,45 @@ class LedgerController extends StateNotifier<LedgerViewState> {
   Timer? _drainTimer;
   bool _drainServiceRunning = false;
 
+  /// 当前是否在后台（由根页面同步过来）。
+  bool _inBackground = false;
+
+  /// 后台还有账单要整理时的"最晚什么时候必须上锁"。
+  Timer? _backgroundLockTimer;
+
+  void setAppInBackground(bool value) {
+    _inBackground = value;
+    if (!value) {
+      _backgroundLockTimer?.cancel();
+      _backgroundLockTimer = null;
+    }
+  }
+
   void _updateDrainService({required int pending}) {
+    // 让界面知道"还有多少条在排队"，首页和设置页都靠它说人话。
+    if (state.pendingCaptures != pending ||
+        state.drainActive != (pending > 0)) {
+      state = state.copyWith(
+        pendingCaptures: pending,
+        drainActive: pending > 0,
+      );
+    }
     if (pending <= 0) {
       _drainTimer?.cancel();
       _drainTimer = null;
       if (_drainServiceRunning) {
         _drainServiceRunning = false;
         unawaited(_autoCaptureBridge.stopDrainService());
+      }
+      // 队列清空之后才允许"切后台立刻上锁"。
+      // 之前是先上锁再整理，锁一上就没法写账本，后台永远处理不完。
+      if (_inBackground && (state.book?.settings.quickLockOnBackground ?? false)) {
+        _backgroundLockTimer?.cancel();
+        _backgroundLockTimer = Timer(const Duration(seconds: 5), () {
+          if (_inBackground && !state.locked) {
+            unawaited(lockVault(silent: true));
+          }
+        });
       }
       return;
     }
@@ -700,6 +746,7 @@ class LedgerController extends StateNotifier<LedgerViewState> {
   @override
   void dispose() {
     _drainTimer?.cancel();
+    _backgroundLockTimer?.cancel();
     super.dispose();
   }
 
@@ -803,9 +850,22 @@ class LedgerController extends StateNotifier<LedgerViewState> {
 
   Future<void> lockIfQuickLockEnabled() async {
     final book = state.book;
-    if (book != null && book.settings.quickLockOnBackground) {
+    if (book == null || !book.settings.quickLockOnBackground) return;
+    _backgroundLockTimer?.cancel();
+    // 切后台先给一小段"宽限期"（30 秒），顺手再整理一次：
+    // 刚收到的通知往往就是这个时间段进来的，立刻上锁等于把它们永久卡在队列里。
+    unawaited(syncAutoCapturedEntries(silent: true));
+    _backgroundLockTimer = Timer(const Duration(seconds: 30), () async {
+      if (state.locked || !_inBackground) return;
+      if (state.pendingCaptures > 0 || _drainServiceRunning) {
+        // 队列里还有货：锁上就写不了加密账本，先让后台继续消化，最多 10 分钟。
+        _backgroundLockTimer = Timer(const Duration(minutes: 10), () {
+          if (!state.locked) unawaited(lockVault(silent: true));
+        });
+        return;
+      }
       await lockVault(silent: true);
-    }
+    });
   }
 
   Future<void> resetVault() async {
@@ -1340,15 +1400,19 @@ class LedgerController extends StateNotifier<LedgerViewState> {
 
     // 记账用小模型：装了多个模型时，自动用最小的那个跑通知解析。
     final aiModel = await _captureModelFor(book.settings);
-    // 通知的字段和分类全部由千问生成：没跑上模型的记录**留在队列里**等下一轮，
-    // 绝不先用规则拼一条半成品记进账本。
-    // 先看缓存：同一个商户千问只判断一次，之后直接复用它的结论。
+
+    // ① 用户规则先跑一遍（0ms）：给每条通知一个"先这么记"的初判，
+    //    同时把"命中了哪条规则"作为线索交给千问 —— 规则是线索，不是终审。
+    final ruleVerdicts = <String, CaptureRuleVerdict>{
+      for (final capture in allowedCaptures)
+        capture.id: ruleVerdictForCapture(book, capture),
+    };
+    // ② 历史结论（千问以前学过的商户分类 / 通知模板）：现在只当线索和兜底，
+    //    不再因为"有缓存"就跳过千问 —— 你要的是每条都由 AI 过一遍。
     final cachedCategories = applyMerchantCategoryCache(
       book.merchantCategories,
       allowedCaptures,
     );
-    // 模板快路径：同一个 App 的同类通知见过够多次之后，直接复用结论，不问模型。
-    // 顺序很重要：商户缓存优先于模板 —— 你手动改过的分类要压过模板。
     final templateHits = <String, String>{};
     for (final capture in allowedCaptures) {
       if (cachedCategories.containsKey(capture.id)) continue;
@@ -1357,86 +1421,62 @@ class LedgerController extends StateNotifier<LedgerViewState> {
         templateHits[capture.id] = template!.categoryId;
       }
     }
-    // 转账不需要模型判断：钱从谁到谁是通知里的事实，分类固定为「转账」。
-    // 转账也不算消费/收入，所以直接走确定性路径，既快又不会算错账。
+    // ③ 转账不需要模型判断：钱从谁到谁是通知里的事实，分类固定为「转账」。
+    //    转账也不算消费/收入，所以直接走确定性路径，既快又不会算错账。
     final transferHits = <String, String>{
       for (final capture in allowedCaptures)
         if (capture.entryType == EntryType.transfer) capture.id: 'transfer',
     };
+    // ④ 其余每条通知都交给千问做**最终判断**：规则、缓存、模板都只是提示，
+    //    千问和规则冲突时以千问为准（并记一次「AI 纠错」）。
     final needAi = allowedCaptures
-        .where(
-          (capture) =>
-              !cachedCategories.containsKey(capture.id) &&
-              !templateHits.containsKey(capture.id) &&
-              !transferHits.containsKey(capture.id),
-        )
+        .where((capture) => !transferHits.containsKey(capture.id))
         .toList();
+    final aiHints = <String, CaptureAiHint>{
+      for (final capture in needAi)
+        capture.id: CaptureAiHint(
+          ruleCategoryId: ruleVerdicts[capture.id]!.categoryId,
+          rulePattern: ruleVerdicts[capture.id]!.pattern,
+          historyCategoryId:
+              cachedCategories[capture.id] ?? templateHits[capture.id],
+        ),
+    };
     final aiBatch = needAi.isEmpty
         ? const LocalAiCaptureBatch.empty()
         : await classifyCapturesWithAi(
             needAi,
             aiModel,
             spec: book.settings.aiCaptureSpec,
-            // 用户自己配的分类规则直接交给千问遵守，规则仍然由用户说了算。
+            // 用户自己配的分类规则交给千问参考；它可以纠正明显不对的规则。
             rules: book.customRules,
+            hints: aiHints,
           );
-    // 模型没跑上：整批留在队列里等下一轮（不是丢弃）。
+    // 模型整个没跑上：整批留在队列里等下一轮（不是丢弃）。
     if (aiBatch == null) return;
     final aiFields = aiBatch.fields;
-    final fields = <String, AiCaptureFields>{
-      for (final entry in cachedCategories.entries)
-        entry.key: AiCaptureFields(
-          categoryId: entry.value,
-          title: '',
-          merchant: '',
-          counterparty: '',
-          tags: const [],
-        ),
-      for (final entry in templateHits.entries)
-        entry.key: AiCaptureFields(
-          categoryId: entry.value,
-          title: '',
-          merchant: '',
-          counterparty: '',
-          tags: const [],
-        ),
-      for (final entry in transferHits.entries)
-        entry.key: AiCaptureFields(
-          categoryId: entry.value,
-          title: '',
-          merchant: '',
-          counterparty: '',
-          tags: const [],
-        ),
-      ...aiFields,
+    // 千问跑过、但没给出可用字段的：用规则 / 历史结论兜底落账，并标「待确认」。
+    final needsReview = <String>{
+      ...aiBatch.unresolved,
+      for (final capture in needAi)
+        if (!aiFields.containsKey(capture.id)) capture.id,
     };
-    // 千问跑过但怎么都解析不出来的：按「待确认」落账，不能因为一次失败就把通知丢掉。
-    final needsReview = aiBatch.unresolved;
-    final readyCaptures = allowedCaptures
-        .where(
-          (capture) =>
-              fields.containsKey(capture.id) ||
-              needsReview.contains(capture.id),
-        )
-        .toList();
-    // 跑不上的留着，其它（含被策略忽略的）才算处理完。
-    final waiting = allowedCaptures.length - readyCaptures.length;
-    final ackList = captures
-        .where(
-          (capture) =>
-              !allowedCaptures.contains(capture) ||
-              fields.containsKey(capture.id),
-        )
-        .toList();
-    if (readyCaptures.isEmpty) {
-      _updateDrainService(pending: waiting);
-      state = state.copyWith(
-        lastAutoSyncAt: DateTime.now(),
-        noticeMessage: silent
-            ? state.noticeMessage
-            : '千问暂时没跑起来，$waiting 条通知先留在队列里，装好模型后会自动记账。',
+    // 有 AI 结果、有兜底，这一轮每条都能落账了。
+    final readyCaptures = allowedCaptures;
+    final ackList = captures;
+
+    CaptureClassification classificationFor(AutoCaptureRecord capture) {
+      final hint = cachedCategories[capture.id] ?? templateHits[capture.id];
+      return resolveCaptureClassification(
+        book: book,
+        capture: capture,
+        rule: ruleVerdicts[capture.id]!,
+        aiFields: aiFields[capture.id],
+        hintCategoryId: hint,
+        hintSource: cachedCategories.containsKey(capture.id)
+            ? CaptureClassifySource.cached
+            : CaptureClassifySource.template,
+        needsReview: needsReview.contains(capture.id),
       );
-      return;
     }
 
     final workingEntries = [...book.entries];
@@ -1448,8 +1488,8 @@ class LedgerController extends StateNotifier<LedgerViewState> {
     var sequence = book.captureSequence;
 
     for (final capture in readyCaptures) {
-      // 千问这次没给出可用字段的，落账时标「待确认」，等你扫一眼。
-      final captureNeedsReview = needsReview.contains(capture.id);
+      // 这一条的最终分类：AI 优先，规则/历史结论兜底。
+      final classification = classificationFor(capture);
       final sameIdIndex = workingEntries.indexWhere(
         (entry) => entry.id == capture.id,
       );
@@ -1469,8 +1509,8 @@ class LedgerController extends StateNotifier<LedgerViewState> {
           workingEntries[sameIdIndex],
           capture,
           book,
-          aiFields: fields[capture.id],
-          needsReview: captureNeedsReview,
+          aiFields: aiFields[capture.id],
+          classification: classification,
         );
         updatedCount++;
         continue;
@@ -1497,8 +1537,8 @@ class LedgerController extends StateNotifier<LedgerViewState> {
           workingEntries[mergeIndex],
           capture,
           book,
-          aiFields: fields[capture.id],
-          needsReview: captureNeedsReview,
+          aiFields: aiFields[capture.id],
+          classification: classification,
         );
         updatedCount++;
         continue;
@@ -1507,8 +1547,8 @@ class LedgerController extends StateNotifier<LedgerViewState> {
       final candidate = await _captureToEntry(
         capture,
         book,
-        aiFields: fields[capture.id],
-        needsReview: captureNeedsReview,
+        aiFields: aiFields[capture.id],
+        classification: classification,
       );
       if (_containsSimilarAutoEntry(workingEntries, candidate)) {
         continue;
@@ -1536,14 +1576,23 @@ class LedgerController extends StateNotifier<LedgerViewState> {
         templates = rememberCaptureTemplate(templates, capture, captureFields);
       }
     }
-    // 统计这次走了哪条路，用来验证"越用越少依赖 AI"。
+    // 统计这次走了哪条路：多少条是 AI 现算的、多少条 AI 纠正了规则、多少条靠规则兜底。
     final pathStats = {...book.capturePathStats};
     void bump(String key, int count) {
       if (count > 0) pathStats[key] = (pathStats[key] ?? 0) + count;
     }
+    final classifications = {
+      for (final capture in readyCaptures) capture.id: classificationFor(capture),
+    };
     bump('template', templateHits.length);
     bump('cache', cachedCategories.length);
     bump('ai', aiFields.length);
+    bump('rule', classifications.values
+        .where((item) => item.source == CaptureClassifySource.rule)
+        .length);
+    bump('ruleFixed', classifications.values
+        .where((item) => item.aiOverrodeRule)
+        .length);
     final updatedBook = book.copyWith(
       entries: [...workingEntries]
         ..sort((a, b) => b.occurredAt.compareTo(a.occurredAt)),
@@ -1561,7 +1610,7 @@ class LedgerController extends StateNotifier<LedgerViewState> {
     );
     final backlog = pending.length - captures.length;
     // 队列里还有货 → 让前台服务把进程留住继续消化；空了就停掉。
-    _updateDrainService(pending: backlog + waiting);
+    _updateDrainService(pending: backlog);
     final reviewCount = readyCaptures
         .where((capture) => needsReview.contains(capture.id))
         .length;
@@ -1569,7 +1618,6 @@ class LedgerController extends StateNotifier<LedgerViewState> {
       if (createdCount > 0) '$createdCount 笔新增',
       if (updatedCount > 0) '$updatedCount 笔合并更新',
       if (reviewCount > 0) '$reviewCount 条已记为待确认',
-      if (waiting > 0) '还有 $waiting 条等千问处理',
       if (backlog > 0) '另有 $backlog 条排队中',
     ].join('，');
     if (_sessionPassphrase != passphrase ||
@@ -1608,15 +1656,18 @@ class LedgerController extends StateNotifier<LedgerViewState> {
     AutoCaptureRecord capture,
     LedgerBook book, {
     AiCaptureFields? aiFields,
-    bool needsReview = false,
+    CaptureClassification? classification,
   }) async {
-    // 转账的分类是确定的（不是推测），也不参与消费/收入统计。
-    final categoryId = capture.entryType == EntryType.transfer
-        ? 'transfer'
-        : (aiFields?.categoryId ??
-              (capture.entryType == EntryType.expense
-                  ? resolveDefaultExpenseCategoryId(book.settings)
-                  : _fallbackCategoryIdForType(EntryType.income)));
+    // 分类优先级：AI 的结论 > 历史结论 > 用户规则初判（规则兜底时标待确认）。
+    final resolved =
+        classification ??
+        resolveCaptureClassification(
+          book: book,
+          capture: capture,
+          rule: ruleVerdictForCapture(book, capture),
+          aiFields: aiFields,
+        );
+    final categoryId = resolved.categoryId;
     final displaySource = capture.source.isShoppingSource
         ? capture.source
         : capture.relatedSources.firstWhereOrNull(
@@ -1661,22 +1712,32 @@ class LedgerController extends StateNotifier<LedgerViewState> {
         ? aiCounterparty
         : capture.counterpartyName;
     final aiTitle = aiFields?.title ?? '';
+    // 买的是什么：电商通知里"商品：手机壳"这类信息，或者千问从两边推断出来的。
+    final aiItem = (aiFields?.item ?? '').trim();
+    final autoTitle = buildAutoCaptureDisplayTitle(
+      source: displaySource,
+      scenario: capture.scenario,
+      merchant: resolvedMerchant,
+      counterpartyName: resolvedCounterparty,
+    );
+    var titleText = aiTitle.isNotEmpty ? aiTitle : autoTitle;
+    if (aiItem.isNotEmpty && !titleText.contains(aiItem)) {
+      titleText = titleText.isEmpty ? aiItem : '$titleText $aiItem';
+    }
+    if (titleText.length > 32) {
+      titleText = titleText.substring(0, 32);
+    }
     return LedgerEntry(
       id: capture.id,
-      title: aiTitle.isNotEmpty
-          ? aiTitle
-          : buildAutoCaptureDisplayTitle(
-              source: displaySource,
-              scenario: capture.scenario,
-              merchant: resolvedMerchant,
-              counterpartyName: resolvedCounterparty,
-            ),
+      title: titleText,
       merchant: resolvedMerchant,
       counterpartyName: resolvedCounterparty,
       // 备注和心情也是「新增支出」表单里的字段，由千问一起生成；
       // 千问没给备注时保留通知原文，方便日后搜索。
       note: (aiFields?.note.isNotEmpty ?? false)
           ? aiFields!.note
+          : aiItem.isNotEmpty
+          ? '商品：$aiItem'
           : _normalizedAutoCaptureNote(
               detailSummary: capture.detailSummary,
               rawBody: capture.rawBody,
@@ -1695,25 +1756,32 @@ class LedgerController extends StateNotifier<LedgerViewState> {
               if (aiFields.tags.isNotEmpty) 'tags',
               if (aiFields.note.isNotEmpty) 'note',
               if (aiFields.mood != ExpenseMood.none) 'mood',
+              if (aiItem.isNotEmpty) 'itemName',
             },
       amount: capture.amount,
+      currency: capture.currency,
       type: capture.entryType,
       categoryId: categoryId,
       channel: capture.channel,
       occurredAt: DateTime.fromMillisecondsSinceEpoch(capture.postedAtMillis),
       // 资金来源账户：商户、支付渠道、账户是三件事，分开存。
       fundingAccount: extractFundingAccount(capture),
-      tags: [
+      tags: {
         ...sourceTags,
         scenarioLabel,
-        ...?aiFields?.tags,
         // 转账的分类是程序判定的，不能标成「千问整理」。
-        if (aiFields != null && capture.entryType != EntryType.transfer) '千问整理',
-        // 千问自己也没把握：标出来让你扫一眼，改一次它就记住了。
-        if (needsReview ||
-            (aiFields != null && aiFields.categoryConfidence < 0.7))
-          _needsReviewTag,
-      ],
+        if (resolved.source == CaptureClassifySource.ai &&
+            capture.entryType != EntryType.transfer)
+          '千问整理',
+        // 模型没跑起来、退回规则初判时标出来，等模型能跑了再核对。
+        if (resolved.source == CaptureClassifySource.rule) '规则分类',
+        // 用户规则说 A、AI 判断是 B：以 AI 为准，但留个记号方便你回看。
+        if (resolved.aiOverrodeRule) 'AI 纠错',
+        ...?aiFields?.tags,
+        ...resolved.tags,
+        // 千问自己也没把握 / 规则兜底：标出来让你扫一眼，改一次它就记住了。
+        if (resolved.needsReview) _needsReviewTag,
+      }.toList(),
       locationInfo: '',
       autoCaptured: true,
       sourceLabel: capture.source.label,
@@ -1733,6 +1801,8 @@ class LedgerController extends StateNotifier<LedgerViewState> {
       CaptureSource.pinduoduo => settings.pinduoduoEnabled,
       CaptureSource.xianyu => settings.xianyuEnabled,
       CaptureSource.bank => settings.bankEnabled,
+      CaptureSource.wallet => settings.walletEnabled,
+      CaptureSource.otherPay => settings.otherPayEnabled,
       CaptureSource.unknown => false,
     };
   }
@@ -1748,6 +1818,7 @@ class LedgerController extends StateNotifier<LedgerViewState> {
       if (!entry.autoCaptured) return false;
       if (entry.autoProfileId != capture.profileId) return false;
       if (entry.type != capture.entryType) return false;
+      if (entry.currency != capture.currency) return false;
       if ((entry.amount - capture.amount).abs() > 0.009) return false;
       final delta = (_entryEventMillis(entry) - capture.postedAtMillis).abs();
       if (delta > const Duration(minutes: 10).inMilliseconds) return false;
@@ -1870,13 +1941,13 @@ class LedgerController extends StateNotifier<LedgerViewState> {
     AutoCaptureRecord capture,
     LedgerBook book, {
     AiCaptureFields? aiFields,
-    bool needsReview = false,
+    CaptureClassification? classification,
   }) async {
     final candidate = await _captureToEntry(
       capture,
       book,
       aiFields: aiFields,
-      needsReview: needsReview,
+      classification: classification,
     );
     final existingSource = CaptureSource.fromLabelOrUnknown(
       existing.sourceLabel,
@@ -1918,12 +1989,15 @@ class LedgerController extends StateNotifier<LedgerViewState> {
       incoming: candidate.counterpartyName,
       preferIncoming: promoteCapture,
     );
-    // 分类以千问这次给出的结果为准；没有新结果就保留原记录的分类。
-    final mergedCategoryId =
-        aiFields?.categoryId ??
-        (existing.categoryId.isNotEmpty
-            ? existing.categoryId
-            : candidate.categoryId);
+    // 分类以千问这次给出的结果为准；千问没给结果时保留原记录的分类，
+    // 绝不因为"这次模型没跑上"就把已有分类降级。
+    final mergedCategoryId = switch (classification?.source) {
+      CaptureClassifySource.ai => classification!.categoryId,
+      CaptureClassifySource.transfer => 'transfer',
+      _ => existing.categoryId.isNotEmpty
+          ? existing.categoryId
+          : candidate.categoryId,
+    };
     final lockedFields = existing.manualOverrideFields.toSet();
     final mergedOccurredAt = existing.occurredAt.isBefore(candidate.occurredAt)
         ? existing.occurredAt
@@ -2063,6 +2137,7 @@ class LedgerController extends StateNotifier<LedgerViewState> {
       final timeDelta =
           (_entryEventMillis(entry) - _entryEventMillis(candidate)).abs();
       return entry.autoCaptured &&
+          entry.currency == candidate.currency &&
           (entry.id == candidate.id ||
               (entry.autoProfileId == candidate.autoProfileId &&
                   entry.autoMergeKey.isNotEmpty &&
@@ -2478,6 +2553,56 @@ class AndroidAutoCaptureBridge {
       await _channel.invokeMethod<bool>('stopCaptureDrain');
     } catch (_) {}
   }
+
+  /// 通知来源列表：认识的 App + 用户确认过的 + 见过的陌生 App。
+  Future<List<NotificationSourceInfo>> fetchNotificationSources() async {
+    if (!Platform.isAndroid) return const [];
+    final raw = await _channel.invokeMethod<List<dynamic>>(
+      'listNotificationSources',
+    );
+    return (raw ?? const [])
+        .whereType<Map>()
+        .map(NotificationSourceInfo.fromMap)
+        .toList();
+  }
+
+  Future<List<NotificationSourceInfo>> setNotificationSourceEnabled(
+    String packageName,
+    bool enabled,
+  ) async {
+    if (!Platform.isAndroid) return const [];
+    final raw = await _channel.invokeMethod<List<dynamic>>(
+      'setNotificationSourceEnabled',
+      {'packageName': packageName, 'enabled': enabled},
+    );
+    return (raw ?? const [])
+        .whereType<Map>()
+        .map(NotificationSourceInfo.fromMap)
+        .toList();
+  }
+
+  Future<void> openBatteryOptimizationSettings() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod<void>('openBatteryOptimizationSettings');
+    } catch (_) {}
+  }
+
+  /// 通知原文的处理状态：手动补记之后把这条标成已处理。
+  Future<void> markRawNotificationStatus(
+    String id, {
+    required String status,
+    String note = '',
+  }) async {
+    if (!Platform.isAndroid || id.isEmpty) return;
+    try {
+      await _channel.invokeMethod<void>('markRawNotificationStatus', {
+        'id': id,
+        'status': status,
+        'note': note,
+      });
+    } catch (_) {}
+  }
 }
 
 class AndroidWindowPrivacyBridge {
@@ -2581,6 +2706,8 @@ class LedgerViewState {
     this.errorMessage,
     this.noticeMessage,
     this.lastAutoSyncAt,
+    this.pendingCaptures = 0,
+    this.drainActive = false,
   });
 
   factory LedgerViewState.initial() => const LedgerViewState(
@@ -2607,6 +2734,12 @@ class LedgerViewState {
   final String? noticeMessage;
   final DateTime? lastAutoSyncAt;
 
+  /// 还有多少条通知排队等 AI 整理（首页 / 设置页都用它说人话）。
+  final int pendingCaptures;
+
+  /// 后台整理服务是否在跑。
+  final bool drainActive;
+
   bool get canShowShell =>
       !initializing && !onboardingRequired && !locked && book != null;
 
@@ -2623,6 +2756,8 @@ class LedgerViewState {
     Object? errorMessage = _unset,
     Object? noticeMessage = _unset,
     DateTime? lastAutoSyncAt,
+    int? pendingCaptures,
+    bool? drainActive,
   }) {
     return LedgerViewState(
       initializing: initializing ?? this.initializing,
@@ -2642,6 +2777,8 @@ class LedgerViewState {
           ? this.noticeMessage
           : noticeMessage as String?,
       lastAutoSyncAt: lastAutoSyncAt ?? this.lastAutoSyncAt,
+      pendingCaptures: pendingCaptures ?? this.pendingCaptures,
+      drainActive: drainActive ?? this.drainActive,
     );
   }
 }
@@ -2662,6 +2799,7 @@ enum PaymentChannel {
   wechatPay('微信支付'),
   alipay('支付宝'),
   googlePay('Google Pay'),
+  wallet('数字钱包'),
   savings('储蓄'),
   other('其他');
 
@@ -2679,6 +2817,8 @@ enum CaptureSource {
   pinduoduo('拼多多'),
   xianyu('闲鱼'),
   bank('银行卡'),
+  wallet('数字钱包'),
+  otherPay('其他应用'),
   unknown('未知');
 
   const CaptureSource(this.label);
@@ -2688,7 +2828,9 @@ enum CaptureSource {
   bool get isPaymentSource =>
       this == CaptureSource.wechat ||
       this == CaptureSource.alipay ||
-      this == CaptureSource.googlePay;
+      this == CaptureSource.googlePay ||
+      this == CaptureSource.wallet ||
+      this == CaptureSource.otherPay;
 
   bool get isShoppingSource =>
       this == CaptureSource.taobao ||
@@ -3130,6 +3272,7 @@ class LedgerEntry {
     this.manualOverrideFields = const [],
     this.fundingAccount = '',
     this.inferredFields = const {},
+    this.currency = Currency.cny,
   });
 
   final String id;
@@ -3138,6 +3281,10 @@ class LedgerEntry {
   final String counterpartyName;
   final String note;
   final double amount;
+
+  /// 这笔钱是什么币种。通知里写了 USD/HK$/€ 就按外币记，
+  /// 不会再把美元当成人民币；没写才默认人民币。
+  final Currency currency;
   final EntryType type;
   final String categoryId;
   final PaymentChannel channel;
@@ -3171,6 +3318,7 @@ class LedgerEntry {
     String? counterpartyName,
     String? note,
     double? amount,
+    Currency? currency,
     EntryType? type,
     String? categoryId,
     PaymentChannel? channel,
@@ -3197,6 +3345,7 @@ class LedgerEntry {
       counterpartyName: counterpartyName ?? this.counterpartyName,
       note: note ?? this.note,
       amount: amount ?? this.amount,
+      currency: currency ?? this.currency,
       type: type ?? this.type,
       categoryId: categoryId ?? this.categoryId,
       channel: channel ?? this.channel,
@@ -3225,6 +3374,7 @@ class LedgerEntry {
     'counterpartyName': counterpartyName,
     'note': note,
     'amount': amount,
+    'currency': currency.code,
     'type': type.name,
     'categoryId': categoryId,
     'channel': channel.name,
@@ -3252,6 +3402,7 @@ class LedgerEntry {
     counterpartyName: json['counterpartyName'] as String? ?? '',
     note: json['note'] as String? ?? '',
     amount: (json['amount'] as num).toDouble(),
+    currency: Currency.of(json['currency'] as String?),
     type: EntryType.values.byName(json['type'] as String),
     categoryId: json['categoryId'] as String,
     channel: PaymentChannel.values.byName(json['channel'] as String),
@@ -3441,6 +3592,9 @@ class VaultSettings {
     required this.pinduoduoEnabled,
     required this.xianyuEnabled,
     required this.bankEnabled,
+    this.walletEnabled = true,
+    this.otherPayEnabled = true,
+    this.currencyRates = const {},
     this.aiCaptureSpec = defaultAiCaptureSpec,
     this.voiceInputEnabled = true,
     this.locationMode = LocationTrackingMode.off,
@@ -3464,6 +3618,12 @@ class VaultSettings {
   final bool pinduoduoEnabled;
   final bool xianyuEnabled;
   final bool bankEnabled;
+  final bool walletEnabled;
+  final bool otherPayEnabled;
+
+  /// 手动汇率：币种代码 → 1 单位该币种等于多少人民币。
+  /// 留空就不折算，界面上如实标注"未折算"，不会假装算对。
+  final Map<String, double> currencyRates;
 
   /// 让千问按什么风格生成账单字段，用户可以在设置里改。
   final String aiCaptureSpec;
@@ -3489,6 +3649,9 @@ class VaultSettings {
     'pinduoduoEnabled': pinduoduoEnabled,
     'xianyuEnabled': xianyuEnabled,
     'bankEnabled': bankEnabled,
+    'walletEnabled': walletEnabled,
+    'otherPayEnabled': otherPayEnabled,
+    'currencyRates': currencyRates,
     'aiCaptureSpec': aiCaptureSpec,
     'voiceInputEnabled': voiceInputEnabled,
     'locationMode': locationMode.name,
@@ -3514,6 +3677,21 @@ class VaultSettings {
     pinduoduoEnabled: json['pinduoduoEnabled'] as bool? ?? true,
     xianyuEnabled: json['xianyuEnabled'] as bool? ?? true,
     bankEnabled: json['bankEnabled'] as bool? ?? true,
+    walletEnabled: json['walletEnabled'] as bool? ?? true,
+    otherPayEnabled: json['otherPayEnabled'] as bool? ?? true,
+    currencyRates: (json['currencyRates'] as Map?)?.entries
+            .where((item) => item.value is num)
+            .map(
+              (item) => MapEntry(
+                item.key.toString(),
+                (item.value as num).toDouble(),
+              ),
+            )
+            .fold<Map<String, double>>(
+              {},
+              (map, entry) => map..[entry.key] = entry.value,
+            ) ??
+        const {},
     aiCaptureSpec: json['aiCaptureSpec'] as String? ?? defaultAiCaptureSpec,
     voiceInputEnabled: json['voiceInputEnabled'] as bool? ?? true,
     locationMode: LocationTrackingMode.values.firstWhere(
@@ -3541,6 +3719,9 @@ class VaultSettings {
     bool? pinduoduoEnabled,
     bool? xianyuEnabled,
     bool? bankEnabled,
+    bool? walletEnabled,
+    bool? otherPayEnabled,
+    Map<String, double>? currencyRates,
     String? aiCaptureSpec,
     bool? voiceInputEnabled,
     LocationTrackingMode? locationMode,
@@ -3568,6 +3749,9 @@ class VaultSettings {
       pinduoduoEnabled: pinduoduoEnabled ?? this.pinduoduoEnabled,
       xianyuEnabled: xianyuEnabled ?? this.xianyuEnabled,
       bankEnabled: bankEnabled ?? this.bankEnabled,
+      walletEnabled: walletEnabled ?? this.walletEnabled,
+      otherPayEnabled: otherPayEnabled ?? this.otherPayEnabled,
+      currencyRates: currencyRates ?? this.currencyRates,
       aiCaptureSpec: aiCaptureSpec ?? this.aiCaptureSpec,
       voiceInputEnabled: voiceInputEnabled ?? this.voiceInputEnabled,
       locationMode: locationMode ?? this.locationMode,
@@ -4308,10 +4492,12 @@ class AutoCaptureRecord {
     required this.title,
     required this.merchant,
     this.counterpartyName = '',
+    this.itemName = '',
     required this.rawBody,
     required this.scenario,
     required this.detailSummary,
     required this.amount,
+    this.currency = Currency.cny,
     required this.entryType,
     required this.channel,
     required this.source,
@@ -4328,10 +4514,14 @@ class AutoCaptureRecord {
   final String title;
   final String merchant;
   final String counterpartyName;
+
+  /// 买的具体是什么（电商通知里的"商品：手机壳"这类），可能为空。
+  final String itemName;
   final String rawBody;
   final String scenario;
   final String detailSummary;
   final double amount;
+  final Currency currency;
   final EntryType entryType;
   final PaymentChannel channel;
   final CaptureSource source;
@@ -4349,10 +4539,12 @@ class AutoCaptureRecord {
         title: json['title'] as String,
         merchant: json['merchant'] as String? ?? '未识别商户',
         counterpartyName: json['counterpartyName'] as String? ?? '',
+        itemName: json['itemName'] as String? ?? '',
         rawBody: json['rawBody'] as String? ?? '',
         scenario: json['scenario'] as String? ?? '',
         detailSummary: json['detailSummary'] as String? ?? '',
         amount: (json['amount'] as num).toDouble(),
+        currency: Currency.of(json['currency'] as String?),
         entryType: EntryType.values.byName(json['entryType'] as String),
         channel: PaymentChannel.values.byName(json['channel'] as String),
         source: CaptureSource.fromNameOrUnknown(json['source'] as String?),
@@ -4418,6 +4610,8 @@ String _autoCaptureMatchText(AutoCaptureRecord capture) => [
   capture.title,
   capture.merchant,
   capture.counterpartyName,
+  // 商品名也参与规则匹配：用户写"手机壳"规则时，淘宝通知里"商品：手机壳"能直接命中。
+  capture.itemName,
   capture.detailSummary.replaceAll(_autoCaptureLabelPattern, ' '),
   capture.rawBody,
   capture.scenario,
@@ -4425,17 +4619,30 @@ String _autoCaptureMatchText(AutoCaptureRecord capture) => [
   ...capture.relatedSources.map((item) => item.label),
 ].join(' ').toLowerCase();
 
-(String, List<String>) inferAutoCaptureCategoryId({
-  required LedgerBook book,
-  required AutoCaptureRecord capture,
-}) {
+/// 用户自己配的分类规则：命中就返回那条规则（0ms，可解释）。
+CategorizationRule? matchUserCaptureRule(
+  LedgerBook book,
+  AutoCaptureRecord capture,
+) {
   final lowercase = _autoCaptureMatchText(capture);
   for (final rule in book.customRules) {
     if (rule.pattern.isNotEmpty &&
         lowercase.contains(rule.pattern.toLowerCase())) {
-      return (rule.categoryId, rule.autoTags);
+      return rule;
     }
   }
+  return null;
+}
+
+(String, List<String>) inferAutoCaptureCategoryId({
+  required LedgerBook book,
+  required AutoCaptureRecord capture,
+}) {
+  final rule = matchUserCaptureRule(book, capture);
+  if (rule != null) {
+    return (rule.categoryId, rule.autoTags);
+  }
+  final lowercase = _autoCaptureMatchText(capture);
   final categories = categoriesForType(capture.entryType);
 
   if (capture.entryType == EntryType.expense) {
@@ -4483,6 +4690,148 @@ String _autoCaptureMatchText(AutoCaptureRecord capture) => [
     return (capture.defaultCategoryId, const <String>[]);
   }
   return (_fallbackCategoryIdForType(EntryType.income), const <String>[]);
+}
+
+/// 规则初判：0 毫秒就能给出一个"先这么记"的结论，并且能说清命中了哪条规则。
+class CaptureRuleVerdict {
+  const CaptureRuleVerdict({
+    required this.categoryId,
+    required this.tags,
+    this.pattern = '',
+  });
+
+  final String categoryId;
+  final List<String> tags;
+
+  /// 命中的**用户规则**关键词；空串表示只是关键词/默认分类，不是用户写的规则。
+  final String pattern;
+
+  bool get fromUserRule => pattern.isNotEmpty;
+}
+
+CaptureRuleVerdict ruleVerdictForCapture(
+  LedgerBook book,
+  AutoCaptureRecord capture,
+) {
+  final rule = matchUserCaptureRule(book, capture);
+  final (categoryId, tags) = inferAutoCaptureCategoryId(
+    book: book,
+    capture: capture,
+  );
+  return CaptureRuleVerdict(
+    categoryId: categoryId,
+    tags: tags,
+    pattern: rule?.pattern ?? '',
+  );
+}
+
+/// 最终分类是从哪来的 —— 界面上要能解释"为什么记成这个分类"。
+enum CaptureClassifySource {
+  /// 千问这一轮现算的（用户规则只当提示）。
+  ai,
+
+  /// 商户缓存：千问以前算过，这次直接复用。
+  cached,
+
+  /// 通知模板：同类通知以前学过。
+  template,
+
+  /// 模型没跑起来，先用规则初判兜底（会打「待确认」+「规则分类」）。
+  rule,
+
+  /// 转账：钱从谁到谁是通知里的事实，不需要模型。
+  transfer,
+}
+
+class CaptureClassification {
+  const CaptureClassification({
+    required this.categoryId,
+    required this.tags,
+    required this.source,
+    this.ruleCategoryId = '',
+    this.rulePattern = '',
+    this.aiOverrodeRule = false,
+    this.needsReview = false,
+  });
+
+  final String categoryId;
+  final List<String> tags;
+  final CaptureClassifySource source;
+  final String ruleCategoryId;
+
+  /// 命中过的用户规则词（AI 改掉了规则时用来说明"改的是哪条规则"）。
+  final String rulePattern;
+
+  /// 用户规则给了 A、AI 判断是 B —— 这次分类以 AI 为准，并打上标记。
+  final bool aiOverrodeRule;
+  final bool needsReview;
+
+  /// 给界面看的一句话：这条为什么是这个分类。
+  String get reasonLabel => switch (source) {
+    CaptureClassifySource.ai =>
+      aiOverrodeRule ? 'AI 纠正了规则「$rulePattern」' : 'AI 判断',
+    CaptureClassifySource.cached => '沿用这个商户的历史分类',
+    CaptureClassifySource.template => '沿用同类通知的模板',
+    CaptureClassifySource.rule => '规则初判（模型暂时没跑起来）',
+    CaptureClassifySource.transfer => '转账按通知事实记账',
+  };
+}
+
+/// 一条通知最终的分类结论。
+///
+/// 顺序是：**用户规则 → 千问 → 冲突时听千问**。
+/// - 千问给了结果：用它（就算和规则不一样，也以千问为准，并标记「AI 纠错」）；
+/// - 千问没跑起来：先用商户缓存 / 模板的历史结论；
+/// - 连历史结论也没有：用规则初判兜底，并标记「待确认」。
+CaptureClassification resolveCaptureClassification({
+  required LedgerBook book,
+  required AutoCaptureRecord capture,
+  required CaptureRuleVerdict rule,
+  AiCaptureFields? aiFields,
+  String? hintCategoryId,
+  CaptureClassifySource hintSource = CaptureClassifySource.cached,
+  bool needsReview = false,
+}) {
+  if (capture.entryType == EntryType.transfer) {
+    return CaptureClassification(
+      categoryId: 'transfer',
+      tags: const [],
+      source: CaptureClassifySource.transfer,
+      ruleCategoryId: rule.categoryId,
+      rulePattern: rule.pattern,
+    );
+  }
+  if (aiFields != null) {
+    final overrode = rule.fromUserRule && aiFields.categoryId != rule.categoryId;
+    return CaptureClassification(
+      categoryId: aiFields.categoryId,
+      tags: aiFields.tags,
+      source: CaptureClassifySource.ai,
+      ruleCategoryId: rule.categoryId,
+      rulePattern: rule.pattern,
+      aiOverrodeRule: overrode,
+      needsReview: needsReview || aiFields.categoryConfidence < 0.7,
+    );
+  }
+  if (hintCategoryId != null && hintCategoryId.isNotEmpty) {
+    return CaptureClassification(
+      categoryId: hintCategoryId,
+      tags: rule.tags,
+      source: hintSource,
+      ruleCategoryId: rule.categoryId,
+      rulePattern: rule.pattern,
+      needsReview: needsReview,
+    );
+  }
+  return CaptureClassification(
+    categoryId: rule.categoryId,
+    tags: rule.tags,
+    source: CaptureClassifySource.rule,
+    ruleCategoryId: rule.categoryId,
+    rulePattern: rule.pattern,
+    // 规则兜底没有模型背书，一律标待确认，等模型能跑了再看一眼。
+    needsReview: true,
+  );
 }
 
 String buildAutoCaptureDisplayTitle({
@@ -4788,10 +5137,15 @@ String formatAmount(
   double amount,
   LedgerViewState state, {
   bool signed = false,
+  Currency? currency,
 }) {
   final confidential = state.book?.settings.maskAmounts ?? false;
   if (confidential && !state.revealAmounts) {
     return signed ? '¥••••' : '••••';
+  }
+  final unit = currency ?? Currency.cny;
+  if (!unit.isPrimary) {
+    return unit.format(amount, signed: signed);
   }
   final base = _safeCurrencyFormatter.format(amount);
   if (!signed) return base;
@@ -4800,6 +5154,9 @@ String formatAmount(
       : '-${_safeCurrencyFormatter.format(amount.abs())}';
 }
 
+/// 本月支出（折成人民币）。
+/// 外币按用户设置的汇率折算；没设汇率的**不计入**，由 [foreignCurrencyNote] 如实说明，
+/// 这样总额永远不会把 US$100 当成 ¥100 算进去。
 double monthExpenseTotal(LedgerBook book, DateTime anchor) {
   return round2(
     book.entries
@@ -4809,10 +5166,14 @@ double monthExpenseTotal(LedgerBook book, DateTime anchor) {
               entry.occurredAt.year == anchor.year &&
               entry.occurredAt.month == anchor.month,
         )
-        .fold<double>(0, (sum, entry) => sum + entry.amount),
+        .fold<double>(
+          0,
+          (sum, entry) => sum + (entryAmountInCny(entry, book.settings) ?? 0),
+        ),
   );
 }
 
+/// 本月收入（折成人民币），规则与 [monthExpenseTotal] 一致。
 double monthIncomeTotal(LedgerBook book, DateTime anchor) {
   return round2(
     book.entries
@@ -4822,7 +5183,10 @@ double monthIncomeTotal(LedgerBook book, DateTime anchor) {
               entry.occurredAt.year == anchor.year &&
               entry.occurredAt.month == anchor.month,
         )
-        .fold<double>(0, (sum, entry) => sum + entry.amount),
+        .fold<double>(
+          0,
+          (sum, entry) => sum + (entryAmountInCny(entry, book.settings) ?? 0),
+        ),
   );
 }
 
@@ -4840,7 +5204,10 @@ double monthlySpendForCategory(
               entry.occurredAt.year == anchor.year &&
               entry.occurredAt.month == anchor.month,
         )
-        .fold<double>(0, (sum, entry) => sum + entry.amount),
+        .fold<double>(
+          0,
+          (sum, entry) => sum + (entryAmountInCny(entry, book.settings) ?? 0),
+        ),
   );
 }
 
@@ -5246,7 +5613,7 @@ Future<void> exportLedgerReports(BuildContext context, LedgerBook book) async {
     ].join('\\n');
 
     final entryRows = <String>[
-      'date,time,type,category,period_name,title,merchant,counterparty_name,amount,channel,source,tags,auto_captured,note',
+      'date,time,type,category,period_name,title,merchant,counterparty_name,amount,currency,channel,source,tags,auto_captured,note',
       ...book.entries.map((entry) {
         final category = categoryForId(entry.categoryId);
         final period = periodForEntry(book, entry);
@@ -5260,6 +5627,7 @@ Future<void> exportLedgerReports(BuildContext context, LedgerBook book) async {
           _csvCell(entry.merchant),
           _csvCell(entry.counterpartyName),
           entry.amount.toStringAsFixed(2),
+          _csvCell(entry.currency.code),
           _csvCell(entry.channel.label),
           _csvCell(entry.sourceLabel),
           _csvCell(entry.tags.join('|')),
@@ -7231,6 +7599,37 @@ class _EntryTile extends StatelessWidget {
                               );
                             },
                           ),
+                        if (entry.autoCaptured &&
+                            entry.inferredFields.isNotEmpty)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFE8EAF6),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(
+                                  Icons.auto_awesome_rounded,
+                                  size: 11,
+                                  color: Color(0xFF5C6BC0),
+                                ),
+                                const SizedBox(width: 3),
+                                Text(
+                                  'AI 整理',
+                                  style: GoogleFonts.plusJakartaSans(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: const Color(0xFF5C6BC0),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
                         ...entry.tags
                             .take(3)
                             .map(
@@ -7265,7 +7664,12 @@ class _EntryTile extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
                 Text(
-                  formatAmount(signedAmount, viewState, signed: true),
+                  formatAmount(
+                    signedAmount,
+                    viewState,
+                    signed: true,
+                    currency: entry.currency,
+                  ),
                   style: GoogleFonts.spaceGrotesk(
                     fontSize: 18,
                     fontWeight: FontWeight.w700,
@@ -7491,6 +7895,16 @@ class DashboardScreen extends ConsumerWidget {
     final topCategories = categorySpends(book).take(4).toList();
     final upcomingPlans = [...book.subscriptions]
       ..sort((a, b) => a.nextChargeAt.compareTo(b.nextChargeAt));
+    // 外币一起说明：没设汇率的不会被算进总额，这里要写清楚，不能装作没有。
+    final fxNote = foreignCurrencyNote(
+      book.entries.where(
+        (entry) =>
+            entry.occurredAt.year == now.year &&
+            entry.occurredAt.month == now.month,
+      ),
+      book.settings,
+      masked: book.settings.maskAmounts && !viewState.revealAmounts,
+    );
 
     return CustomScrollView(
       physics: const BouncingScrollPhysics(),
@@ -7579,6 +7993,33 @@ class DashboardScreen extends ConsumerWidget {
                     ),
                   ),
                 ),
+              ),
+              if (fxNote.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        Icons.currency_exchange_rounded,
+                        size: 14,
+                        color: Color(0xFF7A869C),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          fxNote,
+                          style: GoogleFonts.plusJakartaSans(
+                            fontSize: 12,
+                            color: const Color(0xFF7A869C),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              const SizedBox(height: 18),
+              _AnimatedReveal(
+                child: AiAssistantCard(book: book, viewState: viewState),
               ),
               const SizedBox(height: 18),
               _AnimatedReveal(
@@ -9533,14 +9974,57 @@ class VaultScreen extends ConsumerWidget {
                     _SourceSwitchTile(
                       title: '银行卡通知',
                       value: book.settings.bankEnabled,
-                      subtitle: '工行/建行/农行/中行/交行/邮储等银行 APP 通知',
+                      subtitle: '工行/建行/农行/中行/交行/邮储/招行等银行 APP 通知',
                       onChanged: (value) => controller.updateSettings(
                         book.settings.copyWith(bankEnabled: value),
+                      ),
+                    ),
+                    _SourceSwitchTile(
+                      title: '数字钱包',
+                      value: book.settings.walletEnabled,
+                      subtitle: '云闪付、PayPal、Revolut、Wise、Cash App 等',
+                      onChanged: (value) => controller.updateSettings(
+                        book.settings.copyWith(walletEnabled: value),
+                      ),
+                    ),
+                    _SourceSwitchTile(
+                      title: '其他应用',
+                      value: book.settings.otherPayEnabled,
+                      subtitle: '没登记过、但通知内容像一笔钱的 App（可以在下一项里逐个开关）',
+                      onChanged: (value) => controller.updateSettings(
+                        book.settings.copyWith(otherPayEnabled: value),
+                      ),
+                    ),
+                    const Divider(height: 18),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.apps_rounded),
+                      title: const Text('管理通知来源'),
+                      subtitle: const Text('看得到每个 App 抓到了几条，能单独关掉某个来源'),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => const NotificationSourcesPage(),
+                        ),
+                      ),
+                    ),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.currency_exchange_rounded),
+                      title: const Text('货币与汇率'),
+                      subtitle: const Text('USD / HKD / EUR 等外币按真实币种记账，可设置折算汇率'),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => CurrencyRatesPage(book: book),
+                        ),
                       ),
                     ),
                   ],
                 ),
               ),
+              const SizedBox(height: 18),
+              BackgroundDurabilityCard(book: book),
               const SizedBox(height: 22),
               _SectionHeader(title: '语音输入', actionLabel: '', onTap: null),
               const SizedBox(height: 12),
