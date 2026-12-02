@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Cloud, FileUp, Lock, PlusCircle, ShieldCheck } from "lucide-react";
+import { ArrowRight, Cloud, FileUp, KeyRound, Lock, PlusCircle, ShieldCheck, Smartphone, Sparkles } from "lucide-react";
 import type { LedgerBook } from "../types/ledger";
 import { createEmptyBook } from "../types/ledger";
 import { checkServerHealth, pullCloudVault, pushCloudVault, type SyncConnection } from "../lib/syncApi";
@@ -34,9 +34,9 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
       setStatus(
         t(
           lang,
-          `连接成功（协议 ${h.protocol || "cx2-e2ee"}）`,
-          `Connected (${h.protocol || "cx2-e2ee"})`,
-          `接続成功（${h.protocol || "cx2-e2ee"}）`,
+          `节点在线（协议 ${h.protocol || "cx2-e2ee"}）`,
+          `Node online (${h.protocol || "cx2-e2ee"})`,
+          `接続確認（${h.protocol || "cx2-e2ee"}）`,
         ),
       );
     } catch (e) {
@@ -132,148 +132,209 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
   };
 
   return (
-    <div className="unlock-page">
-      <div className="unlock-card">
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-            <img src="/zhizhang.svg" alt="知账" style={{ width: 44, height: 44, borderRadius: 14 }} />
-            <div>
-              <div style={{ fontSize: 20, fontWeight: 800 }}>
-                {t(lang, "知账 · 云端端到端工作台", "ZhiZhang · E2EE Web", "知帳 · クラウド Web")}
-              </div>
-              <div style={{ fontSize: 12.5, color: "var(--muted)" }}>
-                {t(lang, "Android / Web 零知识加密同步", "Zero-Knowledge Sync for Android & Web", "Android・Web ゼロ知識暗号化同期")}
-              </div>
-            </div>
+    <div className="unlock-shell">
+      <section className="unlock-showcase">
+        <div className="aurora-grid-pattern" />
+        <div style={{ position: "relative", display: "flex", alignItems: "center", gap: 12 }}>
+          <img src="/zhizhang.svg" alt="知账" style={{ width: 42, height: 42, borderRadius: 12 }} />
+          <div>
+            <div style={{ fontSize: 18, fontWeight: 800, letterSpacing: "-0.02em" }}>知账 ZhiZhang</div>
+            <div style={{ fontSize: 12, color: "rgba(255,255,255,0.68)" }}>Privacy-First Personal Finance OS</div>
           </div>
-          <select
-            className="select"
-            style={{ width: "auto", padding: "6px 10px", fontSize: 12.5 }}
-            value={lang}
-            onChange={(e) => onChangeLang(e.target.value as WebLang)}
-          >
-            <option value="zh">简体中文</option>
-            <option value="en">English</option>
-            <option value="ja">日本語</option>
-          </select>
         </div>
 
-        <div className="badge badge-ok" style={{ padding: "8px 12px", borderRadius: 14, width: "100%", justifyContent: "flex-start" }}>
-          <ShieldCheck size={16} />
-          <span>
+        <div style={{ position: "relative", maxWidth: 480 }}>
+          <div
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              padding: "5px 12px",
+              borderRadius: 999,
+              background: "rgba(45, 212, 191, 0.16)",
+              border: "1px solid rgba(45, 212, 191, 0.35)",
+              color: "#5eead4",
+              fontSize: 12,
+              fontWeight: 600,
+              marginBottom: 16,
+            }}
+          >
+            <ShieldCheck size={14} />
+            Zero-Knowledge E2EE · Protocol cx2
+          </div>
+          <h1 style={{ fontSize: "clamp(28px, 3vw, 38px)", lineHeight: 1.18, margin: "0 0 14px", letterSpacing: "-0.03em" }}>
             {t(
               lang,
-              "PBKDF2 (210,000次) + AES-256-GCM 仅在浏览器本地加解密，服务器不接触明文。",
-              "PBKDF2 (210k) + AES-256-GCM runs locally in browser. Server only stores ciphertext.",
-              "PBKDF2 (21万回) + AES-256-GCM をブラウザ内で実行し、サーバーには暗号文のみ保存。",
+              "手机自动记账，云端零知识密文直达浏览器",
+              "Zero-Knowledge Ledger Sync across Android & Web",
+              "スマホ自動記帳とゼロ知識クラウド同期",
             )}
-          </span>
+          </h1>
+          <p style={{ fontSize: 14.5, lineHeight: 1.65, color: "rgba(226,232,240,0.8)", margin: 0 }}>
+            {t(
+              lang,
+              "每一笔账单在端侧通过 PBKDF2-SHA256 (210,000 次) + AES-256-GCM 本地封装为 cx2 密文；自托管云服务器只见盲文密块与版本号，解密只发生在你的浏览器内存中。",
+              "Your ledger is encrypted locally with PBKDF2-SHA256 (210k iterations) + AES-256-GCM before ever touching your self-hosted cloud server.",
+              "すべての明細は端末内で AES-256-GCM 暗号化されてから送信され、復号はブラウザ内のみで完結します。",
+            )}
+          </p>
         </div>
 
-        <div className="tabs-pill">
-          <button type="button" className={`tab-pill ${mode === "cloud" ? "active" : ""}`} onClick={() => setMode("cloud")}>
-            <Cloud size={14} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-            {t(lang, "连接云端保险库", "Cloud Vault", "クラウド連携")}
-          </button>
-          <button type="button" className={`tab-pill ${mode === "file" ? "active" : ""}`} onClick={() => setMode("file")}>
-            <FileUp size={14} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-            {t(lang, "打开本地备份", "Local Backup", "ローカル復元")}
-          </button>
+        <div style={{ position: "relative", display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, maxWidth: 500 }}>
+          <div className="showcase-card">
+            <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 700, marginBottom: 6 }}>
+              <Smartphone size={15} color="#5eead4" />
+              Android ↔ Web 双向合并
+            </div>
+            <div style={{ fontSize: 12, color: "rgba(226,232,240,0.72)", lineHeight: 1.5 }}>
+              支持微信/支付宝/银行卡抓单与 Web 端记账、预算、多币种自动并集去重。
+            </div>
+          </div>
+          <div className="showcase-card">
+            <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 700, marginBottom: 6 }}>
+              <KeyRound size={15} color="#93c5fd" />
+              12 版历史密文快照
+            </div>
+            <div style={{ fontSize: 12, color: "rgba(226,232,240,0.72)", lineHeight: 1.5 }}>
+              每次加密推送均自动保留版本轨迹，随时可回滚校验或导出 .json。
+            </div>
+          </div>
         </div>
+      </section>
 
-        {mode === "cloud" ? (
-          <form onSubmit={handleCloudSubmit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <div className="field">
-              <label>{t(lang, "云端服务地址", "Server URL", "サーバー URL")}</label>
-              <div style={{ display: "flex", gap: 8 }}>
-                <input
-                  className="input"
-                  value={serverUrl}
-                  onChange={(e) => setServerUrl(e.target.value)}
-                  placeholder="https://your-domain.com"
-                />
-                <button type="button" className="btn" onClick={handleTest}>
-                  {t(lang, "测试", "Test", "確認")}
-                </button>
+      <section className="unlock-panel">
+        <div className="unlock-form-card">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+            <div>
+              <h2 style={{ margin: 0, fontSize: 20, fontWeight: 800, letterSpacing: "-0.02em" }}>
+                {t(lang, "解锁云端账本", "Unlock Cloud Vault", "ボールトを解除")}
+              </h2>
+              <div style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 3 }}>
+                {t(lang, "连接自托管同步节点或本地加密备份", "Connect self-hosted node or open .json", "同期サーバー接続またはファイル復元")}
               </div>
             </div>
-            <div className="field">
-              <label>{t(lang, "账本 ID (Vault ID)", "Vault ID", "台帳 ID")}</label>
-              <input
-                className="input"
-                value={vaultId}
-                onChange={(e) => setVaultId(e.target.value)}
-                placeholder="my-ledger"
-              />
+            <div className="seg-control">
+              {(["zh", "en", "ja"] as WebLang[]).map((item) => (
+                <button key={item} type="button" className={lang === item ? "active" : ""} onClick={() => onChangeLang(item)}>
+                  {item === "zh" ? "中" : item === "en" ? "EN" : "日"}
+                </button>
+              ))}
             </div>
-            <div className="field">
-              <label>{t(lang, "访问令牌 (Sync Token)", "Sync Access Token", "アクセストークン")}</label>
-              <input
-                className="input"
-                type="password"
-                value={syncToken}
-                onChange={(e) => setSyncToken(e.target.value)}
-                placeholder={t(lang, "用于服务器鉴权", "Used to authorize server sync", "サーバー認証用")}
-              />
-            </div>
-            <div className="field">
-              <label>{t(lang, "端到端加密口令 (Passphrase)", "E2EE Passphrase", "暗号化パスコード")}</label>
-              <input
-                className="input"
-                type="password"
-                value={passphrase}
-                onChange={(e) => setPassphrase(e.target.value)}
-                placeholder={t(lang, "与 Android 加密备份一致，不会发送给服务器", "Same as Android vault/sync passphrase", "Android と同じパスコード")}
-              />
-            </div>
-            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, color: "var(--muted)", cursor: "pointer" }}>
-              <input type="checkbox" checked={createNew} onChange={(e) => setCreateNew(e.target.checked)} />
-              <span>{t(lang, "首次使用该账本 ID：在云端创建空白加密账本", "First time with this ID: initialize new empty cloud vault", "新規台帳 ID としてクラウドに作成")}</span>
-            </label>
+          </div>
 
-            <button className="btn btn-primary" type="submit" disabled={busy} style={{ padding: "12px 18px", marginTop: 4 }}>
-              {createNew ? <PlusCircle size={16} /> : <Lock size={16} />}
-              {busy
-                ? t(lang, "正在本地 PBKDF2 派生密钥…", "Deriving key locally…", "鍵を導出中…")
-                : createNew
-                  ? t(lang, "创建并加密上传", "Create & Encrypt", "作成して暗号化アップロード")
-                  : t(lang, "拉取并在浏览器解密", "Pull & Decrypt", "取得してブラウザ復号")}
+          <div className="tabs-pill">
+            <button type="button" className={`tab-pill ${mode === "cloud" ? "active" : ""}`} onClick={() => setMode("cloud")}>
+              <Cloud size={14} style={{ verticalAlign: "-2px", marginRight: 6 }} />
+              {t(lang, "云端密文连接", "Cloud Sync", "クラウド連携")}
             </button>
-          </form>
-        ) : (
-          <form onSubmit={handleFileDecrypt} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <div className="field">
-              <label>{t(lang, "选择知账导出文件 (.json)", "Select ZhiZhang backup (.json)", "バックアップ (.json) を選択")}</label>
-              <input
-                className="input"
-                type="file"
-                accept=".json,application/json"
-                onChange={(e) => handleFilePick(e.target.files?.[0])}
-              />
-            </div>
-            {pendingJson && (
-              <>
+            <button type="button" className={`tab-pill ${mode === "file" ? "active" : ""}`} onClick={() => setMode("file")}>
+              <FileUp size={14} style={{ verticalAlign: "-2px", marginRight: 6 }} />
+              {t(lang, "本地备份打开", "Local File", "ローカル復元")}
+            </button>
+          </div>
+
+          {mode === "cloud" ? (
+            <form onSubmit={handleCloudSubmit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div className="field">
+                <label>{t(lang, "云端服务地址", "Server URL", "サーバー URL")}</label>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <input
+                    className="input mono"
+                    value={serverUrl}
+                    onChange={(e) => setServerUrl(e.target.value)}
+                    placeholder="https://your-domain.com"
+                  />
+                  <button type="button" className="btn" onClick={handleTest}>
+                    {t(lang, "测速连接", "Test", "接続確認")}
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid-2" style={{ gap: 10 }}>
                 <div className="field">
-                  <label>{t(lang, "备份加密口令", "Backup Passphrase", "バックアップパスコード")}</label>
+                  <label>{t(lang, "账本 ID", "Vault ID", "台帳 ID")}</label>
+                  <input
+                    className="input mono"
+                    value={vaultId}
+                    onChange={(e) => setVaultId(e.target.value)}
+                    placeholder="my-ledger"
+                  />
+                </div>
+                <div className="field">
+                  <label>{t(lang, "访问令牌 (Token)", "Sync Token", "アクセストークン")}</label>
                   <input
                     className="input"
                     type="password"
-                    value={passphrase}
-                    onChange={(e) => setPassphrase(e.target.value)}
+                    value={syncToken}
+                    onChange={(e) => setSyncToken(e.target.value)}
+                    placeholder="••••••"
                   />
                 </div>
-                <button className="btn btn-primary" type="submit" disabled={busy}>
-                  <Lock size={16} />
-                  {t(lang, "解密打开账本", "Decrypt & Open", "復号して開く")}
-                </button>
-              </>
-            )}
-          </form>
-        )}
+              </div>
 
-        {status && <div className="badge badge-ok" style={{ borderRadius: 12, padding: "8px 12px" }}>{status}</div>}
-        {error && <div className="badge" style={{ borderRadius: 12, padding: "8px 12px", background: "rgba(217,48,37,0.12)", color: "var(--danger)" }}>{error}</div>}
-      </div>
+              <div className="field">
+                <label>{t(lang, "端到端加密口令 (不上传服务器)", "E2EE Passphrase (client-only)", "暗号化パスコード")}</label>
+                <input
+                  className="input"
+                  type="password"
+                  value={passphrase}
+                  onChange={(e) => setPassphrase(e.target.value)}
+                  placeholder={t(lang, "输入加密口令以在浏览器本地解密", "Enter passphrase to decrypt locally", "復号パスコードを入力")}
+                />
+              </div>
+
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "var(--muted)", cursor: "pointer" }}>
+                <input type="checkbox" checked={createNew} onChange={(e) => setCreateNew(e.target.checked)} />
+                <span>{t(lang, "首次使用该账本 ID：初始化云端空白加密保险库", "First time: initialize empty cloud vault", "新規作成してアップロード")}</span>
+              </label>
+
+              <button className="btn btn-primary" type="submit" disabled={busy} style={{ padding: "12px 16px", marginTop: 4, width: "100%" }}>
+                {createNew ? <PlusCircle size={16} /> : <Lock size={16} />}
+                <span>
+                  {busy
+                    ? t(lang, "正在本地 PBKDF2 派生密钥…", "Deriving AES-256 key…", "鍵導出中…")
+                    : createNew
+                      ? t(lang, "创建并加密上传", "Create & Encrypt", "作成して暗号化")
+                      : t(lang, "拉取并在浏览器本地解密", "Pull & Decrypt Locally", "取得して復号")}
+                </span>
+                {!busy && !createNew && <ArrowRight size={15} />}
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleFileDecrypt} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div className="field">
+                <label>{t(lang, "选择知账导出文件 (.json)", "Select ZhiZhang backup (.json)", "バックアップ (.json) を選択")}</label>
+                <input
+                  className="input"
+                  type="file"
+                  accept=".json,application/json"
+                  onChange={(e) => handleFilePick(e.target.files?.[0])}
+                />
+              </div>
+              {pendingJson && (
+                <>
+                  <div className="field">
+                    <label>{t(lang, "备份加密口令", "Backup Passphrase", "バックアップパスコード")}</label>
+                    <input
+                      className="input"
+                      type="password"
+                      value={passphrase}
+                      onChange={(e) => setPassphrase(e.target.value)}
+                    />
+                  </div>
+                  <button className="btn btn-primary" type="submit" disabled={busy} style={{ width: "100%", padding: "12px 16px" }}>
+                    <Sparkles size={16} />
+                    {t(lang, "本地解密并进入工作台", "Decrypt & Open", "復号して開く")}
+                  </button>
+                </>
+              )}
+            </form>
+          )}
+
+          {status && <div className="badge badge-ok" style={{ padding: "8px 12px", borderRadius: 10 }}>{status}</div>}
+          {error && <div className="badge" style={{ padding: "8px 12px", borderRadius: 10, background: "var(--danger-soft)", color: "var(--danger)" }}>{error}</div>}
+        </div>
+      </section>
     </div>
   );
 };
