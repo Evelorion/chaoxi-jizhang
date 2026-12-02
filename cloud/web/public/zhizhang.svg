@@ -1,5 +1,21 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect width="64" height="64" rx="16" fill="#0B57D0"/>
-  <path d="M18 22H46M18 32H40M18 42H34" stroke="#E8F0FE" stroke-width="5" stroke-linecap="round"/>
-  <circle cx="44" cy="42" r="5" fill="#7DE0D2"/>
+  <defs>
+    <linearGradient id="zzBg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#149A8B"/>
+      <stop offset="100%" stop-color="#3AD2B7"/>
+    </linearGradient>
+    <linearGradient id="zzBook" x1="16" y1="16" x2="46" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#F1EFE6" stop-opacity="0.88"/>
+    </linearGradient>
+    <linearGradient id="zzGold" x1="40" y1="14" x2="52" y2="26" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F7DF9C"/>
+      <stop offset="100%" stop-color="#D69E4E"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="url(#zzBg)"/>
+  <rect x="16" y="17" width="23" height="29" rx="6" fill="url(#zzBook)"/>
+  <line x1="22" y1="17" x2="22" y2="46" stroke="#149A8B" stroke-opacity="0.22" stroke-width="2"/>
+  <path d="M29 46C34 46 34 32 41 32C46 32 48 36 48 41.5H36.5" fill="url(#zzBook)" stroke="#FFFFFF" stroke-opacity="0.6" stroke-width="1"/>
+  <path d="M46 13.5L47.9 18.1L52.5 20L47.9 21.9L46 26.5L44.1 21.9L39.5 20L44.1 18.1Z" fill="url(#zzGold)"/>
 </svg>
