@@ -27,6 +27,7 @@ import com.aline.jier.jier.ai.PendingChatAction
 import com.aline.jier.jier.ai.SelfCheckReport
 import com.aline.jier.jier.ai.SmartPromptSuggestion
 import com.aline.jier.jier.ai.TransactionDraft
+import com.aline.jier.jier.data.CloudSyncEngine
 import com.aline.jier.jier.data.VaultStorage
 import com.aline.jier.jier.engine.AutoCaptureBridge
 import com.aline.jier.jier.engine.ClassificationEngine
@@ -100,12 +101,17 @@ data class ChaoxiUiState(
     val biometricSaved: Boolean = false,
     val isSyncingCapture: Boolean = false,
     val isRefreshingRates: Boolean = false,
+    val isCloudSyncing: Boolean = false,
+    val cloudSyncToken: String = "",
+    val cloudPassphrase: String = "",
+    val cloudStatusText: String = "",
     val brainTelemetry: BrainTelemetry = BrainTelemetry(),
     val stagedBrainCount: Int = 0,
 )
 
 class ChaoxiViewModel(application: Application) : AndroidViewModel(application) {
     val storage = VaultStorage(application)
+    val cloudSync = CloudSyncEngine()
     val autoCapture = AutoCaptureBridge(application)
     val aiEngine = LocalAiEngine(application)
     val queryEngine = LedgerQueryEngine(aiEngine)
@@ -122,6 +128,8 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
             authState = if (storage.hasVault()) VaultAuthState.Locked else VaultAuthState.NeedsSetup,
             biometricAvailable = storage.isBiometricAvailable(),
             biometricSaved = storage.hasSavedBiometricPassphrase(),
+            cloudSyncToken = storage.getCloudSyncToken(),
+            cloudPassphrase = storage.getCloudPassphrase(),
         )
     )
     val uiState: StateFlow<ChaoxiUiState> = _uiState.asStateFlow()
@@ -1139,6 +1147,111 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
                     showBanner("已恢复账本（共 ${imported.entries.size} 笔流水）")
                 }
                 .onFailure { showBanner("恢复失败：${it.message}", isError = true) }
+        }
+    }
+
+    // ── Cloud E2EE Sync ────────────────────────────────────────────────────
+
+    fun saveCloudConfig(serverUrl: String, vaultId: String, syncToken: String, e2eePassphrase: String) {
+        storage.saveCloudCredentials(syncToken.trim(), e2eePassphrase)
+        updateSettings {
+            it.copy(
+                cloudServerUrl = serverUrl.trim(),
+                cloudVaultId = vaultId.trim(),
+            )
+        }
+        _uiState.update {
+            it.copy(
+                cloudSyncToken = syncToken.trim(),
+                cloudPassphrase = e2eePassphrase,
+                cloudStatusText = "",
+            )
+        }
+        showBanner("云端加密同步配置已保存")
+    }
+
+    fun testCloudConnection(serverUrl: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCloudSyncing = true, cloudStatusText = "正在测试连接…") }
+            cloudSync.testHealth(serverUrl)
+                .onSuccess { proto ->
+                    _uiState.update {
+                        it.copy(isCloudSyncing = false, cloudStatusText = "连接正常（协议：$proto）")
+                    }
+                    showBanner("云端服务器连接成功")
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(isCloudSyncing = false, cloudStatusText = "连接失败：${err.message}")
+                    }
+                    showBanner("连接失败：${err.message}", isError = true)
+                }
+        }
+    }
+
+    fun syncCloudPushOrMerge(serverUrl: String, vaultId: String, syncToken: String, e2eePassphrase: String) {
+        val effectivePass = e2eePassphrase.ifBlank { sessionPassphrase.orEmpty() }
+        storage.saveCloudCredentials(syncToken.trim(), e2eePassphrase)
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCloudSyncing = true, cloudStatusText = "正在本地加密并同步…") }
+            cloudSync.pushOrMerge(
+                serverUrl = serverUrl,
+                vaultId = vaultId,
+                syncToken = syncToken,
+                passphrase = effectivePass,
+                localBook = _uiState.value.book,
+            ).onSuccess { outcome ->
+                updateBook { outcome.mergedBook }
+                _uiState.update {
+                    it.copy(
+                        isCloudSyncing = false,
+                        cloudSyncToken = syncToken.trim(),
+                        cloudPassphrase = e2eePassphrase,
+                        cloudStatusText = if (outcome.mergedWithRemote) {
+                            "已与云端双向合并并推送至 v${outcome.remoteVersion}"
+                        } else {
+                            "已端到端加密上传至 v${outcome.remoteVersion}"
+                        },
+                    )
+                }
+                showBanner("云端同步完成（v${outcome.remoteVersion}）")
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(isCloudSyncing = false, cloudStatusText = "同步失败：${err.message}")
+                }
+                showBanner("云端同步失败：${err.message}", isError = true)
+            }
+        }
+    }
+
+    fun syncCloudPullAndMerge(serverUrl: String, vaultId: String, syncToken: String, e2eePassphrase: String) {
+        val effectivePass = e2eePassphrase.ifBlank { sessionPassphrase.orEmpty() }
+        storage.saveCloudCredentials(syncToken.trim(), e2eePassphrase)
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCloudSyncing = true, cloudStatusText = "正在拉取云端密文并合并…") }
+            cloudSync.pullAndMerge(
+                serverUrl = serverUrl,
+                vaultId = vaultId,
+                syncToken = syncToken,
+                passphrase = effectivePass,
+                localBook = _uiState.value.book,
+            ).onSuccess { outcome ->
+                updateBook { outcome.mergedBook }
+                _uiState.update {
+                    it.copy(
+                        isCloudSyncing = false,
+                        cloudSyncToken = syncToken.trim(),
+                        cloudPassphrase = e2eePassphrase,
+                        cloudStatusText = "已解密合并云端 v${outcome.remoteVersion}（共 ${outcome.mergedBook.entries.size} 笔）",
+                    )
+                }
+                showBanner("已拉取合并云端账本 v${outcome.remoteVersion}")
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(isCloudSyncing = false, cloudStatusText = "拉取失败：${err.message}")
+                }
+                showBanner("云端拉取失败：${err.message}", isError = true)
+            }
         }
     }
 }

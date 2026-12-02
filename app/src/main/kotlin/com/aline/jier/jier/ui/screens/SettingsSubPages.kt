@@ -56,6 +56,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aline.jier.jier.NotificationSourcePolicy
@@ -990,6 +991,154 @@ fun AiBrainConsolePage(
                     Spacer(Modifier.height(4.dp))
                     Text("商户：${trace.merchant} → 分类：${trace.categoryName}", style = MaterialTheme.typography.bodySmall)
                     Text("依据：${trace.reasoning}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun CloudSyncSettingsPage(
+    uiState: ChaoxiUiState,
+    onBack: () -> Unit,
+    onSaveConfig: (String, String, String, String) -> Unit,
+    onTestConnection: (String) -> Unit,
+    onPushSync: (String, String, String, String) -> Unit,
+    onPullSync: (String, String, String, String) -> Unit,
+) {
+    val settings = uiState.book.settings
+    var serverUrl by remember(settings.cloudServerUrl) { mutableStateOf(settings.cloudServerUrl) }
+    var vaultId by remember(settings.cloudVaultId) { mutableStateOf(settings.cloudVaultId.ifBlank { "my-ledger" }) }
+    var syncToken by remember(uiState.cloudSyncToken) { mutableStateOf(uiState.cloudSyncToken) }
+    var e2eePass by remember(uiState.cloudPassphrase) { mutableStateOf(uiState.cloudPassphrase) }
+
+    val timeLabel = remember(settings.cloudLastSyncedAtMillis) {
+        if (settings.cloudLastSyncedAtMillis <= 0L) "" else {
+            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+                .format(Date(settings.cloudLastSyncedAtMillis))
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().statusBarsPadding(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item { SubPageHeader(tr("云端加密同步（Web 互通）", "Cloud E2EE Sync", "クラウド暗号化同期"), onBack) }
+
+        item {
+            ChaoxiCard(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)) {
+                Text(
+                    tr("端到端零知识加密架构", "Zero-Knowledge End-to-End Encryption", "ゼロ知識エンドツーエンド暗号化"),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    tr(
+                        "账本在手机本地先使用 PBKDF2-SHA256 + AES-256-GCM 加密为 cx2 密文再上传；网页前端同样只在浏览器本地解密，云服务器看不到任何金额、商户或明细。",
+                        "Encrypted locally with PBKDF2-SHA256 + AES-256-GCM before upload. The server and Web frontend only exchange ciphertext.",
+                        "端末内で AES-256-GCM 暗号化してから送信します。サーバーは平文データに一切アクセスできません。",
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (settings.cloudLastSyncedVersion > 0L) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        tr(
+                            "最近同步：云端 v${settings.cloudLastSyncedVersion}" + if (timeLabel.isNotBlank()) " · $timeLabel" else "",
+                            "Last sync: v${settings.cloudLastSyncedVersion}" + if (timeLabel.isNotBlank()) " · $timeLabel" else "",
+                            "最終同期: v${settings.cloudLastSyncedVersion}" + if (timeLabel.isNotBlank()) " · $timeLabel" else "",
+                        ),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                if (uiState.cloudStatusText.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(uiState.cloudStatusText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
+                }
+            }
+        }
+
+        item {
+            ChaoxiCard {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = serverUrl,
+                        onValueChange = { serverUrl = it },
+                        label = { Text(tr("云端服务器地址", "Server URL", "サーバー URL")) },
+                        placeholder = { Text("https://ledger.example.com") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = vaultId,
+                        onValueChange = { vaultId = it },
+                        label = { Text(tr("账本 ID (Vault ID)", "Vault ID", "台帳 ID")) },
+                        placeholder = { Text("my-ledger") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = syncToken,
+                        onValueChange = { syncToken = it },
+                        label = { Text(tr("访问令牌 (Sync Token，至少 4 位)", "Sync Access Token (4+ chars)", "アクセストークン")) },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = e2eePass,
+                        onValueChange = { e2eePass = it },
+                        label = { Text(tr("端到端加密口令（留空则沿用当前保险库口令）", "E2EE Passphrase (optional, defaults to vault passphrase)", "暗号化パスコード（空欄でボールト口令を使用）")) },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { onSaveConfig(serverUrl, vaultId, syncToken, e2eePass) },
+                            modifier = Modifier.weight(1f),
+                            shape = CircleShape,
+                        ) {
+                            Text(tr("保存配置", "Save", "保存"))
+                        }
+                        FilledTonalButton(
+                            onClick = { onTestConnection(serverUrl) },
+                            enabled = !uiState.isCloudSyncing && serverUrl.isNotBlank(),
+                            modifier = Modifier.weight(1f),
+                            shape = CircleShape,
+                        ) {
+                            Text(tr("测试连接", "Test", "接続テスト"))
+                        }
+                    }
+
+                    Button(
+                        onClick = { onPushSync(serverUrl, vaultId, syncToken, e2eePass) },
+                        enabled = !uiState.isCloudSyncing && serverUrl.isNotBlank() && syncToken.length >= 4,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = CircleShape,
+                    ) {
+                        if (uiState.isCloudSyncing) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                        } else {
+                            Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Text(tr("加密推送并双向合并同步", "Push & Merge E2EE Sync", "暗号化アップロード & 双方向同期"))
+                    }
+
+                    OutlinedButton(
+                        onClick = { onPullSync(serverUrl, vaultId, syncToken, e2eePass) },
+                        enabled = !uiState.isCloudSyncing && serverUrl.isNotBlank() && syncToken.length >= 4,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = CircleShape,
+                    ) {
+                        Text(tr("从云端拉取并合并到手机", "Pull & Merge from Cloud", "クラウドから取得してマージ"))
+                    }
                 }
             }
         }

@@ -160,6 +160,26 @@ class VaultStorage(private val context: Context) {
     fun getSavedBiometricPassphrase(): String? =
         biometricPrefs.getString(KEY_BIOMETRIC_PASSPHRASE, null)
 
+    fun saveCloudCredentials(syncToken: String, e2eePassphrase: String) {
+        biometricPrefs.edit()
+            .putString(KEY_CLOUD_SYNC_TOKEN, syncToken)
+            .putString(KEY_CLOUD_E2EE_PASSPHRASE, e2eePassphrase)
+            .apply()
+    }
+
+    fun getCloudSyncToken(): String =
+        biometricPrefs.getString(KEY_CLOUD_SYNC_TOKEN, "") ?: ""
+
+    fun getCloudPassphrase(): String =
+        biometricPrefs.getString(KEY_CLOUD_E2EE_PASSPHRASE, "") ?: ""
+
+    fun clearCloudCredentials() {
+        biometricPrefs.edit()
+            .remove(KEY_CLOUD_SYNC_TOKEN)
+            .remove(KEY_CLOUD_E2EE_PASSPHRASE)
+            .apply()
+    }
+
     suspend fun authenticateBiometric(activity: FragmentActivity, title: String = "生物识别解锁知账"): Boolean =
         suspendCancellableCoroutine { cont ->
             val executor = ContextCompat.getMainExecutor(activity)
@@ -367,5 +387,7 @@ class VaultStorage(private val context: Context) {
 
     private companion object {
         const val KEY_BIOMETRIC_PASSPHRASE = "vault_biometric_passphrase"
+        const val KEY_CLOUD_SYNC_TOKEN = "cloud_sync_token"
+        const val KEY_CLOUD_E2EE_PASSPHRASE = "cloud_e2ee_passphrase"
     }
 }

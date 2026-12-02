@@ -207,6 +207,10 @@ private fun ChaoxiRootApp(
                                     onExportBackup = viewModel::exportEncryptedBackup,
                                     onImportBackup = viewModel::importBackup,
                                     isEncryptedBackupUri = viewModel.storage::isEncryptedBackupFile,
+                                    onSaveCloudConfig = viewModel::saveCloudConfig,
+                                    onTestCloudConnection = viewModel::testCloudConnection,
+                                    onSyncCloudPush = viewModel::syncCloudPushOrMerge,
+                                    onSyncCloudPull = viewModel::syncCloudPullAndMerge,
                                     onLockNow = {
                                         overlay = null
                                         viewModel.lockVaultNow()

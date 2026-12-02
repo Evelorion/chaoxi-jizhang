@@ -360,6 +360,11 @@ data class VaultSettings(
     val shakeToHideAmounts: Boolean = true,
     val useMirrorForModelDownload: Boolean = true,
     val language: AppLanguageOption = AppLanguageOption.system,
+    val cloudSyncEnabled: Boolean = false,
+    val cloudServerUrl: String = "",
+    val cloudVaultId: String = "",
+    val cloudLastSyncedVersion: Long = 0L,
+    val cloudLastSyncedAtMillis: Long = 0L,
 ) {
     fun isSourceEnabled(source: String): Boolean = when (source) {
         "wechat" -> wechatEnabled
