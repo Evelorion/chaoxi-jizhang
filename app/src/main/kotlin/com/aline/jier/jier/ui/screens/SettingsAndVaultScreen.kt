@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.CurrencyExchange
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
@@ -105,6 +106,7 @@ enum class SettingsSubRoute {
     CUSTOM_RULES,
     CURRENCY_RATES,
     APPEARANCE,
+    CLOUD_SYNC,
 }
 
 @Composable
@@ -138,6 +140,10 @@ fun SettingsAndVaultScreen(
     onExportBackup: (Uri, String) -> Unit,
     onImportBackup: (Uri, String?) -> Unit,
     isEncryptedBackupUri: (Uri) -> Boolean,
+    onSaveCloudConfig: (String, String, String, String) -> Unit = { _, _, _, _ -> },
+    onTestCloudConnection: (String) -> Unit = {},
+    onSyncCloudPush: (String, String, String, String) -> Unit = { _, _, _, _ -> },
+    onSyncCloudPull: (String, String, String, String) -> Unit = { _, _, _, _ -> },
     onLockNow: () -> Unit,
     onResetVault: () -> Unit,
 ) {
@@ -242,6 +248,14 @@ fun SettingsAndVaultScreen(
             settings = uiState.book.settings,
             onBack = { subRoute = SettingsSubRoute.MAIN },
             onUpdateSettings = onUpdateSettings,
+        )
+        SettingsSubRoute.CLOUD_SYNC -> CloudSyncSettingsPage(
+            uiState = uiState,
+            onBack = { subRoute = SettingsSubRoute.MAIN },
+            onSaveConfig = onSaveCloudConfig,
+            onTestConnection = onTestCloudConnection,
+            onPushSync = onSyncCloudPush,
+            onPullSync = onSyncCloudPull,
         )
         SettingsSubRoute.MAIN -> {
             val book = uiState.book
@@ -562,10 +576,29 @@ fun SettingsAndVaultScreen(
                     GoogleSettingsSectionLabel(tr("备份与数据导出", "Backup & Export", "バックアップと書き出し"))
                     GroupedList {
                         SettingsNavRow(
+                            icon = Icons.Default.Cloud,
+                            title = tr("云端加密同步（Web 端互通）", "Cloud E2EE Sync & Web UI", "クラウド暗号化同期・Web連携"),
+                            subtitle = if (settings.cloudLastSyncedVersion > 0L) {
+                                tr(
+                                    "已加密同步 v${settings.cloudLastSyncedVersion} · ${settings.cloudVaultId}",
+                                    "Synced E2EE v${settings.cloudLastSyncedVersion} · ${settings.cloudVaultId}",
+                                    "同期済 v${settings.cloudLastSyncedVersion} · ${settings.cloudVaultId}",
+                                )
+                            } else {
+                                tr(
+                                    "连接自托管云端服务器，在浏览器与手机间端到端同步",
+                                    "Sync E2EE ciphertext between Android and Web frontend",
+                                    "サーバーとWebフロントエンド間でゼロ知識暗号化同期",
+                                )
+                            },
+                            position = ListItemPosition.Top,
+                            onClick = { subRoute = SettingsSubRoute.CLOUD_SYNC },
+                        )
+                        SettingsNavRow(
                             icon = Icons.Default.Download,
                             title = tr("导出统计与流水报表", "Export CSV & JSON Reports", "CSV・JSON レポート出力"),
                             subtitle = tr("保存 CSV 分类明细与 JSON 账本快照", "Save category CSV & ledger JSON snapshot", "分類別 CSV と台帳 JSON を保存"),
-                            position = ListItemPosition.Top,
+                            position = ListItemPosition.Middle,
                             onClick = { exportFolderPicker.launch(null) },
                         )
                         SettingsNavRow(

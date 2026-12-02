@@ -13,3 +13,10 @@ ChaoxiRelease/
 *.jks
 *.keystore
 .DS_Store
+node_modules/
+cloud/server/dist/
+cloud/server/data/
+cloud/web/dist/
+*.db
+*.db-shm
+*.db-wal
