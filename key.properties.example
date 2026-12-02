@@ -1,0 +1,6 @@
+# 复制本文件为 key.properties，并将 chaoxi-release.jks 一起放到项目根目录下的 ChaoxiRelease 文件夹（或项目根目录）即可在不同电脑打出相同签名的 Release 安装包。
+# 注意：key.properties 与 *.jks 已加入 .gitignore，请勿上传到公开 Git 仓库。
+storeFile=chaoxi-release.jks
+storePassword=YOUR_STORE_PASSWORD
+keyAlias=chaoxi
+keyPassword=YOUR_KEY_PASSWORD

@@ -1,0 +1,1084 @@
+package com.aline.jier.jier.ai
+
+import android.content.Context
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
+import com.aline.jier.jier.AutoCaptureStore
+import com.aline.jier.jier.CaptureLinking
+import com.aline.jier.jier.LedgerCapture
+import com.aline.jier.jier.NotificationParser
+import com.aline.jier.jier.NotificationPromoFilter
+import com.aline.jier.jier.RawNotification
+import com.aline.jier.jier.SourceRegistry
+import com.aline.jier.jier.engine.AiCaptureFields
+import com.aline.jier.jier.engine.ClassificationEngine
+import com.aline.jier.jier.engine.RuleClassificationVerdict
+import com.aline.jier.jier.model.AppCategories
+import com.aline.jier.jier.model.CategorizationRule
+import com.aline.jier.jier.model.DEFAULT_AI_CAPTURE_SPEC
+import com.aline.jier.jier.model.EntryType
+import com.aline.jier.jier.model.ExpenseMood
+import com.aline.jier.jier.model.LedgerBook
+import com.aline.jier.jier.model.LedgerEntry
+import com.aline.jier.jier.model.VaultSettings
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import org.json.JSONArray
+import org.json.JSONObject
+import java.time.Instant
+import java.time.ZoneId
+import kotlin.math.min
+
+/**
+ * 脱敏后的大脑运行上下文快照（不含金额和账本明细，可在账本锁定时安全供后台服务使用）。
+ */
+@Serializable
+data class BrainContextSnapshot(
+    val autoCaptureEnabled: Boolean = true,
+    val localAiModelId: String = "qwen3-06b-q4",
+    val aiCaptureSpec: String = DEFAULT_AI_CAPTURE_SPEC,
+    val defaultExpenseCategoryId: String = "daily",
+    val customRules: List<CategorizationRule> = emptyList(),
+    val merchantCategories: Map<String, String> = emptyMap(),
+    val correctionSamples: List<BrainCorrectionSample> = emptyList(),
+    val disabledSources: Set<String> = emptySet(),
+)
+
+@Serializable
+data class BrainCorrectionSample(
+    val snippet: String,
+    val merchant: String,
+    val categoryId: String,
+    val title: String,
+    val createdAtMillis: Long = System.currentTimeMillis(),
+)
+
+@Serializable
+data class BrainDecision(
+    val capture: LedgerCapture,
+    val resolvedTitle: String,
+    val normalizedMerchant: String,
+    val counterpartyName: String,
+    val categoryId: String,
+    val categoryConfidence: Double,
+    val tags: List<String>,
+    val note: String,
+    val mood: ExpenseMood = ExpenseMood.none,
+    val isSubscriptionHint: Boolean = false,
+    val usedLlm: Boolean,
+    val fixedRule: Boolean,
+    val usedCorrectionMemory: Boolean,
+    val reasoning: String,
+    val latencyMs: Long,
+    val decidedAtMillis: Long = System.currentTimeMillis(),
+)
+
+@Serializable
+data class BrainTelemetry(
+    val totalProcessed: Int = 0,
+    val llmProcessed: Int = 0,
+    val ruleFallbackProcessed: Int = 0,
+    val merchantNormalizedCount: Int = 0,
+    val ruleFixedCount: Int = 0,
+    val memoryHitCount: Int = 0,
+    val avgLatencyMs: Long = 0L,
+    val lastMode: String = "待机",
+    val recentTraces: List<BrainTraceItem> = emptyList(),
+)
+
+@Serializable
+data class BrainTraceItem(
+    val id: String,
+    val title: String,
+    val merchant: String,
+    val categoryName: String,
+    val amountText: String,
+    val modeLabel: String,
+    val reasoning: String,
+    val latencyMs: Long,
+    val timestampMillis: Long,
+)
+
+/**
+ * 大脑加密共享存储：保存脱敏上下文快照、待落账的大脑消化结果队列、以及大脑工作轨迹。
+ */
+object AiBrainStore {
+    private const val PREFS_NAME = "chaoxi_ai_brain_store"
+    private const val KEY_CONTEXT = "brain_context_json"
+    private const val KEY_STAGED_DECISIONS = "brain_staged_decisions"
+    private const val KEY_TELEMETRY = "brain_telemetry"
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        coerceInputValues = true
+    }
+
+    private fun prefs(context: Context) = runCatching {
+        val key = MasterKey.Builder(context.applicationContext)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build()
+        EncryptedSharedPreferences.create(
+            context.applicationContext,
+            PREFS_NAME,
+            key,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+        )
+    }.getOrElse {
+        context.applicationContext.getSharedPreferences("${PREFS_NAME}_fallback", Context.MODE_PRIVATE)
+    }
+
+    fun syncContextFromBook(context: Context, book: LedgerBook) {
+        synchronized(this) {
+            val prev = loadContext(context)
+            val disabled = buildSet {
+                if (!book.settings.wechatEnabled) add("wechat")
+                if (!book.settings.alipayEnabled) add("alipay")
+                if (!book.settings.googlePayEnabled) add("googlePay")
+                if (!book.settings.taobaoEnabled) add("taobao")
+                if (!book.settings.jdEnabled) add("jd")
+                if (!book.settings.pinduoduoEnabled) add("pinduoduo")
+                if (!book.settings.xianyuEnabled) add("xianyu")
+                if (!book.settings.bankEnabled) add("bank")
+                if (!book.settings.walletEnabled) add("wallet")
+                if (!book.settings.otherPayEnabled) {
+                    add("otherPay")
+                    add("unknown")
+                }
+            }
+            val next = BrainContextSnapshot(
+                autoCaptureEnabled = book.settings.autoCaptureEnabled,
+                localAiModelId = book.settings.localAiModelId,
+                aiCaptureSpec = book.settings.aiCaptureSpec,
+                defaultExpenseCategoryId = book.settings.defaultExpenseCategoryId,
+                customRules = book.customRules,
+                merchantCategories = book.merchantCategories,
+                correctionSamples = prev.correctionSamples,
+                disabledSources = disabled,
+            )
+            prefs(context).edit()
+                .putString(KEY_CONTEXT, json.encodeToString(BrainContextSnapshot.serializer(), next))
+                .apply()
+        }
+    }
+
+    fun recordUserCorrection(context: Context, entry: LedgerEntry, newCategoryId: String) {
+        synchronized(this) {
+            val cur = loadContext(context)
+            val snippet = listOf(entry.title, entry.merchant, entry.note)
+                .filter { it.isNotBlank() }
+                .joinToString(" ")
+                .take(80)
+            if (snippet.isBlank()) return
+            val sample = BrainCorrectionSample(
+                snippet = snippet,
+                merchant = entry.merchant.ifBlank { entry.title },
+                categoryId = newCategoryId,
+                title = entry.title,
+            )
+            val updatedSamples = (listOf(sample) + cur.correctionSamples.filterNot {
+                it.merchant == sample.merchant && it.snippet == sample.snippet
+            }).take(80)
+            val updatedCats = cur.merchantCategories.toMutableMap().apply {
+                if (sample.merchant.isNotBlank()) put(sample.merchant, newCategoryId)
+            }
+            val next = cur.copy(correctionSamples = updatedSamples, merchantCategories = updatedCats)
+            prefs(context).edit()
+                .putString(KEY_CONTEXT, json.encodeToString(BrainContextSnapshot.serializer(), next))
+                .apply()
+        }
+    }
+
+    fun loadContext(context: Context): BrainContextSnapshot {
+        val raw = prefs(context).getString(KEY_CONTEXT, null) ?: return BrainContextSnapshot()
+        return runCatching {
+            json.decodeFromString(BrainContextSnapshot.serializer(), raw)
+        }.getOrDefault(BrainContextSnapshot())
+    }
+
+    fun enqueueStagedDecisions(context: Context, decisions: List<BrainDecision>) {
+        if (decisions.isEmpty()) return
+        synchronized(this) {
+            val existing = peekStagedDecisions(context).toMutableList()
+            val byId = existing.associateBy { it.capture.id }.toMutableMap()
+            decisions.forEach { byId[it.capture.id] = it }
+            val trimmed = byId.values.sortedByDescending { it.decidedAtMillis }.take(120)
+            prefs(context).edit()
+                .putString(KEY_STAGED_DECISIONS, json.encodeToString(kotlinx.serialization.builtins.ListSerializer(BrainDecision.serializer()), trimmed))
+                .apply()
+        }
+    }
+
+    fun peekStagedDecisions(context: Context): List<BrainDecision> {
+        val raw = prefs(context).getString(KEY_STAGED_DECISIONS, null) ?: return emptyList()
+        return runCatching {
+            json.decodeFromString(kotlinx.serialization.builtins.ListSerializer(BrainDecision.serializer()), raw)
+        }.getOrDefault(emptyList())
+    }
+
+    fun acknowledgeStagedDecisions(context: Context, captureIds: Set<String>) {
+        if (captureIds.isEmpty()) return
+        synchronized(this) {
+            val remaining = peekStagedDecisions(context).filterNot { it.capture.id in captureIds }
+            prefs(context).edit()
+                .putString(KEY_STAGED_DECISIONS, json.encodeToString(kotlinx.serialization.builtins.ListSerializer(BrainDecision.serializer()), remaining))
+                .apply()
+        }
+    }
+
+    fun loadTelemetry(context: Context): BrainTelemetry {
+        val raw = prefs(context).getString(KEY_TELEMETRY, null) ?: return BrainTelemetry()
+        return runCatching {
+            json.decodeFromString(BrainTelemetry.serializer(), raw)
+        }.getOrDefault(BrainTelemetry())
+    }
+
+    fun appendTelemetry(context: Context, decisions: List<BrainDecision>) {
+        if (decisions.isEmpty()) return
+        synchronized(this) {
+            val cur = loadTelemetry(context)
+            val newTotal = cur.totalProcessed + decisions.size
+            val llmCount = decisions.count { it.usedLlm }
+            val ruleCount = decisions.size - llmCount
+            val normCount = decisions.count {
+                it.normalizedMerchant.isNotBlank() && it.normalizedMerchant != it.capture.merchant
+            }
+            val fixedCount = decisions.count { it.fixedRule }
+            val memCount = decisions.count { it.usedCorrectionMemory }
+            val batchAvg = decisions.map { it.latencyMs }.average().toLong()
+            val blendedAvg = if (cur.totalProcessed == 0) batchAvg else ((cur.avgLatencyMs * cur.totalProcessed + batchAvg * decisions.size) / newTotal)
+
+            val newTraces = decisions.map { d ->
+                val catName = AppCategories.byId(d.categoryId).name
+                BrainTraceItem(
+                    id = d.capture.id,
+                    title = d.resolvedTitle,
+                    merchant = d.normalizedMerchant,
+                    categoryName = catName,
+                    amountText = "${d.capture.currency} ${"%.2f".format(d.capture.amount)}",
+                    modeLabel = if (d.usedLlm) "千问大脑" else "规则大脑",
+                    reasoning = d.reasoning,
+                    latencyMs = d.latencyMs,
+                    timestampMillis = d.decidedAtMillis,
+                )
+            }
+            val updated = cur.copy(
+                totalProcessed = newTotal,
+                llmProcessed = cur.llmProcessed + llmCount,
+                ruleFallbackProcessed = cur.ruleFallbackProcessed + ruleCount,
+                merchantNormalizedCount = cur.merchantNormalizedCount + normCount,
+                ruleFixedCount = cur.ruleFixedCount + fixedCount,
+                memoryHitCount = cur.memoryHitCount + memCount,
+                avgLatencyMs = blendedAvg,
+                lastMode = if (llmCount > 0) "千问大脑刚整理 ${decisions.size} 笔" else "本地大脑快路径整理 ${decisions.size} 笔",
+                recentTraces = (newTraces + cur.recentTraces).distinctBy { it.id }.take(20),
+            )
+            prefs(context).edit()
+                .putString(KEY_TELEMETRY, json.encodeToString(BrainTelemetry.serializer(), updated))
+                .apply()
+        }
+    }
+}
+
+/**
+ * 本地 AI 大脑核心优化算法：
+ * 1. FACT 锁定（金额/币种/时间/卡尾号绝不由模型改写）
+ * 2. 商户实体归一化（去掉“科技有限公司 / 财付通-”等杂音）
+ * 3. Bigram 相似历史纠错动态 Few-Shot 注入
+ * 4. 时段语境压缩提示词（早/午/晚/深夜 + 商品 + 规则线索）
+ * 5. 四道防线解析（严格 JSON → KV 抢救 → 单条聚焦修复 → 规则/记忆兜底）
+ * 6. 后台自主消化并写入 [AiBrainStore]，无论账本锁定与否均可实时处理新通知
+ */
+object AiNotificationBrain {
+
+    private val merchantAliases: List<Pair<Regex, String>> = listOf(
+        Regex("""北京三快|三快在线|美团外卖|美团点评|美团""") to "美团",
+        Regex("""拉扎斯|饿了么""") to "饿了么",
+        Regex("""星巴克|STARBUCKS""", RegexOption.IGNORE_CASE) to "星巴克",
+        Regex("""瑞幸|luckin""", RegexOption.IGNORE_CASE) to "瑞幸咖啡",
+        Regex("""麦当劳|金拱门|McDonald""", RegexOption.IGNORE_CASE) to "麦当劳",
+        Regex("""肯德基|百胜|KFC""", RegexOption.IGNORE_CASE) to "肯德基",
+        Regex("""滴滴出行|滴滴|小桔科技""") to "滴滴出行",
+        Regex("""拼多多|寻梦信息""") to "拼多多",
+        Regex("""淘宝|浙江天猫|阿里巴巴""") to "淘宝",
+        Regex("""京东|京东世纪|网银在线""") to "京东",
+        Regex("""盒马|上海盒马""") to "盒马",
+        Regex("""山姆|沃尔玛""") to "山姆/沃尔玛",
+        Regex("""Apple\s*Store|iTunes|苹果公司""", RegexOption.IGNORE_CASE) to "Apple",
+        Regex("""中国移动|移动通信""") to "中国移动",
+        Regex("""中国联通|联通""") to "中国联通",
+        Regex("""中国电信|电信""") to "中国电信",
+        // 支付/收单主体放最后，避免盖掉真实消费商户（如“财付通-拼多多平台商户”）
+        Regex("""支付宝\(中国\)|蚂蚁集团|花呗""") to "支付宝",
+        Regex("""财付通|腾讯科技|腾讯计算机""") to "腾讯",
+    )
+
+    private val merchantNoiseRegex = Regex("""^(?:财付通[-—]?|支付宝[-—]?|微信支付[-—]?|银联[-—]?)|(?:有限责任公司|股份有限公司|有限公司|分公司|平台商户|特约商户)$""")
+
+    fun canonicalizeMerchant(rawMerchant: String, rawBody: String = ""): String {
+        val cleaned = rawMerchant.trim().replace(merchantNoiseRegex, "").trim()
+        val candidate = cleaned.ifBlank { rawMerchant.trim() }
+        val combined = "$candidate $rawBody"
+        for ((pattern, canonical) in merchantAliases) {
+            if (pattern.containsMatchIn(candidate) || ((candidate.isBlank() || candidate == "未识别商户") && pattern.containsMatchIn(combined))) {
+                return canonical
+            }
+        }
+        if (candidate.isBlank() || candidate == "未识别商户" || candidate == "未识别对象") return ""
+        return candidate
+    }
+
+    fun timePeriodCue(postedAtMillis: Long): String {
+        val hour = runCatching {
+            Instant.ofEpochMilli(postedAtMillis).atZone(ZoneId.systemDefault()).hour
+        }.getOrDefault(12)
+        return when (hour) {
+            in 5..9 -> "早晨"
+            in 10..13 -> "午间"
+            in 14..17 -> "下午"
+            in 18..21 -> "晚间"
+            else -> "深夜"
+        }
+    }
+
+    data class CompanionContext(
+        val platform: String = "",
+        val shopName: String = "",
+        val itemName: String = "",
+        val snippets: List<String> = emptyList(),
+        val companionCount: Int = 0,
+    )
+
+    private val shoppingAndOrderSources = setOf("taobao", "jd", "pinduoduo", "xianyu", "wallet")
+
+    /** 从同一时段（±30分钟）的多条原始通知中提炼平台、店铺与所买商品，供 Qwen3 与规则联合分析。 */
+    fun synthesizeCompanionContext(
+        capture: LedgerCapture,
+        companions: List<RawNotification>,
+    ): CompanionContext {
+        if (companions.isEmpty()) {
+            val fallbackPlatform = capture.relatedSources
+                .firstOrNull { CaptureLinking.isShoppingSource(it) }
+                ?.let(CaptureLinking::sourceLabel)
+                .orEmpty()
+            return CompanionContext(
+                platform = fallbackPlatform,
+                itemName = capture.itemName,
+            )
+        }
+        val relevant = companions.filter { raw ->
+            val mergedRaw = "${raw.title} ${raw.body}".trim()
+            if (mergedRaw.isBlank() || NotificationPromoFilter.isPromoOrAd(mergedRaw)) return@filter false
+            if (mergedRaw == capture.rawBody.trim()) return@filter false
+            val src = SourceRegistry.lookup(raw.packageName)?.source.orEmpty()
+            src in shoppingAndOrderSources ||
+                NotificationParser.extractItemName(mergedRaw).isNotBlank() ||
+                mergedRaw.contains("店铺") || mergedRaw.contains("店鋪") || mergedRaw.contains("订单")
+        }.take(6)
+
+        if (relevant.isEmpty()) {
+            val fallbackPlatform = capture.relatedSources
+                .firstOrNull { CaptureLinking.isShoppingSource(it) }
+                ?.let(CaptureLinking::sourceLabel)
+                .orEmpty()
+            return CompanionContext(
+                platform = fallbackPlatform,
+                itemName = capture.itemName,
+            )
+        }
+
+        var detectedPlatform = capture.relatedSources
+            .firstOrNull { CaptureLinking.isShoppingSource(it) }
+            ?.let(CaptureLinking::sourceLabel)
+            .orEmpty()
+        var detectedItem = capture.itemName
+        var detectedShop = ""
+
+        val snippets = mutableListOf<String>()
+        for (raw in relevant) {
+            val full = "${raw.title} ${raw.body}".trim()
+            val reg = SourceRegistry.lookup(raw.packageName)
+            if (detectedPlatform.isBlank()) {
+                when {
+                    reg != null && CaptureLinking.isShoppingSource(reg.source) -> detectedPlatform = reg.label
+                    full.contains("淘宝") || full.contains("天猫") -> detectedPlatform = "淘宝"
+                    full.contains("京东") -> detectedPlatform = "京东"
+                    full.contains("拼多多") -> detectedPlatform = "拼多多"
+                    full.contains("闲鱼") -> detectedPlatform = "闲鱼"
+                    full.contains("美团") -> detectedPlatform = "美团"
+                }
+            }
+            if (detectedItem.isBlank()) {
+                detectedItem = NotificationParser.extractItemName(full)
+            }
+            if (detectedShop.isBlank()) {
+                val shopMatch = Regex("""(?:店铺|店鋪|店名|商家|卖家|賣家)[：:]\s*([^，,。:：;；\s]{2,24})""").find(full)
+                val shop = shopMatch?.groupValues?.getOrNull(1).orEmpty().trim()
+                if (shop.isNotBlank() && shop != "未识别商户") detectedShop = shop
+            }
+            val label = reg?.label ?: raw.sourceLabel
+            snippets += "[$label] ${full.take(90)}"
+        }
+        return CompanionContext(
+            platform = detectedPlatform,
+            shopName = detectedShop,
+            itemName = detectedItem,
+            snippets = snippets,
+            companionCount = relevant.size,
+        )
+    }
+
+    fun retrieveCorrectionMemory(
+        capture: LedgerCapture,
+        samples: List<BrainCorrectionSample>,
+        limit: Int = 2,
+    ): List<BrainCorrectionSample> {
+        if (samples.isEmpty()) return emptyList()
+        val queryText = "${capture.title} ${capture.merchant} ${capture.itemName} ${capture.rawBody}".take(120)
+        val qBigrams = bigramsOf(queryText)
+        if (qBigrams.isEmpty()) return emptyList()
+        return samples.mapNotNull { s ->
+            val sBigrams = bigramsOf("${s.merchant} ${s.snippet}")
+            if (sBigrams.isEmpty()) return@mapNotNull null
+            val inter = qBigrams.intersect(sBigrams).size.toDouble()
+            val union = qBigrams.union(sBigrams).size.toDouble().coerceAtLeast(1.0)
+            val sim = inter / union
+            if (sim >= 0.14) s to sim else null
+        }.sortedByDescending { it.second }.take(limit).map { it.first }
+    }
+
+    private fun bigramsOf(text: String): Set<String> {
+        val cleaned = text.lowercase().replace(Regex("""[^\p{L}\p{N}]"""), "")
+        if (cleaned.length < 2) return emptySet()
+        return buildSet {
+            for (i in 0 until cleaned.length - 1) {
+                add(cleaned.substring(i, i + 2))
+            }
+        }
+    }
+
+    /**
+     * 核心调度入口：消化 [AutoCaptureStore] 中的待处理通知队列，全部经由本地大脑决策并暂存到 [AiBrainStore]。
+     * 可在后台服务 `CaptureDrainService` 或前台 `ChaoxiViewModel` 中直接运行。
+     */
+    suspend fun digestPendingQueue(
+        context: Context,
+        aiEngine: LocalAiEngine,
+        maxItems: Int = 8,
+    ): List<BrainDecision> = withContext(Dispatchers.IO) {
+        val ctx = AiBrainStore.loadContext(context)
+        if (!ctx.autoCaptureEnabled) return@withContext emptyList()
+
+        val allPending = AutoCaptureStore.peek(context)
+        val stagedById = AiBrainStore.peekStagedDecisions(context).associateBy { it.capture.id }
+        val candidates = allPending
+            .filter { cap ->
+                val staged = stagedById[cap.id]
+                staged == null ||
+                    cap.rawBody.length > staged.capture.rawBody.length ||
+                    (cap.itemName.isNotBlank() && staged.capture.itemName.isBlank()) ||
+                    cap.relatedSources.size > staged.capture.relatedSources.size
+            }
+            .sortedByDescending { it.postedAtMillis } // 优先处理最新实时通知
+            .take(maxItems)
+
+        val skipped = mutableListOf<LedgerCapture>()
+        val active = mutableListOf<LedgerCapture>()
+        for (cap in candidates) {
+            val combined = listOf(cap.title, cap.merchant, cap.itemName, cap.rawBody).joinToString(" ")
+            val adReason = NotificationPromoFilter.detectPromoReason(combined)
+            when {
+                cap.source in ctx.disabledSources -> skipped += cap
+                adReason != null -> {
+                    skipped += cap
+                    AiBrainStore.appendTelemetry(
+                        context = context,
+                        decisions = listOf(
+                            BrainDecision(
+                                capture = cap,
+                                resolvedTitle = "已拦截广告：${cap.merchant.ifBlank { cap.title }.take(18)}",
+                                normalizedMerchant = cap.merchant,
+                                counterpartyName = "",
+                                categoryId = "daily",
+                                categoryConfidence = 0.99,
+                                tags = listOf("广告拦截"),
+                                note = adReason,
+                                usedLlm = false,
+                                fixedRule = true,
+                                usedCorrectionMemory = false,
+                                reasoning = "本地大脑规则门卫拦截（$adReason）",
+                                latencyMs = 1L,
+                            )
+                        ),
+                    )
+                }
+                else -> active += cap
+            }
+        }
+        if (skipped.isNotEmpty()) {
+            AutoCaptureStore.acknowledge(context, skipped.map { it.toMap() })
+        }
+
+        val virtualBook = LedgerBook(
+            customRules = ctx.customRules,
+            merchantCategories = ctx.merchantCategories,
+            settings = VaultSettings(
+                defaultExpenseCategoryId = ctx.defaultExpenseCategoryId,
+                localAiModelId = ctx.localAiModelId,
+                aiCaptureSpec = ctx.aiCaptureSpec,
+            ),
+        )
+
+        val decisions = mutableListOf<BrainDecision>()
+        val nonTransfers = mutableListOf<LedgerCapture>()
+
+        for (cap in active) {
+            if (cap.entryType == "transfer") {
+                val t0 = System.currentTimeMillis()
+                val canonical = canonicalizeMerchant(cap.counterpartyName.ifBlank { cap.merchant }, cap.rawBody)
+                decisions += BrainDecision(
+                    capture = cap,
+                    resolvedTitle = cap.title.ifBlank { "转账 · ${canonical.ifBlank { "资金划转" }}" },
+                    normalizedMerchant = canonical.ifBlank { cap.counterpartyName },
+                    counterpartyName = cap.counterpartyName,
+                    categoryId = "transfer",
+                    categoryConfidence = 0.99,
+                    tags = listOf(ClassificationEngine.sourceLabel(cap.source, cap.channel), "确定性转账"),
+                    note = cap.detailSummary,
+                    usedLlm = false,
+                    fixedRule = false,
+                    usedCorrectionMemory = false,
+                    reasoning = "转账走确定性隐私路径，保留交易双方并排除消费统计",
+                    latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L),
+                )
+            } else {
+                nonTransfers += cap
+            }
+        }
+
+        // Non-transfers go through the Brain in micro-batches of 4
+        val model = aiEngine.smallestInstalledModel(virtualBook.settings)
+        val llmAvailable = LlamaJniBridge.nativeLibAvailable && aiEngine.isInstalled(model)
+
+        nonTransfers.chunked(4).forEach { batch ->
+            val batchDecisions = processBatchThroughBrain(
+                context = context,
+                batch = batch,
+                ctx = ctx,
+                virtualBook = virtualBook,
+                aiEngine = aiEngine,
+                model = model,
+                llmAvailable = llmAvailable,
+            )
+            decisions += batchDecisions
+        }
+
+        // Also let local Qwen3 Brain autonomously examine ambiguous "needs_amount" notifications
+        if (llmAvailable) {
+            val ambiguousRaws = com.aline.jier.jier.RawNotificationStore.peek(context, 10)
+                .filter { it.status == "needs_amount" && it.id !in stagedById }
+                .take(3)
+            for (raw in ambiguousRaws) {
+                val rescued = rescueOrRejectAmbiguousRaw(raw, aiEngine, model)
+                if (rescued == null) {
+                    com.aline.jier.jier.RawNotificationStore.markStatus(
+                        context,
+                        raw.id,
+                        "ignored_ad",
+                        "千问大脑判断为非交易/营销通知",
+                    )
+                } else {
+                    val (amt, merch, catId) = rescued
+                    val cap = LedgerCapture(
+                        id = raw.id,
+                        title = merch,
+                        merchant = merch,
+                        counterpartyName = "",
+                        itemName = "",
+                        rawBody = "${raw.title} ${raw.body}".trim().take(360),
+                        scenario = "merchantPayment",
+                        detailSummary = "${raw.sourceLabel} · ${raw.title}".take(120),
+                        amount = amt,
+                        currency = "CNY",
+                        entryType = "expense",
+                        channel = "other",
+                        source = com.aline.jier.jier.SourceRegistry.lookup(raw.packageName)?.source ?: "otherPay",
+                        capturedAt = Instant.ofEpochMilli(raw.postedAtMillis.takeIf { it > 0 } ?: System.currentTimeMillis()).toString(),
+                        postedAtMillis = raw.postedAtMillis,
+                        confidence = 0.78,
+                        defaultCategoryId = catId,
+                        profileId = raw.profileId,
+                        mergeKey = "",
+                        relatedSources = emptyList(),
+                    )
+                    com.aline.jier.jier.RawNotificationStore.markStatus(
+                        context,
+                        raw.id,
+                        "parsed",
+                        "千问大脑模糊识别 ¥${"%.2f".format(amt)}",
+                    )
+                    decisions += BrainDecision(
+                        capture = cap,
+                        resolvedTitle = "$merch ${AppCategories.byId(catId).name}".trim(),
+                        normalizedMerchant = merch,
+                        counterpartyName = "",
+                        categoryId = catId,
+                        categoryConfidence = 0.78,
+                        tags = listOf(raw.sourceLabel, com.aline.jier.jier.model.AI_TAG),
+                        note = "千问大脑从模糊通知中提取入账",
+                        usedLlm = true,
+                        fixedRule = false,
+                        usedCorrectionMemory = false,
+                        reasoning = "千问大脑从非标准通知自动辨识金额并入账",
+                        latencyMs = 120L,
+                    )
+                }
+            }
+        }
+
+        if (decisions.isNotEmpty()) {
+            AiBrainStore.enqueueStagedDecisions(context, decisions)
+            AiBrainStore.appendTelemetry(context, decisions)
+            AutoCaptureStore.acknowledge(context, decisions.map { it.capture.toMap() })
+        }
+        decisions
+    }
+
+    private suspend fun rescueOrRejectAmbiguousRaw(
+        raw: RawNotification,
+        aiEngine: LocalAiEngine,
+        model: LocalAiModel,
+    ): Triple<Double, String, String>? {
+        val catNames = AppCategories.expenseCategories.joinToString("|") { it.name }
+        val reply = aiEngine.generateOnce(
+            model = model,
+            systemPrompt = "你是潮汐大脑通知审核器。先判断通知是否为已实际发生的收付款，广告/任务/额度提醒填 \"tx\":false。只输出一行JSON：{\"tx\":true|false,\"a\":0.0,\"m\":\"商户\",\"c\":\"分类\"}。分类：$catNames",
+            userPrompt = "${raw.sourceLabel} | ${raw.title} | ${raw.body.take(180)}",
+            maxTokens = 72,
+            temperature = 0.1,
+            noThink = true,
+        ) ?: return null
+        val s = reply.indexOf('{')
+        val e = reply.lastIndexOf('}')
+        if (s < 0 || e <= s) return null
+        return runCatching {
+            val obj = JSONObject(reply.substring(s, e + 1))
+            if (!obj.optBoolean("tx", false)) return null
+            val amt = obj.optDouble("a", 0.0).takeIf { it > 0.0 } ?: return null
+            val merchant = canonicalizeMerchant(obj.optString("m"), raw.body).ifBlank { raw.sourceLabel }
+            val catId = AppCategories.byNameOrId(obj.optString("c"))?.id ?: "daily"
+            Triple(amt, merchant, catId)
+        }.getOrNull()
+    }
+
+    private suspend fun processBatchThroughBrain(
+        context: Context,
+        batch: List<LedgerCapture>,
+        ctx: BrainContextSnapshot,
+        virtualBook: LedgerBook,
+        aiEngine: LocalAiEngine,
+        model: LocalAiModel,
+        llmAvailable: Boolean,
+    ): List<BrainDecision> {
+        val tStart = System.currentTimeMillis()
+        val verdicts = batch.map { ClassificationEngine.ruleVerdictForCapture(it, virtualBook) }
+        val preNormalized = batch.map { canonicalizeMerchant(it.merchant, it.rawBody) }
+        val memoryHits = batch.map { cap -> retrieveCorrectionMemory(cap, ctx.correctionSamples) }
+        val companionContexts = batch.map { cap ->
+            val nearbyRaws = com.aline.jier.jier.RawNotificationStore.companionsAround(
+                context = context,
+                postedAtMillis = cap.postedAtMillis,
+                windowMillis = 30 * 60 * 1000L,
+                profileId = cap.profileId,
+            )
+            synthesizeCompanionContext(cap, nearbyRaws)
+        }
+
+        val aiResults: List<AiCaptureFields?>? = if (llmAvailable) {
+            runBatchLlmWith4TierDefense(
+                batch = batch,
+                preNormalized = preNormalized,
+                verdicts = verdicts,
+                memoryHits = memoryHits,
+                companionContexts = companionContexts,
+                ctx = ctx,
+                aiEngine = aiEngine,
+                model = model,
+            )
+        } else null
+
+        val elapsedPerItem = ((System.currentTimeMillis() - tStart) / batch.size.coerceAtLeast(1)).coerceAtLeast(1L)
+
+        val acceptedDecisions = mutableListOf<BrainDecision>()
+        val rejectedCaps = mutableListOf<LedgerCapture>()
+
+        batch.forEachIndexed { idx, cap ->
+            val verdict = verdicts[idx]
+            val normMerchant = preNormalized[idx]
+            val memHit = memoryHits[idx].firstOrNull()
+            val companion = companionContexts[idx]
+            val ai = aiResults?.getOrNull(idx)
+
+            // AI 大脑语义识别出非真实交易（例如新型营销/返现/授信通知），直接拦截并不入账
+            if (ai != null && !ai.isRealTransaction) {
+                rejectedCaps += cap
+                return@forEachIndexed
+            }
+
+            val resolvedPlatform = ai?.platform?.takeIf { it.isNotBlank() }
+                ?: companion.platform.takeIf { it.isNotBlank() }
+                ?: cap.relatedSources.firstOrNull { CaptureLinking.isShoppingSource(it) }?.let(CaptureLinking::sourceLabel)
+                ?: ""
+            val resolvedItem = ai?.itemName?.takeIf { it.isNotBlank() }
+                ?: cap.itemName.takeIf { it.isNotBlank() }
+                ?: companion.itemName
+
+            val resolvedMerchant = canonicalizeMerchant(
+                ai?.merchant?.takeIf { it.isNotBlank() && it != "未识别商户" }
+                    ?: companion.shopName.takeIf { it.isNotBlank() }
+                    ?: normMerchant,
+                cap.rawBody,
+            ).ifBlank {
+                resolvedPlatform.ifBlank { ClassificationEngine.sourceLabel(cap.source, cap.channel) }
+            }
+
+            val cachedCategory = ctx.merchantCategories[resolvedMerchant] ?: ctx.merchantCategories[normMerchant]
+            val finalCatId: String
+            val confidence: Double
+            val fixedRule: Boolean
+            val usedMem: Boolean
+            val reasoning: String
+
+            when {
+                ai?.categoryId != null -> {
+                    finalCatId = ai.categoryId
+                    confidence = ai.categoryConfidence.takeIf { it > 0 } ?: 0.85
+                    fixedRule = verdict.matchedRuleKeyword != null && ai.categoryId != verdict.categoryId
+                    usedMem = memHit != null && memHit.categoryId == finalCatId
+                    reasoning = buildString {
+                        append("千问语义终审")
+                        if (companion.companionCount > 0) append(" · 跨通知联想(${companion.companionCount}条伴随线索)")
+                        if (resolvedPlatform.isNotBlank() || resolvedItem.isNotBlank()) {
+                            append(" · ${resolvedPlatform.ifBlank { resolvedMerchant }}:${resolvedItem.ifBlank { "订单" }}")
+                        } else if (normMerchant != cap.merchant && normMerchant.isNotBlank()) {
+                            append(" · 商户归一($normMerchant)")
+                        }
+                        if (fixedRule) append(" · 纠正规则(${AppCategories.byId(verdict.categoryId).name}→${AppCategories.byId(finalCatId).name})")
+                        if (usedMem) append(" · 命中历史纠错记忆")
+                    }
+                }
+                memHit != null -> {
+                    finalCatId = memHit.categoryId
+                    confidence = 0.82
+                    fixedRule = false
+                    usedMem = true
+                    reasoning = "命中历史相似纠错样本(${memHit.merchant}→${AppCategories.byId(finalCatId).name})"
+                }
+                !cachedCategory.isNullOrBlank() -> {
+                    finalCatId = cachedCategory
+                    confidence = 0.85
+                    fixedRule = false
+                    usedMem = false
+                    reasoning = "商户记忆缓存(${resolvedMerchant}→${AppCategories.byId(finalCatId).name})"
+                }
+                else -> {
+                    finalCatId = if (resolvedPlatform.isNotBlank() && verdict.categoryId == "daily" && resolvedItem.isBlank()) "shopping" else verdict.categoryId
+                    confidence = if (verdict.confident || companion.companionCount > 0) 0.82 else 0.58
+                    fixedRule = false
+                    usedMem = false
+                    reasoning = buildString {
+                        if (companion.companionCount > 0) {
+                            append("跨通知规则联想(${companion.companionCount}条·${resolvedPlatform.ifBlank { resolvedMerchant }}:${resolvedItem.ifBlank { "商品" }})")
+                        } else if (verdict.matchedRuleKeyword != null) {
+                            append("自定义规则命中「${verdict.matchedRuleKeyword}」")
+                        } else {
+                            append("规则+时段启发初判(${timePeriodCue(cap.postedAtMillis)})")
+                        }
+                    }
+                }
+            }
+
+            val resolvedTitle = when {
+                resolvedItem.isNotBlank() && (ai?.title.isNullOrBlank() || !ai!!.title!!.contains(resolvedItem)) -> {
+                    val prefix = resolvedPlatform.ifBlank { resolvedMerchant }
+                    if (prefix.isNotBlank()) "$prefix · $resolvedItem" else resolvedItem
+                }
+                !ai?.title.isNullOrBlank() -> ai!!.title!!
+                else -> buildString {
+                    append(resolvedMerchant)
+                    append(" ")
+                    append(AppCategories.byId(finalCatId).name)
+                }.trim()
+            }
+
+            val synthesisNote = buildString {
+                if (resolvedPlatform.isNotBlank() || resolvedItem.isNotBlank()) {
+                    if (resolvedPlatform.isNotBlank()) append("平台：$resolvedPlatform")
+                    if (resolvedItem.isNotBlank()) {
+                        if (isNotEmpty()) append("｜")
+                        append("商品：$resolvedItem")
+                    }
+                    if (companion.shopName.isNotBlank() && companion.shopName != resolvedPlatform) {
+                        if (isNotEmpty()) append("｜")
+                        append("店铺：${companion.shopName}")
+                    }
+                    if (isNotEmpty()) append("｜")
+                    append("扣款：${ClassificationEngine.sourceLabel(cap.source, cap.channel)} ${cap.currency} ${"%.2f".format(cap.amount)}")
+                }
+            }
+            val finalNote = when {
+                !ai?.note.isNullOrBlank() && (resolvedItem.isBlank() || ai!!.note!!.contains(resolvedItem)) -> ai.note!!
+                synthesisNote.isNotBlank() -> "$synthesisNote\n${cap.detailSummary}".take(420)
+                else -> cap.detailSummary
+            }
+
+            val enrichedCapture = if (resolvedItem.isNotBlank() && cap.itemName.isBlank()) {
+                cap.copy(itemName = resolvedItem)
+            } else cap
+
+            val tags = buildList {
+                add(ClassificationEngine.sourceLabel(cap.source, cap.channel))
+                if (resolvedPlatform.isNotBlank() && resolvedPlatform != ClassificationEngine.sourceLabel(cap.source, cap.channel)) {
+                    add(resolvedPlatform)
+                }
+                if (companion.companionCount > 0) add("跨通知联想")
+                if (ai != null) add(com.aline.jier.jier.model.AI_TAG)
+                if (fixedRule) add(com.aline.jier.jier.model.AI_FIXED_RULE_TAG)
+                addAll(verdict.tags)
+                ai?.tags?.take(2)?.forEach { add(it) }
+            }.distinct()
+
+            acceptedDecisions += BrainDecision(
+                capture = enrichedCapture,
+                resolvedTitle = resolvedTitle,
+                normalizedMerchant = resolvedMerchant,
+                counterpartyName = ai?.counterpartyName ?: cap.counterpartyName,
+                categoryId = finalCatId,
+                categoryConfidence = confidence,
+                tags = tags,
+                note = finalNote,
+                mood = ExpenseMood.none,
+                isSubscriptionHint = cap.rawBody.contains("自动续费") || cap.rawBody.contains("会员"),
+                usedLlm = ai != null,
+                fixedRule = fixedRule,
+                usedCorrectionMemory = usedMem,
+                reasoning = reasoning,
+                latencyMs = elapsedPerItem,
+            )
+        }
+        if (rejectedCaps.isNotEmpty()) {
+            AutoCaptureStore.acknowledge(context, rejectedCaps.map { it.toMap() })
+            AiBrainStore.appendTelemetry(
+                context = context,
+                decisions = rejectedCaps.map { cap ->
+                    BrainDecision(
+                        capture = cap,
+                        resolvedTitle = "已拦截广告：${cap.merchant.ifBlank { cap.title }.take(18)}",
+                        normalizedMerchant = cap.merchant,
+                        counterpartyName = "",
+                        categoryId = "daily",
+                        categoryConfidence = 0.99,
+                        tags = listOf("广告拦截"),
+                        note = "本地千问大脑识别为营销/非真实交易",
+                        usedLlm = true,
+                        fixedRule = false,
+                        usedCorrectionMemory = false,
+                        reasoning = "千问语义判定非真实交易（tx=false），已自动拦截不入账",
+                        latencyMs = elapsedPerItem,
+                    )
+                },
+            )
+        }
+        return acceptedDecisions
+    }
+
+    private suspend fun runBatchLlmWith4TierDefense(
+        batch: List<LedgerCapture>,
+        preNormalized: List<String>,
+        verdicts: List<RuleClassificationVerdict>,
+        memoryHits: List<List<BrainCorrectionSample>>,
+        companionContexts: List<CompanionContext>,
+        ctx: BrainContextSnapshot,
+        aiEngine: LocalAiEngine,
+        model: LocalAiModel,
+    ): List<AiCaptureFields?>? {
+        val catNames = AppCategories.expenseCategories.joinToString("|") { it.name }
+        val fewShotBlock = memoryHits.flatten().distinctBy { it.merchant to it.categoryId }.take(3)
+            .joinToString("\n") { s ->
+                "纠错参考：商户=${s.merchant} (${s.snippet.take(30)}) => 分类=${AppCategories.byId(s.categoryId).name}"
+            }
+
+        val rows = batch.mapIndexed { idx, cap ->
+            val timeCue = timePeriodCue(cap.postedAtMillis)
+            val ruleCat = AppCategories.byId(verdicts[idx].categoryId).name
+            val histCat = ctx.merchantCategories[preNormalized[idx]]?.let { AppCategories.byId(it).name }.orEmpty()
+            val comp = companionContexts[idx]
+            val item = cap.itemName.ifBlank { comp.itemName }.take(24)
+            val companionStr = if (comp.snippets.isNotEmpty()) {
+                " | 伴随线索:${comp.snippets.joinToString(";").take(140)}"
+            } else ""
+            "$idx|$timeCue|${cap.entryType}|${cap.source}|${cap.amount}${cap.currency}|${preNormalized[idx]}|商品:$item|规则:$ruleCat|历史:$histCat|${cap.rawBody.take(90)}$companionStr"
+        }.joinToString("\n")
+
+        val sys = buildString {
+            appendLine("你是潮汐账本本地AI大脑。任务：综合扣款通知与同一时段的电商/伴随消息（如淘宝订单/发货通知+微信扣款），先判别是否真实交易，再提炼【在哪个平台(pf)买了什么商品(i)】、归一化商户(m)、生成清晰标题(t)并终审分类(c)。")
+            appendLine("铁律1：广告促销、任务返现、最高领XX元、优惠券、贷款授信、未支付提醒全部填 \"tx\":false！")
+            appendLine("铁律2：严禁编造金额/币种；仅输出严格 JSON，键为 \"0\",\"1\"...。")
+            appendLine("风格：${ctx.aiCaptureSpec}")
+            appendLine("可选分类：$catNames")
+            if (fewShotBlock.isNotBlank()) appendLine(fewShotBlock)
+            append("每条 JSON 字段：{\"tx\":true,\"t\":\"平台·商品\",\"pf\":\"平台\",\"m\":\"店铺或商户\",\"i\":\"商品\",\"c\":\"分类\",\"cc\":0.9,\"g\":[\"标签\"],\"n\":\"一句话说明在哪个平台买了什么花多少\"}")
+        }
+
+        val raw = aiEngine.generateOnce(
+            model = model,
+            systemPrompt = sys,
+            userPrompt = rows,
+            maxTokens = 380,
+            temperature = 0.1,
+            noThink = true,
+        ) ?: return null
+
+        // Tier 1: Strict JSON
+        val parsed = parseStrictBatchJson(raw, batch.size).toMutableList()
+        // Tier 2: KV Salvage for missing slots
+        for (i in parsed.indices) {
+            if (parsed[i] == null) {
+                parsed[i] = salvageSingleFromText(raw, i)
+            }
+        }
+        // Tier 3: Focused Single-Item Repair for any remaining null
+        for (i in parsed.indices) {
+            if (parsed[i] == null) {
+                val cap = batch[i]
+                val repairRaw = aiEngine.generateOnce(
+                    model = model,
+                    systemPrompt = "只输出一行JSON：{\"m\":\"商户\",\"c\":\"分类\"}。分类只能选：$catNames",
+                    userPrompt = "${preNormalized[i]} ${cap.itemName} ${cap.rawBody.take(70)}",
+                    maxTokens = 48,
+                    temperature = 0.0,
+                    noThink = true,
+                )
+                if (!repairRaw.isNullOrBlank()) {
+                    parsed[i] = parseStrictSingleJson(repairRaw) ?: salvageSingleFromText(repairRaw, 0)
+                }
+            }
+        }
+        return parsed
+    }
+
+    fun parseStrictBatchJson(raw: String, count: Int): List<AiCaptureFields?> {
+        val start = raw.indexOf('{')
+        val end = raw.lastIndexOf('}')
+        if (start < 0 || end <= start) return List(count) { null }
+        val root = runCatching { JSONObject(raw.substring(start, end + 1)) }.getOrNull()
+            ?: return List(count) { null }
+        return (0 until count).map { idx ->
+            val obj = root.optJSONObject(idx.toString()) ?: return@map null
+            jsonToAiCaptureFields(obj)
+        }
+    }
+
+    private fun parseStrictSingleJson(raw: String): AiCaptureFields? {
+        val start = raw.indexOf('{')
+        val end = raw.lastIndexOf('}')
+        if (start < 0 || end <= start) return null
+        val obj = runCatching { JSONObject(raw.substring(start, end + 1)) }.getOrNull() ?: return null
+        return jsonToAiCaptureFields(obj)
+    }
+
+    private fun jsonToAiCaptureFields(obj: JSONObject): AiCaptureFields? {
+        val isTx = obj.optBoolean("tx", true)
+        if (!isTx) {
+            return AiCaptureFields(isRealTransaction = false, categoryConfidence = 0.99)
+        }
+        val catName = obj.optString("c")
+        val cat = AppCategories.byNameOrId(catName) ?: return null
+        val tagsArr = obj.optJSONArray("g") ?: JSONArray()
+        val tags = buildList {
+            for (i in 0 until min(tagsArr.length(), 3)) {
+                val t = tagsArr.optString(i).trim()
+                if (t.isNotEmpty() && t.length <= 6) add(t)
+            }
+        }
+        return AiCaptureFields(
+            title = obj.optString("t").takeIf { it.isNotBlank() },
+            merchant = obj.optString("m").takeIf { it.isNotBlank() },
+            counterpartyName = obj.optString("p").takeIf { it.isNotBlank() },
+            itemName = obj.optString("i").takeIf { it.isNotBlank() },
+            platform = obj.optString("pf").takeIf { it.isNotBlank() },
+            categoryId = cat.id,
+            categoryConfidence = obj.optDouble("cc", 0.85).coerceIn(0.1, 1.0),
+            tags = tags,
+            note = obj.optString("n").takeIf { it.isNotBlank() },
+            isRealTransaction = true,
+        )
+    }
+
+    /** Tier 2 KV Salvage when LLM JSON has syntax truncation */
+    fun salvageSingleFromText(raw: String, index: Int): AiCaptureFields? {
+        val catHit = AppCategories.expenseCategories.firstOrNull { raw.contains(it.name) } ?: return null
+        val mMatch = Regex(""""m"\s*:\s*"([^"]{1,24})"""").find(raw)?.groupValues?.getOrNull(1)
+        val tMatch = Regex(""""t"\s*:\s*"([^"]{1,30})"""").find(raw)?.groupValues?.getOrNull(1)
+        return AiCaptureFields(
+            title = tMatch,
+            merchant = mMatch,
+            categoryId = catHit.id,
+            categoryConfidence = 0.55, // Marks salvage tier cleanly
+        )
+    }
+
+    /** 将暂存的大脑决策提交为正式账本流水（保持 FACT 字段绝对不可变） */
+    fun commitDecisionToBook(book: LedgerBook, decision: BrainDecision): LedgerBook {
+        val aiFields = AiCaptureFields(
+            title = decision.resolvedTitle,
+            merchant = decision.normalizedMerchant,
+            counterpartyName = decision.counterpartyName,
+            categoryId = decision.categoryId,
+            categoryConfidence = decision.categoryConfidence,
+            tags = decision.tags,
+            note = decision.note,
+        )
+        val ruleVerdict = ClassificationEngine.ruleVerdictForCapture(decision.capture, book)
+        return ClassificationEngine.applyCaptureToBook(
+            book = book,
+            capture = decision.capture,
+            aiFields = aiFields,
+            ruleVerdict = ruleVerdict,
+            usedTemplate = false,
+            usedCache = decision.usedCorrectionMemory,
+        )
+    }
+
+    /** 为「通知原文收件箱」里未识别金额的模糊通知提供 AI 大脑二次抢救 */
+    suspend fun rescueRawNotification(
+        raw: RawNotification,
+        aiEngine: LocalAiEngine,
+        settings: VaultSettings,
+    ): Triple<Double?, String, String>? = withContext(Dispatchers.IO) {
+        val model = aiEngine.smallestInstalledModel(settings)
+        if (!LlamaJniBridge.nativeLibAvailable || !aiEngine.isInstalled(model)) return@withContext null
+        val catNames = AppCategories.expenseCategories.joinToString("|") { it.name }
+        val reply = aiEngine.generateOnce(
+            model = model,
+            systemPrompt = "从支付通知原文中提取金额、商户和分类，只输出一行JSON：{\"a\":0.0,\"m\":\"商户\",\"c\":\"分类\"}。分类可选：$catNames",
+            userPrompt = "${raw.sourceLabel} ${raw.title} ${raw.body}",
+            maxTokens = 64,
+            temperature = 0.1,
+            noThink = true,
+        ) ?: return@withContext null
+        val s = reply.indexOf('{')
+        val e = reply.lastIndexOf('}')
+        if (s < 0 || e <= s) return@withContext null
+        runCatching {
+            val obj = JSONObject(reply.substring(s, e + 1))
+            val amt = obj.optDouble("a", 0.0).takeIf { it > 0 }
+            val merchant = canonicalizeMerchant(obj.optString("m"), raw.body).ifBlank { raw.sourceLabel }
+            val catId = AppCategories.byNameOrId(obj.optString("c"))?.id ?: "daily"
+            Triple(amt, merchant, catId)
+        }.getOrNull()
+    }
+}

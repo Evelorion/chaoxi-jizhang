@@ -1,0 +1,1140 @@
+package com.aline.jier.jier.ui
+
+import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.Uri
+import android.view.WindowManager
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.aline.jier.jier.AppVisibility
+import com.aline.jier.jier.CaptureDrainService
+import com.aline.jier.jier.LedgerCapture
+import com.aline.jier.jier.NotificationSourcePolicy
+import com.aline.jier.jier.RawNotification
+import com.aline.jier.jier.ai.AiBrainStore
+import com.aline.jier.jier.ai.AiNotificationBrain
+import com.aline.jier.jier.ai.BrainTelemetry
+import com.aline.jier.jier.ai.LedgerQueryEngine
+import com.aline.jier.jier.ai.LocalAiEngine
+import com.aline.jier.jier.ai.LocalAiModel
+import com.aline.jier.jier.ai.ModelDownloadStatus
+import com.aline.jier.jier.ai.PendingChatAction
+import com.aline.jier.jier.ai.SelfCheckReport
+import com.aline.jier.jier.ai.SmartPromptSuggestion
+import com.aline.jier.jier.ai.TransactionDraft
+import com.aline.jier.jier.data.VaultStorage
+import com.aline.jier.jier.engine.AutoCaptureBridge
+import com.aline.jier.jier.engine.ClassificationEngine
+import com.aline.jier.jier.engine.ExchangeRateService
+import com.aline.jier.jier.engine.LedgerStatsEngine
+import com.aline.jier.jier.engine.LocationEngine
+import com.aline.jier.jier.model.AppCategories
+import com.aline.jier.jier.model.AssetAccount
+import com.aline.jier.jier.model.BudgetEnvelope
+import com.aline.jier.jier.model.CategorizationRule
+import com.aline.jier.jier.model.ChatLink
+import com.aline.jier.jier.model.Currencies
+import com.aline.jier.jier.model.CustomCategory
+import com.aline.jier.jier.model.EntryType
+import com.aline.jier.jier.model.FavoriteLocation
+import com.aline.jier.jier.model.LedgerAiMessage
+import com.aline.jier.jier.model.LedgerBook
+import com.aline.jier.jier.model.LedgerEntry
+import com.aline.jier.jier.model.LedgerPeriod
+import com.aline.jier.jier.model.LocationTrackingMode
+import com.aline.jier.jier.model.NEEDS_REVIEW_TAG
+import com.aline.jier.jier.model.PaymentChannel
+import com.aline.jier.jier.model.RecurringPlan
+import com.aline.jier.jier.model.SavingsGoal
+import com.aline.jier.jier.model.ThemeModeOption
+import com.aline.jier.jier.model.ThemePaletteOption
+import com.aline.jier.jier.model.VaultSettings
+import com.aline.jier.jier.ui.components.ChaoxiTab
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.util.UUID
+
+sealed interface VaultAuthState {
+    data object NeedsSetup : VaultAuthState
+    data object Locked : VaultAuthState
+    data object Unlocked : VaultAuthState
+}
+
+data class BannerMessage(
+    val text: String,
+    val isError: Boolean = false,
+)
+
+data class ChaoxiUiState(
+    val authState: VaultAuthState = VaultAuthState.NeedsSetup,
+    val book: LedgerBook = LedgerBook(),
+    val activeTab: ChaoxiTab = ChaoxiTab.Home,
+    val banner: BannerMessage? = null,
+    val notificationAccessEnabled: Boolean = false,
+    val captureStats: Map<String, Int> = emptyMap(),
+    val rawNotifications: List<RawNotification> = emptyList(),
+    val notificationSources: List<NotificationSourcePolicy.SeenSource> = emptyList(),
+    val downloadStatuses: Map<String, ModelDownloadStatus> = emptyMap(),
+    val selfCheckReport: SelfCheckReport? = null,
+    val isCheckingAi: Boolean = false,
+    val aiQueryLoading: Boolean = false,
+    val aiPendingAction: PendingChatAction? = null,
+    val aiSuggestions: List<SmartPromptSuggestion> = emptyList(),
+    val anomalyExplanations: Map<String, String> = emptyMap(),
+    val highlightedEntryIds: Set<String> = emptySet(),
+    val biometricAvailable: Boolean = false,
+    val biometricSaved: Boolean = false,
+    val isSyncingCapture: Boolean = false,
+    val isRefreshingRates: Boolean = false,
+    val brainTelemetry: BrainTelemetry = BrainTelemetry(),
+    val stagedBrainCount: Int = 0,
+)
+
+class ChaoxiViewModel(application: Application) : AndroidViewModel(application) {
+    val storage = VaultStorage(application)
+    val autoCapture = AutoCaptureBridge(application)
+    val aiEngine = LocalAiEngine(application)
+    val queryEngine = LedgerQueryEngine(aiEngine)
+    val locationEngine = LocationEngine(application)
+
+    private var sessionPassphrase: String? = null
+    private var bannerJob: Job? = null
+    private var lockGraceJob: Job? = null
+    private var capturePollingJob: Job? = null
+    private var downloadPollJob: Job? = null
+
+    private val _uiState = MutableStateFlow(
+        ChaoxiUiState(
+            authState = if (storage.hasVault()) VaultAuthState.Locked else VaultAuthState.NeedsSetup,
+            biometricAvailable = storage.isBiometricAvailable(),
+            biometricSaved = storage.hasSavedBiometricPassphrase(),
+        )
+    )
+    val uiState: StateFlow<ChaoxiUiState> = _uiState.asStateFlow()
+
+    private val brainBroadcastReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (_uiState.value.authState == VaultAuthState.Unlocked) {
+                syncAutoCaptureNow(silent = true)
+            } else {
+                refreshSystemStatus()
+            }
+        }
+    }
+
+    init {
+        ContextCompat.registerReceiver(
+            getApplication(),
+            brainBroadcastReceiver,
+            IntentFilter(CaptureDrainService.ACTION_BRAIN_DIGESTED),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        refreshSystemStatus()
+        startCapturePoller()
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        runCatching { getApplication<Application>().unregisterReceiver(brainBroadcastReceiver) }
+        aiEngine.release()
+    }
+
+    fun selectTab(tab: ChaoxiTab) {
+        _uiState.update { it.copy(activeTab = tab, highlightedEntryIds = emptySet()) }
+    }
+
+    fun clearHighlightedEntries() {
+        _uiState.update { it.copy(highlightedEntryIds = emptySet()) }
+    }
+
+    fun openHighlightedEntries(ids: List<String>) {
+        _uiState.update {
+            it.copy(
+                activeTab = ChaoxiTab.Transactions,
+                highlightedEntryIds = ids.toSet(),
+            )
+        }
+    }
+
+    fun showBanner(text: String, isError: Boolean = false) {
+        bannerJob?.cancel()
+        _uiState.update { it.copy(banner = BannerMessage(text, isError)) }
+        bannerJob = viewModelScope.launch {
+            delay(if (isError) 6000L else 3500L)
+            _uiState.update { it.copy(banner = null) }
+        }
+    }
+
+    fun dismissBanner() {
+        bannerJob?.cancel()
+        _uiState.update { it.copy(banner = null) }
+    }
+
+    // ── Vault Auth & Lifecycle ─────────────────────────────────────────────
+
+    fun createVault(passphrase: String, confidentialMode: Boolean, enableBiometric: Boolean) {
+        if (passphrase.length < 6) {
+            showBanner("口令至少需要 6 位字符", isError = true)
+            return
+        }
+        viewModelScope.launch {
+            runCatching {
+                val book = storage.createVault(passphrase, confidentialMode)
+                if (enableBiometric && storage.isBiometricAvailable()) {
+                    storage.saveBiometricPassphrase(passphrase)
+                }
+                val finalBook = book.copy(
+                    settings = book.settings.copy(
+                        biometricUnlockEnabled = enableBiometric && storage.isBiometricAvailable()
+                    )
+                )
+                storage.saveBook(finalBook, passphrase)
+                finalBook
+            }.onSuccess { book ->
+                sessionPassphrase = passphrase
+                AppCategories.syncCustomCategories(book.settings.customCategories)
+                AiBrainStore.syncContextFromBook(getApplication(), book)
+                _uiState.update {
+                    it.copy(
+                        authState = VaultAuthState.Unlocked,
+                        book = book,
+                        biometricSaved = storage.hasSavedBiometricPassphrase(),
+                        aiSuggestions = queryEngine.buildSuggestions(book),
+                    )
+                }
+                syncAutoCaptureNow(silent = true)
+                refreshLiveExchangeRates(force = false, silent = true)
+            }.onFailure {
+                showBanner("创建账本失败：${it.message}", isError = true)
+            }
+        }
+    }
+
+    fun unlockWithPassphrase(passphrase: String) {
+        if (passphrase.isBlank()) {
+            showBanner("请输入解锁口令", isError = true)
+            return
+        }
+        viewModelScope.launch {
+            runCatching { storage.unlockVault(passphrase) }
+                .onSuccess { book ->
+                    sessionPassphrase = passphrase
+                    AppCategories.syncCustomCategories(book.settings.customCategories)
+                    AiBrainStore.syncContextFromBook(getApplication(), book)
+                    _uiState.update {
+                        it.copy(
+                            authState = VaultAuthState.Unlocked,
+                            book = book,
+                            aiSuggestions = queryEngine.buildSuggestions(book),
+                        )
+                    }
+                    refreshModelStatuses()
+                    syncAutoCaptureNow(silent = true)
+                    refreshLiveExchangeRates(force = false, silent = true)
+                }
+                .onFailure {
+                    showBanner("口令错误或密文损坏，请重试", isError = true)
+                }
+        }
+    }
+
+    fun unlockWithBiometrics(activity: FragmentActivity) {
+        val savedPass = storage.getSavedBiometricPassphrase()
+        if (savedPass.isNullOrBlank()) {
+            showBanner("尚未开启生物识别免密解锁", isError = true)
+            return
+        }
+        viewModelScope.launch {
+            val ok = storage.authenticateBiometric(activity)
+            if (ok) unlockWithPassphrase(savedPass)
+        }
+    }
+
+    fun lockVaultNow() {
+        sessionPassphrase = null
+        queryEngine.resetContext()
+        _uiState.update {
+            it.copy(
+                authState = if (storage.hasVault()) VaultAuthState.Locked else VaultAuthState.NeedsSetup,
+                aiPendingAction = null,
+            )
+        }
+    }
+
+    fun resetVaultCompletely() {
+        viewModelScope.launch {
+            storage.resetVault()
+            sessionPassphrase = null
+            queryEngine.resetContext()
+            _uiState.update {
+                ChaoxiUiState(
+                    authState = VaultAuthState.NeedsSetup,
+                    biometricAvailable = storage.isBiometricAvailable(),
+                )
+            }
+            showBanner("已清空本地加密账本")
+        }
+    }
+
+    fun onAppResumed(activity: FragmentActivity?) {
+        AppVisibility.setForeground(getApplication(), true)
+        lockGraceJob?.cancel()
+        refreshSystemStatus()
+        activity?.let { applyScreenshotPrivacy(it) }
+        if (_uiState.value.authState == VaultAuthState.Unlocked) {
+            refreshModelStatuses()
+            syncAutoCaptureNow(silent = true)
+        }
+    }
+
+    fun onAppPaused() {
+        AppVisibility.setForeground(getApplication(), false)
+        val state = _uiState.value
+        if (state.authState != VaultAuthState.Unlocked) return
+        if (!state.book.settings.quickLockOnBackground) return
+
+        lockGraceJob?.cancel()
+        lockGraceJob = viewModelScope.launch {
+            syncAutoCaptureNow(silent = true)
+            val stats = autoCapture.stats()
+            val pending = stats["pendingCount"] ?: 0
+            if (pending > 0) {
+                autoCapture.updateDrainService(pending)
+                // Give background drain up to 10 minutes before locking
+                var waited = 0
+                while (waited < 600_000) {
+                    delay(5_000L)
+                    waited += 5_000
+                    syncAutoCaptureNow(silent = true)
+                    if ((autoCapture.stats()["pendingCount"] ?: 0) == 0) {
+                        delay(5_000L)
+                        break
+                    }
+                }
+            } else {
+                delay(30_000L)
+            }
+            if (!AppVisibility.isForeground(getApplication())) {
+                lockVaultNow()
+            }
+        }
+    }
+
+    fun applyScreenshotPrivacy(activity: FragmentActivity) {
+        val allow = _uiState.value.book.settings.allowScreenshots
+        if (allow) {
+            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    // ── Book Mutation Helper ───────────────────────────────────────────────
+
+    private fun updateBook(transform: (LedgerBook) -> LedgerBook) {
+        val pass = sessionPassphrase ?: return
+        val updated = transform(_uiState.value.book)
+        AppCategories.syncCustomCategories(updated.settings.customCategories)
+        AiBrainStore.syncContextFromBook(getApplication(), updated)
+        _uiState.update {
+            it.copy(
+                book = updated,
+                aiSuggestions = queryEngine.buildSuggestions(updated),
+            )
+        }
+        viewModelScope.launch {
+            runCatching { storage.saveBook(updated, pass) }
+                .onFailure { showBanner("保存失败：${it.message}", isError = true) }
+        }
+    }
+
+    fun updateSettings(transform: (VaultSettings) -> VaultSettings) {
+        updateBook { it.copy(settings = transform(it.settings)) }
+    }
+
+    fun toggleMaskAmounts() {
+        updateSettings { it.copy(maskAmounts = !it.maskAmounts) }
+    }
+
+    fun toggleBiometricUnlock(enable: Boolean) {
+        val pass = sessionPassphrase ?: return
+        if (enable && storage.isBiometricAvailable()) {
+            storage.saveBiometricPassphrase(pass)
+        } else {
+            storage.clearBiometricPassphrase()
+        }
+        updateSettings { it.copy(biometricUnlockEnabled = enable && storage.isBiometricAvailable()) }
+        _uiState.update { it.copy(biometricSaved = storage.hasSavedBiometricPassphrase()) }
+    }
+
+    fun changeVaultPassphrase(oldPass: String, newPass: String) {
+        if (oldPass != sessionPassphrase) {
+            showBanner("原口令不正确", isError = true)
+            return
+        }
+        if (newPass.length < 6) {
+            showBanner("新口令至少需要 6 位", isError = true)
+            return
+        }
+        viewModelScope.launch {
+            runCatching {
+                storage.saveBook(_uiState.value.book, newPass)
+                sessionPassphrase = newPass
+                if (_uiState.value.book.settings.biometricUnlockEnabled) {
+                    storage.saveBiometricPassphrase(newPass)
+                }
+            }.onSuccess {
+                showBanner("已更新加密口令")
+            }.onFailure {
+                showBanner("修改口令失败：${it.message}", isError = true)
+            }
+        }
+    }
+
+    // ── Entries CRUD & Location Backfill ──────────────────────────────────
+
+    fun upsertEntry(entry: LedgerEntry) {
+        val isNew = _uiState.value.book.entries.none { it.id == entry.id }
+        updateBook { book ->
+            val list = book.entries.toMutableList()
+            val idx = list.indexOfFirst { it.id == entry.id }
+            val cleaned = if (idx >= 0) {
+                val old = list[idx]
+                val manualOverrides = old.manualOverrideFields.toMutableSet()
+                if (old.categoryId != entry.categoryId) manualOverrides += "categoryId"
+                if (old.merchant != entry.merchant) manualOverrides += "merchant"
+                if (old.title != entry.title) manualOverrides += "title"
+                val next = entry.copy(
+                    tags = entry.tags.filterNot { it == NEEDS_REVIEW_TAG },
+                    manualOverrideFields = manualOverrides.toList(),
+                )
+                list[idx] = next
+                if (old.categoryId != next.categoryId || old.merchant != next.merchant) {
+                    AiBrainStore.recordUserCorrection(getApplication(), next, next.categoryId)
+                }
+                ClassificationEngine.learnFromUserCategoryEdit(book.copy(entries = list), next, next.categoryId)
+            } else {
+                list.add(0, entry)
+                book.copy(entries = list)
+            }
+            cleaned.copy(entries = ClassificationEngine.linkRefundBindings(cleaned.entries))
+        }
+        if (isNew && _uiState.value.book.settings.autoRecordLocation && entry.locationInfo.isBlank()) {
+            backfillEntryLocation(entry.id)
+        }
+    }
+
+    fun deleteEntry(entryId: String) {
+        updateBook { book ->
+            book.copy(entries = book.entries.filterNot { it.id == entryId })
+        }
+    }
+
+    private fun backfillEntryLocation(entryId: String) {
+        viewModelScope.launch {
+            val book = _uiState.value.book
+            val resolved = locationEngine.resolveCurrentLocation(book.settings.locationMode, book.favoriteLocations)
+                ?: return@launch
+            updateBook { current ->
+                current.copy(
+                    entries = current.entries.map { e ->
+                        if (e.id == entryId && e.locationInfo.isBlank()) {
+                            e.copy(
+                                locationInfo = resolved.label,
+                                latitude = resolved.latitude,
+                                longitude = resolved.longitude,
+                            )
+                        } else e
+                    }
+                )
+            }
+        }
+    }
+
+    // ── Budgets, Goals, Subscriptions, Periods, Accounts, Rules, Locations ─
+
+    fun upsertBudget(budget: BudgetEnvelope) {
+        updateBook { book ->
+            val list = book.budgets.toMutableList()
+            val idx = list.indexOfFirst { it.id == budget.id }
+            if (idx >= 0) list[idx] = budget else list.add(budget)
+            book.copy(budgets = list)
+        }
+    }
+
+    fun deleteBudget(id: String) {
+        updateBook { it.copy(budgets = it.budgets.filterNot { b -> b.id == id }) }
+    }
+
+    fun upsertGoal(goal: SavingsGoal) {
+        updateBook { book ->
+            val list = book.goals.toMutableList()
+            val idx = list.indexOfFirst { it.id == goal.id }
+            if (idx >= 0) list[idx] = goal else list.add(goal)
+            book.copy(goals = list)
+        }
+    }
+
+    fun addToGoal(goalId: String, delta: Double) {
+        updateBook { book ->
+            book.copy(
+                goals = book.goals.map { g ->
+                    if (g.id == goalId) g.copy(currentAmount = (g.currentAmount + delta).coerceAtLeast(0.0)) else g
+                }
+            )
+        }
+    }
+
+    fun deleteGoal(id: String) {
+        updateBook { it.copy(goals = it.goals.filterNot { g -> g.id == id }) }
+    }
+
+    fun upsertSubscription(plan: RecurringPlan) {
+        updateBook { book ->
+            val list = book.subscriptions.toMutableList()
+            val idx = list.indexOfFirst { it.id == plan.id }
+            if (idx >= 0) list[idx] = plan else list.add(plan)
+            book.copy(subscriptions = list)
+        }
+    }
+
+    fun deleteSubscription(id: String) {
+        updateBook { it.copy(subscriptions = it.subscriptions.filterNot { p -> p.id == id }) }
+    }
+
+    fun upsertPeriod(period: LedgerPeriod): Boolean {
+        val others = _uiState.value.book.periods.filterNot { it.id == period.id }
+        if (others.any { LedgerStatsEngine.periodsOverlap(it, period) }) {
+            showBanner("账期时间范围与现有账期重叠，请调整", isError = true)
+            return false
+        }
+        updateBook { book ->
+            val list = book.periods.toMutableList()
+            val idx = list.indexOfFirst { it.id == period.id }
+            if (idx >= 0) list[idx] = period else list.add(period)
+            book.copy(periods = list)
+        }
+        return true
+    }
+
+    fun deletePeriod(id: String) {
+        updateBook { it.copy(periods = it.periods.filterNot { p -> p.id == id }) }
+    }
+
+    fun upsertAssetAccount(account: AssetAccount) {
+        updateBook { book ->
+            val list = book.assetAccounts.toMutableList()
+            val idx = list.indexOfFirst { it.id == account.id }
+            if (idx >= 0) list[idx] = account else list.add(account)
+            book.copy(assetAccounts = list)
+        }
+    }
+
+    fun deleteAssetAccount(id: String) {
+        updateBook { it.copy(assetAccounts = it.assetAccounts.filterNot { a -> a.id == id }) }
+    }
+
+    fun upsertRule(rule: CategorizationRule) {
+        updateBook { book ->
+            val list = book.customRules.toMutableList()
+            val idx = list.indexOfFirst { it.id == rule.id }
+            if (idx >= 0) list[idx] = rule else list.add(0, rule)
+            book.copy(customRules = list)
+        }
+    }
+
+    fun deleteRule(id: String) {
+        updateBook { it.copy(customRules = it.customRules.filterNot { r -> r.id == id }) }
+    }
+
+    fun upsertFavoriteLocation(loc: FavoriteLocation) {
+        updateBook { book ->
+            val list = book.favoriteLocations.toMutableList()
+            val idx = list.indexOfFirst { it.id == loc.id }
+            if (idx >= 0) list[idx] = loc else list.add(loc)
+            book.copy(favoriteLocations = list)
+        }
+    }
+
+    fun deleteFavoriteLocation(id: String) {
+        updateBook { it.copy(favoriteLocations = it.favoriteLocations.filterNot { l -> l.id == id }) }
+    }
+
+    fun setCurrencyRate(code: String, rateToCny: Double?) {
+        updateSettings { s ->
+            val map = s.currencyRates.toMutableMap()
+            if (rateToCny == null || rateToCny <= 0) map.remove(code) else map[code] = rateToCny
+            s.copy(currencyRates = map)
+        }
+    }
+
+    fun refreshLiveExchangeRates(force: Boolean = true, silent: Boolean = false) {
+        val settings = _uiState.value.book.settings
+        if (!force && !settings.autoUpdateExchangeRates) return
+        val ageMs = System.currentTimeMillis() - settings.autoRatesUpdatedAtMillis
+        val sixHoursMs = 6L * 3600L * 1000L
+        if (!force && settings.autoCurrencyRates.isNotEmpty() && ageMs in 0..sixHoursMs) return
+        if (_uiState.value.isRefreshingRates) return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isRefreshingRates = true) }
+            try {
+                ExchangeRateService.fetchLiveRates()
+                    .onSuccess { res ->
+                        updateSettings { s ->
+                            s.copy(
+                                autoCurrencyRates = res.ratesToCny,
+                                autoRatesUpdatedAtMillis = res.fetchedAtMillis,
+                                autoRatesProvider = res.providerLabel,
+                            )
+                        }
+                        if (!silent) {
+                            showBanner("已联网同步 ${res.ratesToCny.size} 种实时汇率（${res.providerLabel}）")
+                        }
+                    }
+                    .onFailure { err ->
+                        if (!silent) {
+                            showBanner("实时汇率同步失败：${err.message ?: "请检查网络"}", isError = true)
+                        }
+                    }
+            } finally {
+                _uiState.update { it.copy(isRefreshingRates = false) }
+            }
+        }
+    }
+
+    fun upsertCustomCategory(category: CustomCategory) {
+        val cleanName = category.name.trim()
+        if (cleanName.isBlank()) return
+        val normalized = category.copy(
+            name = cleanName,
+            emoji = category.emoji.trim().ifBlank { "🏷️" },
+        )
+        updateSettings { s ->
+            val list = s.customCategories.toMutableList()
+            val idx = list.indexOfFirst { it.id == normalized.id }
+            if (idx >= 0) list[idx] = normalized else list.add(normalized)
+            s.copy(customCategories = list)
+        }
+        showBanner("已保存自定义分类「${normalized.emoji} ${normalized.name}」")
+    }
+
+    fun deleteCustomCategory(categoryId: String) {
+        val fallback = _uiState.value.book.settings.defaultExpenseCategoryId.ifBlank { "daily" }
+        updateBook { book ->
+            val removed = book.settings.customCategories.firstOrNull { it.id == categoryId }
+            val nextCustom = book.settings.customCategories.filterNot { it.id == categoryId }
+            val nextEntries = if (removed != null) {
+                val safeFallback = if (removed.type == EntryType.income) "salary" else fallback
+                book.entries.map { e -> if (e.categoryId == categoryId) e.copy(categoryId = safeFallback) else e }
+            } else book.entries
+            book.copy(
+                entries = nextEntries,
+                settings = book.settings.copy(customCategories = nextCustom),
+            )
+        }
+        showBanner("已删除自定义分类，关联流水已归入默认分类")
+    }
+
+    // ── Auto-Capture Sync & Raw Notifications ──────────────────────────────
+
+    private fun startCapturePoller() {
+        capturePollingJob?.cancel()
+        capturePollingJob = viewModelScope.launch {
+            while (true) {
+                delay(20_000L)
+                if (_uiState.value.authState == VaultAuthState.Unlocked) {
+                    syncAutoCaptureNow(silent = true)
+                }
+            }
+        }
+    }
+
+    fun refreshSystemStatus() {
+        val app = getApplication<Application>()
+        val staged = AiBrainStore.peekStagedDecisions(app)
+        _uiState.update {
+            it.copy(
+                notificationAccessEnabled = autoCapture.isNotificationAccessEnabled(),
+                captureStats = autoCapture.stats(),
+                rawNotifications = autoCapture.fetchRawNotifications(100),
+                notificationSources = autoCapture.listSources(),
+                biometricAvailable = storage.isBiometricAvailable(),
+                biometricSaved = storage.hasSavedBiometricPassphrase(),
+                brainTelemetry = AiBrainStore.loadTelemetry(app),
+                stagedBrainCount = staged.size,
+            )
+        }
+    }
+
+    fun syncAutoCaptureNow(silent: Boolean = false) {
+        if (_uiState.value.authState != VaultAuthState.Unlocked) return
+        if (_uiState.value.isSyncingCapture) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncingCapture = true) }
+            try {
+                val app = getApplication<Application>()
+                var updatedBook = _uiState.value.book
+                if (!updatedBook.settings.autoCaptureEnabled) return@launch
+
+                AiBrainStore.syncContextFromBook(app, updatedBook)
+
+                // 1. 先运行本地 AI 大脑消化队列中尚未消化的通知（全部通知必须经由大脑）
+                val freshlyDigested = AiNotificationBrain.digestPendingQueue(
+                    context = app,
+                    aiEngine = aiEngine,
+                    maxItems = 8,
+                )
+
+                // 2. 取出大脑暂存决策（包括应用锁屏期间在后台由大脑先行处理好的通知）
+                val staged = AiBrainStore.peekStagedDecisions(app)
+                val legacyReviewCount = updatedBook.entries.count { it.needsReview }
+                if (staged.isEmpty() && freshlyDigested.isEmpty() && legacyReviewCount == 0) {
+                    autoCapture.updateDrainService(0)
+                    refreshSystemStatus()
+                    if (!silent) showBanner("暂无待大脑消化的支付通知")
+                    return@launch
+                }
+
+                val committedIds = mutableSetOf<String>()
+                for (decision in staged) {
+                    updatedBook = AiNotificationBrain.commitDecisionToBook(updatedBook, decision)
+                    committedIds += decision.capture.id
+                }
+                if (legacyReviewCount > 0) {
+                    updatedBook = updatedBook.copy(
+                        entries = updatedBook.entries.map { entry ->
+                            if (entry.needsReview) {
+                                entry.copy(
+                                    tags = (entry.tags.filterNot { it == com.aline.jier.jier.model.NEEDS_REVIEW_TAG } +
+                                        com.aline.jier.jier.model.AI_TAG).distinct(),
+                                )
+                            } else entry
+                        }
+                    )
+                }
+                if (committedIds.isNotEmpty() || legacyReviewCount > 0) {
+                    if (committedIds.isNotEmpty()) {
+                        AiBrainStore.acknowledgeStagedDecisions(app, committedIds)
+                    }
+                    updateBook { updatedBook }
+                    if (!silent) {
+                        val llmUsed = staged.count { it.usedLlm }
+                        val msg = when {
+                            committedIds.isNotEmpty() && llmUsed > 0 ->
+                                "AI 大脑已完成 ${committedIds.size} 笔自动确认（千问深度 $llmUsed 笔）"
+                            committedIds.isNotEmpty() ->
+                                "AI 大脑已自动确认整理 ${committedIds.size} 笔流水"
+                            else ->
+                                "AI 大脑已自动确认 $legacyReviewCount 笔历史流水"
+                        }
+                        showBanner(msg)
+                    }
+                }
+                val left = autoCapture.stats()["pendingCount"] ?: 0
+                if (left > 0) autoCapture.updateDrainService(left) else autoCapture.updateDrainService(0)
+                refreshSystemStatus()
+            } finally {
+                _uiState.update { it.copy(isSyncingCapture = false) }
+            }
+        }
+    }
+
+    fun rescueRawNotificationWithBrain(raw: RawNotification) {
+        viewModelScope.launch {
+            val book = _uiState.value.book
+            val rescued = AiNotificationBrain.rescueRawNotification(raw, aiEngine, book.settings)
+            if (rescued == null || rescued.first == null) {
+                showBanner("本地千问模型未就绪或未能识别出有效金额，可手动补记", isError = true)
+                return@launch
+            }
+            val (amt, merchant, catId) = rescued
+            backfillRawNotification(raw, amt!!, EntryType.expense, catId)
+            showBanner("AI 大脑已抢救识别：$merchant · ¥${"%.2f".format(amt)}")
+        }
+    }
+
+    fun toggleNotificationSource(packageName: String, enabled: Boolean) {
+        val updated = autoCapture.setSourceEnabled(packageName, enabled)
+        _uiState.update { it.copy(notificationSources = updated) }
+    }
+
+    fun clearRawNotifications() {
+        autoCapture.clearRawNotifications()
+        refreshSystemStatus()
+    }
+
+    fun backfillRawNotification(raw: RawNotification, amount: Double, type: EntryType, categoryId: String) {
+        val src = com.aline.jier.jier.SourceRegistry.lookup(raw.packageName)?.source ?: "otherPay"
+        val entry = LedgerEntry(
+            title = raw.title.ifBlank { raw.sourceLabel },
+            merchant = raw.title.ifBlank { raw.sourceLabel },
+            note = raw.body.take(120),
+            amount = amount,
+            currency = "CNY",
+            type = type,
+            categoryId = categoryId,
+            channel = ClassificationEngine.mapChannel(src),
+            occurredAt = Instant.ofEpochMilli(raw.postedAtMillis.takeIf { it > 0 } ?: System.currentTimeMillis()).toString(),
+            autoCaptured = true,
+            sourceLabel = raw.sourceLabel,
+        )
+        upsertEntry(entry)
+        autoCapture.markRawStatus(raw.id, "parsed", "已手动补记")
+        refreshSystemStatus()
+        showBanner("已补记并标记为已处理")
+    }
+
+    // ── Local Qwen3 Model Management ──────────────────────────────────────
+
+    fun refreshModelStatuses() {
+        viewModelScope.launch {
+            val map = mutableMapOf<String, ModelDownloadStatus>()
+            var anyActive = false
+            for (model in LocalAiModel.available) {
+                val st = aiEngine.queryAndVerifyDownload(model)
+                map[model.id] = st
+                if (st.isActive) anyActive = true
+            }
+            _uiState.update { it.copy(downloadStatuses = map) }
+            if (anyActive && downloadPollJob?.isActive != true) {
+                startDownloadPolling()
+            }
+        }
+    }
+
+    private fun startDownloadPolling() {
+        downloadPollJob?.cancel()
+        downloadPollJob = viewModelScope.launch {
+            while (true) {
+                delay(1500L)
+                val map = mutableMapOf<String, ModelDownloadStatus>()
+                var anyActive = false
+                for (model in LocalAiModel.available) {
+                    val st = aiEngine.queryAndVerifyDownload(model)
+                    map[model.id] = st
+                    if (st.isActive) anyActive = true
+                }
+                _uiState.update { it.copy(downloadStatuses = map) }
+                if (!anyActive) break
+            }
+        }
+    }
+
+    fun startModelDownload(model: LocalAiModel) {
+        val useMirror = _uiState.value.book.settings.useMirrorForModelDownload
+        runCatching { aiEngine.startDownload(model, useMirror) }
+            .onSuccess {
+                refreshModelStatuses()
+                startDownloadPolling()
+                showBanner("已开始后台下载 ${model.name}")
+            }
+            .onFailure {
+                showBanner("启动下载失败：${it.message}", isError = true)
+            }
+    }
+
+    fun cancelModelDownload(model: LocalAiModel) {
+        aiEngine.cancelDownload(model)
+        refreshModelStatuses()
+    }
+
+    fun deleteModel(model: LocalAiModel) {
+        aiEngine.deleteModel(model)
+        refreshModelStatuses()
+        showBanner("已清理 ${model.name} 模型文件")
+    }
+
+    fun runAiSelfCheck() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCheckingAi = true) }
+            val report = aiEngine.runSelfTest(_uiState.value.book.settings)
+            _uiState.update { it.copy(selfCheckReport = report, isCheckingAi = false) }
+        }
+    }
+
+    // ── Ask AI Chat & Inline Review Card ──────────────────────────────────
+
+    fun sendChatQuestion(question: String) {
+        val text = question.trim()
+        if (text.isEmpty() || _uiState.value.aiQueryLoading) return
+
+        val historySnapshot = _uiState.value.book.aiMessages
+        val userMsg = LedgerAiMessage(role = "user", text = text)
+        val streamingId = UUID.randomUUID().toString()
+        updateBook { book ->
+            book.copy(aiMessages = (book.aiMessages + userMsg).takeLast(40))
+        }
+        _uiState.update { it.copy(aiQueryLoading = true, aiPendingAction = null) }
+
+        viewModelScope.launch {
+            var streamedBubbleAdded = false
+            val result = runCatching {
+                queryEngine.answerQuestion(
+                    question = text,
+                    book = _uiState.value.book,
+                    history = historySnapshot,
+                    onStreamChunk = { partial ->
+                        val msg = LedgerAiMessage(
+                            id = streamingId,
+                            role = "assistant",
+                            text = partial,
+                            usedRuleFastPath = false,
+                        )
+                        _uiState.update { state ->
+                            val curMsgs = state.book.aiMessages
+                            val nextMsgs = if (streamedBubbleAdded) {
+                                curMsgs.map { if (it.id == streamingId) msg else it }
+                            } else {
+                                streamedBubbleAdded = true
+                                (curMsgs + msg).takeLast(40)
+                            }
+                            state.copy(book = state.book.copy(aiMessages = nextMsgs))
+                        }
+                    },
+                )
+            }.getOrElse {
+                com.aline.jier.jier.ai.ChatAnswerResult(
+                    replyText = "本地查询遇到小波动，请重试或精简问句。",
+                    usedRuleFastPath = true,
+                )
+            }
+            val autoConfirmed = result.pendingAction?.let { executeChatActionNow(it) }
+            val assistantMsg = LedgerAiMessage(
+                id = if (streamedBubbleAdded) streamingId else UUID.randomUUID().toString(),
+                role = "assistant",
+                text = autoConfirmed?.first ?: result.replyText,
+                links = (autoConfirmed?.second.orEmpty() + result.links).distinctBy { it.label + it.entryIds.joinToString() },
+                usedRuleFastPath = result.usedRuleFastPath,
+                brainNote = result.brainNote.takeIf { it.isNotBlank() } ?: if (autoConfirmed != null) "AI 已自动确认并入账" else "",
+            )
+            updateBook { book ->
+                val hitIds = assistantMsg.links.flatMap { it.entryIds }.distinct().takeLast(80)
+                val nextMsgs = if (streamedBubbleAdded) {
+                    book.aiMessages.map { if (it.id == streamingId) assistantMsg else it }
+                } else {
+                    (book.aiMessages + assistantMsg).takeLast(40)
+                }
+                book.copy(
+                    aiMessages = nextMsgs,
+                    aiFocusEntryIds = hitIds.ifEmpty { book.aiFocusEntryIds },
+                )
+            }
+            _uiState.update {
+                it.copy(
+                    aiQueryLoading = false,
+                    aiPendingAction = null,
+                )
+            }
+        }
+    }
+
+    private fun executeChatActionNow(action: PendingChatAction): Pair<String, List<ChatLink>>? {
+        val settings = _uiState.value.book.settings
+        return when (action) {
+            is PendingChatAction.Add -> {
+                val chosen = action.drafts.filter { it.selected }.ifEmpty { action.drafts }
+                if (chosen.isEmpty()) return null
+                val createdIds = mutableListOf<String>()
+                chosen.forEach { d ->
+                    val entry = LedgerEntry(
+                        title = d.title,
+                        merchant = d.merchant,
+                        amount = d.amount,
+                        currency = d.currency,
+                        categoryId = d.categoryId,
+                        type = d.type,
+                        channel = d.channel,
+                        occurredAt = d.occurredDate.atTime(12, 0).atZone(ZoneId.systemDefault()).toInstant().toString(),
+                        note = d.note,
+                        tags = listOf("AI自动确认", "AI速记"),
+                    )
+                    createdIds += entry.id
+                    upsertEntry(entry)
+                }
+                val line = if (chosen.size == 1) {
+                    val d = chosen.first()
+                    val cat = AppCategories.byId(d.categoryId, settings)
+                    "AI 已自动确认并记账：「${d.title}」${Currencies.of(d.currency).format(d.amount)}（${cat.emoji} ${cat.name}）。"
+                } else {
+                    "AI 已自动确认并记录 ${chosen.size} 笔流水。"
+                }
+                line to listOf(ChatLink("点击查看/微调刚记录的流水", createdIds))
+            }
+            is PendingChatAction.UpdateCategory -> {
+                val cat = AppCategories.byId(action.newCategoryId, settings)
+                upsertEntry(
+                    action.entry.copy(
+                        categoryId = action.newCategoryId,
+                        tags = action.entry.tags.filterNot { it == NEEDS_REVIEW_TAG },
+                    )
+                )
+                val line = "AI 已自动确认将「${action.entry.title.ifBlank { action.entry.merchant }}」的分类更新为「${cat.emoji} ${cat.name}」。"
+                line to listOf(ChatLink("查看该流水", listOf(action.entry.id)))
+            }
+            is PendingChatAction.Delete -> {
+                deleteEntry(action.entry.id)
+                val line = "AI 已确认删除「${action.entry.title.ifBlank { action.entry.merchant }}」(${Currencies.of(action.entry.currency).format(action.entry.amount)})。"
+                line to emptyList()
+            }
+        }
+    }
+
+    fun toggleDraftSelection(draftId: String) {
+        val action = _uiState.value.aiPendingAction as? PendingChatAction.Add ?: return
+        _uiState.update {
+            it.copy(
+                aiPendingAction = PendingChatAction.Add(
+                    action.drafts.map { d -> if (d.id == draftId) d.copy(selected = !d.selected) else d }
+                )
+            )
+        }
+    }
+
+    fun updateDraft(updated: TransactionDraft) {
+        val action = _uiState.value.aiPendingAction as? PendingChatAction.Add ?: return
+        _uiState.update {
+            it.copy(
+                aiPendingAction = PendingChatAction.Add(
+                    action.drafts.map { d -> if (d.id == updated.id) updated else d }
+                )
+            )
+        }
+    }
+
+    fun confirmPendingChatAction() {
+        val action = _uiState.value.aiPendingAction ?: return
+        when (action) {
+            is PendingChatAction.Add -> {
+                val chosen = action.drafts.filter { it.selected }
+                if (chosen.isEmpty()) return
+                val createdIds = mutableListOf<String>()
+                chosen.forEach { d ->
+                    val entry = LedgerEntry(
+                        title = d.title,
+                        merchant = d.merchant,
+                        amount = d.amount,
+                        currency = d.currency,
+                        categoryId = d.categoryId,
+                        type = d.type,
+                        channel = d.channel,
+                        occurredAt = d.occurredDate.atTime(12, 0).atZone(ZoneId.systemDefault()).toInstant().toString(),
+                        note = d.note,
+                        tags = listOf("AI速记"),
+                    )
+                    createdIds += entry.id
+                    upsertEntry(entry)
+                }
+                val line = if (chosen.size == 1) {
+                    val d = chosen.first()
+                    "已记录「${d.title}」${Currencies.of(d.currency).format(d.amount)}（${AppCategories.byId(d.categoryId).name}）。"
+                } else {
+                    "已记录 ${chosen.size} 笔流水。"
+                }
+                val msg = LedgerAiMessage(
+                    role = "assistant",
+                    text = line,
+                    links = listOf(ChatLink("查看刚记录的流水", createdIds)),
+                    usedRuleFastPath = true,
+                )
+                updateBook { it.copy(aiMessages = (it.aiMessages + msg).takeLast(40)) }
+            }
+            is PendingChatAction.UpdateCategory -> {
+                upsertEntry(action.entry.copy(categoryId = action.newCategoryId))
+                val msg = LedgerAiMessage(
+                    role = "assistant",
+                    text = "已将「${action.entry.title.ifBlank { action.entry.merchant }}」的分类更新为「${AppCategories.byId(action.newCategoryId).name}」。",
+                    links = listOf(ChatLink("查看该流水", listOf(action.entry.id))),
+                    usedRuleFastPath = true,
+                )
+                updateBook { it.copy(aiMessages = (it.aiMessages + msg).takeLast(40)) }
+            }
+            is PendingChatAction.Delete -> {
+                deleteEntry(action.entry.id)
+                val msg = LedgerAiMessage(
+                    role = "assistant",
+                    text = "已删除「${action.entry.title.ifBlank { action.entry.merchant }}」。",
+                    usedRuleFastPath = true,
+                )
+                updateBook { it.copy(aiMessages = (it.aiMessages + msg).takeLast(40)) }
+            }
+        }
+        _uiState.update { it.copy(aiPendingAction = null) }
+    }
+
+    fun dismissPendingChatAction() {
+        _uiState.update { it.copy(aiPendingAction = null) }
+    }
+
+    fun clearAiChat() {
+        queryEngine.resetContext()
+        updateBook { it.copy(aiMessages = emptyList(), aiFocusEntryIds = emptyList()) }
+        _uiState.update { it.copy(aiPendingAction = null) }
+    }
+
+    fun explainAnomaly(entryId: String, summary: String) {
+        viewModelScope.launch {
+            val book = _uiState.value.book
+            val text = if (aiEngine.isReady(book.settings)) {
+                aiEngine.generateOnce(
+                    model = aiEngine.selectedModel(book.settings),
+                    systemPrompt = "你是个人财务风控助手，用一句不超过 40 字的中文客观解释该笔异常提醒并给出核对建议。",
+                    userPrompt = summary,
+                    maxTokens = 100,
+                    temperature = 0.2,
+                )
+            } else null
+            val finalLine = text?.takeIf { it.isNotBlank() }
+                ?: "建议核对银行或支付渠道原文，确认是否为商户重复扣款或一次性大额支出。"
+            _uiState.update {
+                it.copy(anomalyExplanations = it.anomalyExplanations + (entryId to finalLine))
+            }
+        }
+    }
+
+    // ── Export & Encrypted Backup ──────────────────────────────────────────
+
+    fun exportReports(treeUri: Uri) {
+        viewModelScope.launch {
+            runCatching { storage.exportReportsToFolder(treeUri, _uiState.value.book) }
+                .onSuccess { files -> showBanner("已导出 ${files.size} 份文件（CSV 与 JSON 快照）") }
+                .onFailure { showBanner("导出失败：${it.message}", isError = true) }
+        }
+    }
+
+    fun exportEncryptedBackup(uri: Uri, password: String) {
+        if (password.length < 4) {
+            showBanner("备份口令至少需要 4 位", isError = true)
+            return
+        }
+        viewModelScope.launch {
+            runCatching { storage.exportEncryptedBackup(uri, _uiState.value.book, password) }
+                .onSuccess { showBanner("已导出加密备份文件") }
+                .onFailure { showBanner("备份失败：${it.message}", isError = true) }
+        }
+    }
+
+    fun importBackup(uri: Uri, password: String?) {
+        viewModelScope.launch {
+            runCatching { storage.importBackupFromUri(uri, password) }
+                .onSuccess { imported ->
+                    updateBook { imported }
+                    showBanner("已恢复账本（共 ${imported.entries.size} 笔流水）")
+                }
+                .onFailure { showBanner("恢复失败：${it.message}", isError = true) }
+        }
+    }
+}
