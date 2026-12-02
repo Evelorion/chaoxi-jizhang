@@ -1,22 +1,31 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
+  ArrowDownRight,
+  ArrowUpRight,
   BarChart3,
+  ChevronLeft,
+  ChevronRight,
   Cloud,
   CloudDownload,
   CloudUpload,
+  Copy,
   Download,
   Eye,
   EyeOff,
   Home,
+  KeyRound,
   List,
   Lock,
   Moon,
   Plus,
   RefreshCw,
   Search,
+  ShieldCheck,
+  Smartphone,
   Sun,
   Target,
   Trash2,
+  Wallet,
 } from "lucide-react";
 import {
   allCategories,
@@ -43,6 +52,7 @@ import { buildEncryptedBackupEnvelope } from "./lib/vaultCipher";
 import { categoryLabel, t, type WebLang } from "./lib/i18n";
 import { UnlockView } from "./components/UnlockView";
 import { EntryModal } from "./components/EntryModal";
+import { CategoryDonut, SpendAreaChart } from "./components/Charts";
 
 type TabKey = "overview" | "entries" | "plan" | "insights" | "sync";
 
@@ -53,10 +63,17 @@ function monthKeyOf(iso: string): string {
   return `${d.getFullYear()}-${m}`;
 }
 
+function shiftMonth(ym: string, delta: number): string {
+  const [y, m] = ym.split("-").map(Number);
+  const d = new Date(y || 2026, (m || 1) - 1 + delta, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
 export const App: React.FC = () => {
   const [book, setBook] = useState<LedgerBook | null>(null);
   const [conn, setConn] = useState<SyncConnection | null>(null);
   const [cloudVersion, setCloudVersion] = useState<number | null>(null);
+  const [latestChecksum, setLatestChecksum] = useState<string>("");
   const [tab, setTab] = useState<TabKey>("overview");
   const [lang, setLang] = useState<WebLang>(() => (localStorage.getItem("zz_lang") as WebLang) || "zh");
   const [dark, setDark] = useState(() => localStorage.getItem("zz_theme") === "dark");
@@ -64,18 +81,15 @@ export const App: React.FC = () => {
   const [selectedMonth, setSelectedMonth] = useState(() => new Date().toISOString().slice(0, 7));
   const [editingEntry, setEditingEntry] = useState<LedgerEntry | null | "new">(null);
 
-  // Filters
   const [search, setSearch] = useState("");
   const [typeFilter, setTypeFilter] = useState<"all" | EntryType>("all");
   const [catFilter, setCatFilter] = useState("all");
 
-  // Sync & toast
   const [syncBusy, setSyncBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [snapshots, setSnapshots] = useState<CloudSnapshotMeta[]>([]);
   const [toast, setToast] = useState<{ msg: string; err?: boolean } | null>(null);
 
-  // Plan quick forms
   const [newBudgetName, setNewBudgetName] = useState("");
   const [newBudgetLimit, setNewBudgetLimit] = useState("");
   const [newBudgetCat, setNewBudgetCat] = useState("food");
@@ -93,7 +107,7 @@ export const App: React.FC = () => {
 
   const notify = (msg: string, err = false) => {
     setToast({ msg, err });
-    setTimeout(() => setToast(null), 3500);
+    setTimeout(() => setToast(null), 3200);
   };
 
   const updateBookState = (updater: (prev: LedgerBook) => LedgerBook) => {
@@ -113,7 +127,16 @@ export const App: React.FC = () => {
 
   const stats = useMemo(() => {
     if (!book) {
-      return { expense: 0, income: 0, net: 0, overallLimit: 0, catTotals: [], dailySeries: [] as Array<{ day: string; amt: number }> };
+      return {
+        expense: 0,
+        income: 0,
+        net: 0,
+        overallLimit: 0,
+        netAssets: 0,
+        subMonthly: 0,
+        catTotals: [] as Array<{ cat: ReturnType<typeof categoryById>; total: number }>,
+        dailySeries: [] as Array<{ day: string; amt: number }>,
+      };
     }
     let expense = 0;
     let income = 0;
@@ -136,6 +159,11 @@ export const App: React.FC = () => {
       book.budgets.find((b) => b.isOverall)?.limitAmount ||
       book.budgets.reduce((s, b) => s + b.limitAmount, 0);
 
+    const netAssets = book.assetAccounts.reduce((s, a) => s + a.initialBalance, 0) + income - expense;
+    const subMonthly = book.subscriptions
+      .filter((s) => s.active)
+      .reduce((sum, s) => sum + (s.amount / Math.max(1, s.cycleMonths)), 0);
+
     const catTotals = Array.from(catMap.entries())
       .map(([id, total]) => ({
         cat: categoryById(id, book.settings),
@@ -148,7 +176,7 @@ export const App: React.FC = () => {
       .sort((a, b) => a.day.localeCompare(b.day))
       .slice(-14);
 
-    return { expense, income, net: income - expense, overallLimit, catTotals, dailySeries };
+    return { expense, income, net: income - expense, overallLimit, netAssets, subMonthly, catTotals, dailySeries };
   }, [book, monthEntries]);
 
   const filteredEntries = useMemo(() => {
@@ -168,18 +196,27 @@ export const App: React.FC = () => {
       .sort((a, b) => (Date.parse(b.occurredAt) || 0) - (Date.parse(a.occurredAt) || 0));
   }, [book, selectedMonth, typeFilter, catFilter, search]);
 
+  const groupedEntries = useMemo(() => {
+    const groups = new Map<string, LedgerEntry[]>();
+    for (const e of filteredEntries) {
+      const date = e.occurredAt.slice(0, 10);
+      const list = groups.get(date) || [];
+      list.push(e);
+      groups.set(date, list);
+    }
+    return Array.from(groups.entries());
+  }, [filteredEntries]);
+
   const handleSaveEntry = (entry: LedgerEntry) => {
     updateBookState((prev) => {
       const exists = prev.entries.some((x) => x.id === entry.id);
       return {
         ...prev,
-        entries: exists
-          ? prev.entries.map((x) => (x.id === entry.id ? entry : x))
-          : [entry, ...prev.entries],
+        entries: exists ? prev.entries.map((x) => (x.id === entry.id ? entry : x)) : [entry, ...prev.entries],
       };
     });
     setEditingEntry(null);
-    notify(t(lang, "已保存流水记录（记得同步到云端）", "Saved entry", "明細を保存しました"));
+    notify(t(lang, "已保存记录", "Entry saved", "保存しました"));
   };
 
   const handleDeleteEntry = (id: string) => {
@@ -187,7 +224,7 @@ export const App: React.FC = () => {
       ...prev,
       entries: prev.entries.filter((x) => x.id !== id),
     }));
-    notify(t(lang, "已删除记录", "Deleted entry", "削除しました"));
+    notify(t(lang, "已删除记录", "Entry deleted", "削除しました"));
   };
 
   const handleSyncMergeAndPush = async () => {
@@ -202,13 +239,15 @@ export const App: React.FC = () => {
         if (retry.record) {
           setBook(merged);
           setCloudVersion(retry.record.version);
+          setLatestChecksum(retry.record.checksumSha256);
           setDirty(false);
-          notify(t(lang, `检测到云端更新，已自动双向合并并推送至 v${retry.record.version}`, `Merged & pushed v${retry.record.version}`, `競合をマージして v${retry.record.version} に同期しました`));
+          notify(t(lang, `冲突已自动合并并同步至 v${retry.record.version}`, `Merged & pushed v${retry.record.version}`, `マージ完了 v${retry.record.version}`));
         }
       } else if (pushRes.record) {
         setCloudVersion(pushRes.record.version);
+        setLatestChecksum(pushRes.record.checksumSha256);
         setDirty(false);
-        notify(t(lang, `已端到端加密同步至云端 v${pushRes.record.version}`, `Synced E2EE v${pushRes.record.version}`, `クラウド v${pushRes.record.version} と同期完了`));
+        notify(t(lang, `已加密同步至云端 v${pushRes.record.version}`, `Synced E2EE v${pushRes.record.version}`, `同期完了 v${pushRes.record.version}`));
       }
       const hist = await listVaultHistory(conn);
       setSnapshots(hist.snapshots);
@@ -226,10 +265,11 @@ export const App: React.FC = () => {
       const { record, book: remoteBook } = await pullCloudVault(conn);
       setBook((prev) => (prev && dirty ? mergeLedgerBooks(prev, remoteBook) : remoteBook));
       setCloudVersion(record.version);
+      setLatestChecksum(record.checksumSha256);
       setDirty(false);
       const hist = await listVaultHistory(conn);
       setSnapshots(hist.snapshots);
-      notify(t(lang, `已从云端解密拉取 v${record.version}`, `Pulled & decrypted v${record.version}`, `クラウド v${record.version} を復号取得しました`));
+      notify(t(lang, `已拉取解密云端 v${record.version}`, `Pulled v${record.version}`, `v${record.version} 取得完了`));
     } catch (e) {
       notify(e instanceof Error ? e.message : "拉取失败", true);
     } finally {
@@ -244,7 +284,7 @@ export const App: React.FC = () => {
       const { book: restored } = await restoreVaultSnapshot(conn, version);
       setBook(restored);
       setDirty(true);
-      notify(t(lang, `已回滚预览历史版本 v${version}，点击推送即保存`, `Loaded snapshot v${version}. Push to save.`, `v${version} を読み込みました。プッシュで確定します。`));
+      notify(t(lang, `已加载历史快照 v${version}，点击推送即保存为最新版本`, `Loaded v${version}. Push to save.`, `v${version} を読込済`));
     } catch (e) {
       notify(e instanceof Error ? e.message : "恢复失败", true);
     } finally {
@@ -254,7 +294,7 @@ export const App: React.FC = () => {
 
   const handleExportEncryptedFile = async () => {
     if (!book) return;
-    const pass = conn?.passphrase || window.prompt(t(lang, "输入导出加密口令", "Enter backup passphrase", "バックアップ暗号化パスコード")) || "";
+    const pass = conn?.passphrase || window.prompt(t(lang, "输入导出加密口令", "Enter passphrase", "パスコード入力")) || "";
     if (pass.length < 4) return;
     const env = await buildEncryptedBackupEnvelope(book, pass);
     const blob = new Blob([JSON.stringify(env, null, 2)], { type: "application/json" });
@@ -296,623 +336,750 @@ export const App: React.FC = () => {
           setCloudVersion(ver);
           setDirty(false);
           if (syncConn) {
-            listVaultHistory(syncConn).then((h) => setSnapshots(h.snapshots)).catch(() => {});
+            listVaultHistory(syncConn)
+              .then((h) => {
+                setSnapshots(h.snapshots);
+                if (h.snapshots[0]) setLatestChecksum(h.snapshots[0].checksumSha256);
+              })
+              .catch(() => {});
           }
         }}
       />
     );
   }
 
-  const navItems: Array<{ key: TabKey; label: string; icon: React.ReactNode }> = [
-    { key: "overview", label: t(lang, "总览", "Overview", "概要"), icon: <Home size={18} /> },
-    { key: "entries", label: t(lang, "流水", "Ledger", "明細"), icon: <List size={18} /> },
-    { key: "plan", label: t(lang, "规划", "Plan", "予算"), icon: <Target size={18} /> },
-    { key: "insights", label: t(lang, "洞察", "Insights", "分析"), icon: <BarChart3 size={18} /> },
-    { key: "sync", label: t(lang, "云端", "Cloud", "同期"), icon: <Cloud size={18} /> },
+  const navItems: Array<{ key: TabKey; label: string; icon: React.ReactNode; count?: number }> = [
+    { key: "overview", label: t(lang, "资产总览", "Overview", "概要"), icon: <Home size={17} /> },
+    { key: "entries", label: t(lang, "账本流水", "Ledger", "明細"), icon: <List size={17} />, count: monthEntries.length },
+    { key: "plan", label: t(lang, "预算规划", "Plans", "予算"), icon: <Target size={17} />, count: book.budgets.length },
+    { key: "insights", label: t(lang, "多维洞察", "Insights", "分析"), icon: <BarChart3 size={17} /> },
+    { key: "sync", label: t(lang, "云端与安全", "Cloud E2EE", "同期"), icon: <Cloud size={17} /> },
   ];
 
+  const pageTitle = navItems.find((n) => n.key === tab)?.label || "";
   const budgetPct = stats.overallLimit > 0 ? Math.min(100, Math.round((stats.expense / stats.overallLimit) * 100)) : 0;
+  const savingsRate = stats.income > 0 ? Math.max(0, Math.round(((stats.income - stats.expense) / stats.income) * 100)) : 0;
 
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <div className="brand-row">
+        <div className="brand-card">
           <img src="/zhizhang.svg" alt="知账" />
           <div>
-            <div className="brand-title">{t(lang, "知账 ZhiZhang", "ZhiZhang", "知帳")}</div>
-            <div className="brand-sub">
-              {conn ? `Cloud v${cloudVersion ?? "-"} · E2EE` : t(lang, "本地备份模式", "Local File Mode", "ローカルモード")}
+            <div className="brand-name">{t(lang, "知账 ZhiZhang", "ZhiZhang", "知帳")}</div>
+            <div className="brand-meta">
+              <span className={`status-dot ${dirty ? "warn" : ""}`} />
+              <span>
+                {conn
+                  ? dirty
+                    ? t(lang, "待同步修改", "Pending push", "未同期")
+                    : `Cloud v${cloudVersion ?? 1}`
+                  : t(lang, "本地离线档案", "Local file", "ローカル")}
+              </span>
             </div>
           </div>
         </div>
 
+        <div className="nav-section-label">{t(lang, "财务工作区", "Workspace", "ワークスペース")}</div>
         {navItems.map((n) => (
           <button key={n.key} className={`nav-btn ${tab === n.key ? "active" : ""}`} onClick={() => setTab(n.key)}>
-            {n.icon}
-            <span>{n.label}</span>
+            <span className="nav-btn-left">
+              {n.icon}
+              <span>{n.label}</span>
+            </span>
+            {typeof n.count === "number" && <span className="nav-count num">{n.count}</span>}
           </button>
         ))}
 
-        <div className="sidebar-footer">
+        <div className="sidebar-vault-box">
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 12 }}>
+            <span style={{ color: "var(--muted)", fontWeight: 600 }}>{book.settings.userName || "知账用户"}</span>
+            <span className="badge badge-ok" style={{ padding: "2px 8px" }}>AES-256-GCM</span>
+          </div>
           {conn && (
-            <button className="btn btn-soft" onClick={handleSyncMergeAndPush} disabled={syncBusy}>
-              <RefreshCw size={15} />
-              {dirty ? t(lang, "推送本地修改*", "Push Changes*", "変更をプッシュ*") : t(lang, "双向同步云端", "Sync Cloud", "クラウド同期")}
+            <button className="btn btn-soft" onClick={handleSyncMergeAndPush} disabled={syncBusy} style={{ width: "100%" }}>
+              <RefreshCw size={14} />
+              {dirty ? t(lang, "推送更改*", "Push*", "同期*") : t(lang, "立即双向同步", "Sync Now", "今すぐ同期")}
             </button>
           )}
-          <button className="btn" onClick={() => setDark((d) => !d)}>
-            {dark ? <Sun size={15} /> : <Moon size={15} />}
-            {dark ? t(lang, "浅色外观", "Light Theme", "ライト") : t(lang, "深色外观", "Dark Theme", "ダーク")}
-          </button>
-          <button
-            className="btn"
-            onClick={() => {
-              setBook(null);
-              setConn(null);
-              setCloudVersion(null);
-            }}
-          >
-            <Lock size={15} />
-            {t(lang, "锁定退出", "Lock Vault", "ロック")}
-          </button>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+            <button className="btn" onClick={() => setDark((d) => !d)} style={{ padding: "7px 8px" }}>
+              {dark ? <Sun size={14} /> : <Moon size={14} />}
+              {dark ? "浅色" : "深色"}
+            </button>
+            <button
+              className="btn"
+              onClick={() => {
+                setBook(null);
+                setConn(null);
+                setCloudVersion(null);
+              }}
+              style={{ padding: "7px 8px" }}
+            >
+              <Lock size={14} />
+              锁定
+            </button>
+          </div>
         </div>
       </aside>
 
-      <main className="main-area">
-        <div className="topbar">
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <input
-              className="input"
-              type="month"
-              style={{ width: "auto" }}
-              value={selectedMonth}
-              onChange={(e) => setSelectedMonth(e.target.value)}
-            />
-            {dirty && (
-              <span className="badge badge-warn">{t(lang, "有未推送更改", "Unsynced edits", "未同期の変更あり")}</span>
-            )}
+      <div className="workspace">
+        <header className="sticky-header">
+          <div className="header-title-group">
+            <h1 className="page-title">{pageTitle}</h1>
+            <div className="month-stepper">
+              <button type="button" onClick={() => setSelectedMonth((m) => shiftMonth(m, -1))} title="Prev Month">
+                <ChevronLeft size={16} />
+              </button>
+              <input
+                type="month"
+                value={selectedMonth}
+                onChange={(e) => setSelectedMonth(e.target.value)}
+              />
+              <button type="button" onClick={() => setSelectedMonth((m) => shiftMonth(m, 1))} title="Next Month">
+                <ChevronRight size={16} />
+              </button>
+            </div>
+            {dirty && <span className="badge badge-warn">{t(lang, "有本地修改未推送", "Unsynced changes", "未同期あり")}</span>}
           </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button className="btn" onClick={() => setMasked((m) => !m)} title="Hide/Show">
+
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <button className="btn" onClick={() => setMasked((m) => !m)}>
               {masked ? <EyeOff size={15} /> : <Eye size={15} />}
-              {masked ? t(lang, "已隐藏金额", "Masked", "非表示") : t(lang, "显示金额", "Visible", "表示")}
+              {masked ? t(lang, "隐私遮罩中", "Hidden", "非表示") : t(lang, "金额可见", "Visible", "表示中")}
             </button>
-            <select
-              className="select"
-              style={{ width: "auto" }}
-              value={lang}
-              onChange={(e) => setLang(e.target.value as WebLang)}
-            >
-              <option value="zh">简体中文</option>
-              <option value="en">English</option>
-              <option value="ja">日本語</option>
-            </select>
+            <div className="seg-control">
+              {(["zh", "en", "ja"] as WebLang[]).map((item) => (
+                <button key={item} type="button" className={lang === item ? "active" : ""} onClick={() => setLang(item)}>
+                  {item === "zh" ? "中" : item === "en" ? "EN" : "日"}
+                </button>
+              ))}
+            </div>
             <button className="btn btn-primary" onClick={() => setEditingEntry("new")}>
               <Plus size={16} />
-              {t(lang, "记一笔", "Add Entry", "記録")}
+              {t(lang, "记一笔", "New Entry", "記録")}
             </button>
           </div>
-        </div>
+        </header>
 
-        {tab === "overview" && (
-          <>
-            <section className="aurora-hero">
-              <div className="aurora-orb" style={{ width: 220, height: 220, top: -60, right: -30, background: "#7de0d2" }} />
-              <div className="aurora-orb" style={{ width: 180, height: 180, bottom: -70, left: "28%", background: "#6ba5ff" }} />
+        <main className="main-area">
+          {tab === "overview" && (
+            <>
+              <div className="bento-hero-grid">
+                <section className="aurora-hero">
+                  <div className="aurora-grid-pattern" />
+                  <div style={{ position: "relative", display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+                    <div>
+                      <div className="hero-kicker">
+                        <ShieldCheck size={14} color="#5eead4" />
+                        <span>{selectedMonth} · {t(lang, "本月综合支出 (CNY 折算)", "Monthly Outflow", "今月の支出合計")}</span>
+                      </div>
+                      <div className="hero-amount num">{formatMoney(stats.expense, "CNY", masked)}</div>
+                      <div className="hero-subline">
+                        {monthEntries.length} {t(lang, "笔多币种流水已本地解密", "decrypted entries", "件を復号表示中")}
+                      </div>
+                    </div>
+                    <span className="badge" style={{ background: "rgba(255,255,255,0.14)", color: "#fff", border: "1px solid rgba(255,255,255,0.2)" }}>
+                      {conn ? `E2EE · v${cloudVersion ?? 1}` : "Offline Backup"}
+                    </span>
+                  </div>
 
-              <div className="hero-top">
-                <div>
-                  <div style={{ fontSize: 13, opacity: 0.88 }}>
-                    {selectedMonth} · {t(lang, "本月总支出 (CNY 折算)", "Monthly Expense", "今月の支出")}
+                  <div className="hero-kpis">
+                    <div className="hero-kpi">
+                      <div className="hero-kpi-label" style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                        <ArrowDownRight size={13} color="#6ee7b7" />
+                        {t(lang, "本月收入", "Income", "収入")}
+                      </div>
+                      <div className="hero-kpi-val num">{formatMoney(stats.income, "CNY", masked)}</div>
+                    </div>
+                    <div className="hero-kpi">
+                      <div className="hero-kpi-label" style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                        <ArrowUpRight size={13} color="#7dd3fc" />
+                        {t(lang, "月度净结余", "Net Cashflow", "純残高")}
+                      </div>
+                      <div className="hero-kpi-val num">{formatMoney(stats.net, "CNY", masked)}</div>
+                    </div>
+                    <div className="hero-kpi">
+                      <div className="hero-kpi-label" style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                        <Wallet size={13} color="#fde68a" />
+                        {t(lang, "账户净资产", "Net Worth", "純資産")}
+                      </div>
+                      <div className="hero-kpi-val num">{formatMoney(stats.netAssets, "CNY", masked)}</div>
+                    </div>
                   </div>
-                  <div className="hero-amount">{formatMoney(stats.expense, "CNY", masked)}</div>
-                  <div style={{ fontSize: 13, opacity: 0.88 }}>
-                    {monthEntries.length} {t(lang, "笔记录", "entries", "件")} · {book.settings.userName || "知账用户"}
+                </section>
+
+                <section className="card" style={{ display: "flex", flexDirection: "column", justifyContent: "space-between" }}>
+                  <div>
+                    <div className="card-head">
+                      <h3 className="card-title">{t(lang, "预算与储蓄健康度", "Budget & Savings", "予算・貯蓄ヘルス")}</h3>
+                      <span className={`badge ${budgetPct > 85 ? "badge-warn" : "badge-ok"}`}>
+                        {stats.overallLimit > 0 ? `${budgetPct}%` : "未设限"}
+                      </span>
+                    </div>
+
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, marginBottom: 6 }}>
+                      <span style={{ color: "var(--muted)" }}>{t(lang, "本月总预算进度", "Monthly Budget", "月間予算進捗")}</span>
+                      <strong className="num">
+                        {stats.overallLimit > 0
+                          ? `${formatMoney(stats.expense, "CNY", masked)} / ${formatMoney(stats.overallLimit, "CNY", masked)}`
+                          : t(lang, "未设置", "Not set", "未設定")}
+                      </strong>
+                    </div>
+                    <div className="progress-track" style={{ height: 9, marginBottom: 16 }}>
+                      <div
+                        className="progress-fill"
+                        style={{
+                          width: `${budgetPct}%`,
+                          background: budgetPct > 85 ? "var(--warn)" : "linear-gradient(90deg, #1a56db, #0d9488)",
+                        }}
+                      />
+                    </div>
                   </div>
-                </div>
-                <span className="badge" style={{ background: "rgba(255,255,255,0.18)", color: "#fff" }}>
-                  <Cloud size={13} />
-                  {conn ? `E2EE v${cloudVersion ?? "-"}` : "Offline JSON"}
-                </span>
+
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                    <div style={{ padding: 14, borderRadius: 14, background: "var(--surface-2)", border: "1px solid var(--border)" }}>
+                      <div style={{ fontSize: 11.5, color: "var(--muted)", fontWeight: 600 }}>月储蓄率</div>
+                      <div className="num" style={{ fontSize: 22, fontWeight: 800, color: "var(--income)", marginTop: 4 }}>
+                        {savingsRate}%
+                      </div>
+                    </div>
+                    <div style={{ padding: 14, borderRadius: 14, background: "var(--surface-2)", border: "1px solid var(--border)" }}>
+                      <div style={{ fontSize: 11.5, color: "var(--muted)", fontWeight: 600 }}>订阅目标数</div>
+                      <div className="num" style={{ fontSize: 22, fontWeight: 800, marginTop: 4 }}>
+                        {book.subscriptions.length + book.goals.length}
+                      </div>
+                    </div>
+                  </div>
+                </section>
               </div>
 
-              <div className="hero-metrics">
-                <div className="hero-chip">
-                  <div className="hero-chip-label">{t(lang, "本月收入", "Income", "収入")}</div>
-                  <div className="hero-chip-value">{formatMoney(stats.income, "CNY", masked)}</div>
-                </div>
-                <div className="hero-chip">
-                  <div className="hero-chip-label">{t(lang, "月度净结余", "Net Balance", "収支差額")}</div>
-                  <div className="hero-chip-value">{formatMoney(stats.net, "CNY", masked)}</div>
-                </div>
-                <div className="hero-chip">
-                  <div className="hero-chip-label">{t(lang, "预算占用", "Budget Used", "予算消化")}</div>
-                  <div className="hero-chip-value">
-                    {stats.overallLimit > 0 ? `${budgetPct}%` : t(lang, "未设预算", "No Budget", "未設定")}
+              <div className="grid-2" style={{ marginBottom: 18 }}>
+                <section className="card">
+                  <div className="card-head">
+                    <h3 className="card-title">{t(lang, "支出曲线趋势", "Spend Curve", "支出推移")}</h3>
+                    <span className="badge">{selectedMonth}</span>
                   </div>
-                </div>
-              </div>
-            </section>
+                  <SpendAreaChart data={stats.dailySeries} masked={masked} />
+                </section>
 
-            <div className="grid-2">
-              <div className="card">
-                <div className="card-title">
-                  <span>{t(lang, "分类支出排行", "Top Categories", "カテゴリ別支出")}</span>
-                  <span className="badge">{stats.catTotals.length}</span>
+                <section className="card">
+                  <div className="card-head">
+                    <h3 className="card-title">{t(lang, "分类占比结构", "Category Share", "カテゴリ内訳")}</h3>
+                    <span className="badge">{stats.catTotals.length} 类</span>
+                  </div>
+                  <CategoryDonut
+                    slices={stats.catTotals.map((c) => ({
+                      id: c.cat.id,
+                      label: categoryLabel(lang, c.cat.id, c.cat.name),
+                      emoji: c.cat.emoji,
+                      color: c.cat.color,
+                      value: c.total,
+                    }))}
+                    total={stats.expense}
+                    masked={masked}
+                  />
+                </section>
+              </div>
+
+              <section className="card">
+                <div className="card-head">
+                  <h3 className="card-title">{t(lang, "最近消费动态", "Recent Activity", "最近の取引")}</h3>
+                  <button className="btn btn-soft" onClick={() => setTab("entries")}>
+                    {t(lang, "进入完整流水表", "View Ledger", "すべて見る")}
+                  </button>
                 </div>
-                <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                  {stats.catTotals.slice(0, 6).map(({ cat, total }) => {
-                    const pct = stats.expense > 0 ? Math.round((total / stats.expense) * 100) : 0;
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {monthEntries.slice(0, 6).map((e) => {
+                    const cat = categoryById(e.categoryId, book.settings);
+                    const cnyVal = entryAmountInCny(e, book.settings);
                     return (
-                      <div key={cat.id}>
-                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13.5, marginBottom: 5 }}>
-                          <span>
-                            {cat.emoji} {categoryLabel(lang, cat.id, cat.name)}
-                          </span>
-                          <strong>
-                            {formatMoney(total, "CNY", masked)} ({pct}%)
-                          </strong>
+                      <div key={e.id} className="ledger-row" onClick={() => setEditingEntry(e)}>
+                        <div className="ledger-left">
+                          <div className="cat-icon" style={{ background: `${cat.color}1a`, border: `1px solid ${cat.color}33` }}>
+                            {cat.emoji}
+                          </div>
+                          <div style={{ minWidth: 0 }}>
+                            <div className="ledger-title">{e.title || e.merchant || categoryLabel(lang, cat.id, cat.name)}</div>
+                            <div className="ledger-meta">
+                              <span className="mono">{e.occurredAt.slice(5, 16).replace("T", " ")}</span>
+                              {e.merchant && <span>· {e.merchant}</span>}
+                              {e.sourceLabel && <span className="source-chip">{e.sourceLabel}</span>}
+                            </div>
+                          </div>
                         </div>
-                        <div className="progress-track">
-                          <div className="progress-fill" style={{ width: `${pct}%`, background: cat.color }} />
+                        <div className="ledger-amt">
+                          <div
+                            className="ledger-amt-main num"
+                            style={{ color: e.type === "income" ? "var(--income)" : "var(--text)" }}
+                          >
+                            {e.type === "income" ? "+" : e.type === "expense" ? "-" : ""}
+                            {formatMoney(e.amount, e.currency, masked)}
+                          </div>
+                          {e.currency !== "CNY" && (
+                            <div className="ledger-amt-sub num">≈ {formatMoney(cnyVal, "CNY", masked)}</div>
+                          )}
                         </div>
                       </div>
                     );
                   })}
-                  {stats.catTotals.length === 0 && (
-                    <div style={{ color: "var(--muted)", fontSize: 13.5 }}>
-                      {t(lang, "本月暂无支出记录。", "No expenses this month.", "今月の支出はまだありません。")}
+                </div>
+              </section>
+            </>
+          )}
+
+          {tab === "entries" && (
+            <section className="card">
+              <div className="card-head">
+                <h3 className="card-title">
+                  {t(lang, "全部流水明细", "Transactions", "明細一覧")}
+                  <span className="badge badge-primary num">{filteredEntries.length} 笔</span>
+                </h3>
+                <button className="btn" onClick={handleExportCsv}>
+                  <Download size={14} />
+                  {t(lang, "导出 CSV", "Export CSV", "CSV 出力")}
+                </button>
+              </div>
+
+              <div className="grid-3" style={{ marginBottom: 18 }}>
+                <div style={{ position: "relative" }}>
+                  <Search size={15} style={{ position: "absolute", left: 12, top: 13, color: "var(--muted)" }} />
+                  <input
+                    className="input"
+                    style={{ paddingLeft: 34 }}
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder={t(lang, "搜索商户、标题、备注…", "Search merchant, title…", "検索…")}
+                  />
+                </div>
+                <select className="select" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value as "all" | EntryType)}>
+                  <option value="all">{t(lang, "全部类型", "All Types", "すべて")}</option>
+                  <option value="expense">{t(lang, "仅支出", "Expense", "支出")}</option>
+                  <option value="income">{t(lang, "仅收入", "Income", "収入")}</option>
+                  <option value="transfer">{t(lang, "仅转账", "Transfer", "振替")}</option>
+                </select>
+                <select className="select" value={catFilter} onChange={(e) => setCatFilter(e.target.value)}>
+                  <option value="all">{t(lang, "全部分类", "All Categories", "全カテゴリ")}</option>
+                  {allCategories(book.settings).map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.emoji} {categoryLabel(lang, c.id, c.name)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+                {groupedEntries.map(([date, list]) => {
+                  const dayExp = list
+                    .filter((x) => x.type === "expense")
+                    .reduce((s, x) => s + entryAmountInCny(x, book.settings), 0);
+                  return (
+                    <div key={date}>
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "var(--muted)", fontWeight: 700, padding: "0 6px 8px" }}>
+                        <span className="mono">{date}</span>
+                        <span className="num">当日支出 {formatMoney(dayExp, "CNY", masked)}</span>
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                        {list.map((e) => {
+                          const cat = categoryById(e.categoryId, book.settings);
+                          const cnyVal = entryAmountInCny(e, book.settings);
+                          return (
+                            <div key={e.id} className="ledger-row" onClick={() => setEditingEntry(e)}>
+                              <div className="ledger-left">
+                                <div className="cat-icon" style={{ background: `${cat.color}1a`, border: `1px solid ${cat.color}33` }}>
+                                  {cat.emoji}
+                                </div>
+                                <div style={{ minWidth: 0 }}>
+                                  <div className="ledger-title">{e.title || e.merchant || categoryLabel(lang, cat.id, cat.name)}</div>
+                                  <div className="ledger-meta">
+                                    <span className="mono">{e.occurredAt.slice(11, 16)}</span>
+                                    <span>· {categoryLabel(lang, cat.id, cat.name)}</span>
+                                    {e.merchant && <span>· {e.merchant}</span>}
+                                    {e.sourceLabel && <span className="source-chip">{e.sourceLabel}</span>}
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="ledger-amt">
+                                <div className="ledger-amt-main num" style={{ color: e.type === "income" ? "var(--income)" : "var(--text)" }}>
+                                  {e.type === "income" ? "+" : e.type === "expense" ? "-" : ""}
+                                  {formatMoney(e.amount, e.currency, masked)}
+                                </div>
+                                {e.currency !== "CNY" && (
+                                  <div className="ledger-amt-sub num">≈ {formatMoney(cnyVal, "CNY", masked)}</div>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+                {groupedEntries.length === 0 && (
+                  <div style={{ textAlign: "center", padding: 36, color: "var(--muted)" }}>
+                    {t(lang, "暂无符合条件的记录", "No entries found", "一致する明細がありません")}
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+
+          {tab === "plan" && (
+            <div className="grid-2">
+              <section className="card">
+                <div className="card-head">
+                  <h3 className="card-title">{t(lang, "预算信封", "Budgets", "予算管理")}</h3>
+                  <span className="badge">{book.budgets.length} 项</span>
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 90px auto", gap: 8, marginBottom: 14 }}>
+                  <select className="select" value={newBudgetCat} onChange={(e) => setNewBudgetCat(e.target.value)}>
+                    {allCategories(book.settings)
+                      .filter((c) => c.type === "expense")
+                      .map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.emoji} {c.name}
+                        </option>
+                      ))}
+                  </select>
+                  <input className="input" value={newBudgetName} onChange={(e) => setNewBudgetName(e.target.value)} placeholder="预算名称" />
+                  <input className="input num" type="number" value={newBudgetLimit} onChange={(e) => setNewBudgetLimit(e.target.value)} placeholder="限额" />
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => {
+                      const lim = Number(newBudgetLimit);
+                      if (!Number.isFinite(lim) || lim <= 0) return;
+                      updateBookState((prev) => ({
+                        ...prev,
+                        budgets: [
+                          ...prev.budgets,
+                          {
+                            id: crypto.randomUUID(),
+                            categoryId: newBudgetCat,
+                            name: newBudgetName.trim() || categoryById(newBudgetCat, prev.settings).name,
+                            limitAmount: lim,
+                            isOverall: false,
+                          },
+                        ],
+                      }));
+                      setNewBudgetName("");
+                      setNewBudgetLimit("");
+                    }}
+                  >
+                    <Plus size={15} />
+                  </button>
+                </div>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  {book.budgets.map((b) => {
+                    const spent = b.isOverall
+                      ? stats.expense
+                      : monthEntries
+                          .filter((e) => e.type === "expense" && e.categoryId === b.categoryId)
+                          .reduce((s, e) => s + entryAmountInCny(e, book.settings), 0);
+                    const pct = b.limitAmount > 0 ? Math.min(100, Math.round((spent / b.limitAmount) * 100)) : 0;
+                    return (
+                      <div key={b.id} style={{ padding: 14, borderRadius: 14, background: "var(--surface-2)", border: "1px solid var(--border)" }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                          <strong>{b.name}</strong>
+                          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                            <span className="num" style={{ fontSize: 13 }}>
+                              {formatMoney(spent, "CNY", masked)} / {formatMoney(b.limitAmount, "CNY", masked)}
+                            </span>
+                            <button
+                              className="btn"
+                              style={{ padding: 5 }}
+                              onClick={() => updateBookState((prev) => ({ ...prev, budgets: prev.budgets.filter((x) => x.id !== b.id) }))}
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
+                        </div>
+                        <div className="progress-track">
+                          <div
+                            className="progress-fill"
+                            style={{ width: `${pct}%`, background: pct > 90 ? "var(--danger)" : "var(--primary)" }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+
+              <section className="card">
+                <div className="card-head">
+                  <h3 className="card-title">{t(lang, "自定义分类与资产目标", "Categories & Goals", "カテゴリ・目標")}</h3>
+                  <span className="badge badge-primary">手机端自动同步</span>
+                </div>
+                <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
+                  <input
+                    className="input"
+                    style={{ width: 62, textAlign: "center" }}
+                    value={newCustomCatEmoji}
+                    onChange={(e) => setNewCustomCatEmoji(e.target.value)}
+                  />
+                  <input
+                    className="input"
+                    value={newCustomCatName}
+                    onChange={(e) => setNewCustomCatName(e.target.value)}
+                    placeholder="添加自定义分类（如：精品咖啡 / 盲盒）"
+                  />
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => {
+                      if (!newCustomCatName.trim()) return;
+                      const created: CustomCategory = {
+                        id: `custom_${crypto.randomUUID().slice(0, 8)}`,
+                        name: newCustomCatName.trim(),
+                        type: "expense",
+                        emoji: newCustomCatEmoji.trim() || "🏷️",
+                        colorHex: 0xff0d9488,
+                      };
+                      updateBookState((prev) => ({
+                        ...prev,
+                        settings: {
+                          ...prev.settings,
+                          customCategories: [...(prev.settings.customCategories || []), created],
+                        },
+                      }));
+                      setNewCustomCatName("");
+                    }}
+                  >
+                    <Plus size={15} />
+                  </button>
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 20 }}>
+                  {(book.settings.customCategories || []).map((c) => (
+                    <span key={c.id} className="badge badge-primary" style={{ padding: "6px 12px" }}>
+                      {c.emoji} {c.name}
+                      <button
+                        type="button"
+                        style={{ border: 0, background: "transparent", cursor: "pointer", marginLeft: 5, fontWeight: 700 }}
+                        onClick={() =>
+                          updateBookState((prev) => ({
+                            ...prev,
+                            settings: {
+                              ...prev.settings,
+                              customCategories: (prev.settings.customCategories || []).filter((x) => x.id !== c.id),
+                            },
+                          }))
+                        }
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                  <div style={{ padding: 14, borderRadius: 14, background: "var(--surface-2)", border: "1px solid var(--border)" }}>
+                    <div style={{ fontSize: 12, color: "var(--muted)" }}>月度固定订阅</div>
+                    <div className="num" style={{ fontSize: 20, fontWeight: 800, marginTop: 4 }}>
+                      {book.subscriptions.length} 项
+                    </div>
+                  </div>
+                  <div style={{ padding: 14, borderRadius: 14, background: "var(--surface-2)", border: "1px solid var(--border)" }}>
+                    <div style={{ fontSize: 12, color: "var(--muted)" }}>账户期初总资产</div>
+                    <div className="num" style={{ fontSize: 20, fontWeight: 800, marginTop: 4 }}>
+                      {formatMoney(book.assetAccounts.reduce((s, a) => s + a.initialBalance, 0), "CNY", masked)}
+                    </div>
+                  </div>
+                </div>
+              </section>
+            </div>
+          )}
+
+          {tab === "insights" && (
+            <div className="grid-2">
+              <section className="card">
+                <div className="card-head">
+                  <h3 className="card-title">{t(lang, "商户支出排行", "Top Merchants", "店舗別ランキング")}</h3>
+                  <span className="badge">Top 8</span>
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  {(() => {
+                    const list = Object.entries(
+                      monthEntries
+                        .filter((e) => e.type === "expense")
+                        .reduce<Record<string, number>>((acc, e) => {
+                          const key = e.merchant || e.title || "其他";
+                          acc[key] = (acc[key] || 0) + entryAmountInCny(e, book.settings);
+                          return acc;
+                        }, {}),
+                    )
+                      .sort((a, b) => b[1] - a[1])
+                      .slice(0, 8);
+                    const topVal = list[0]?.[1] || 1;
+                    return list.map(([m, total], idx) => (
+                      <div key={m} style={{ padding: "10px 12px", borderRadius: 12, background: "var(--surface-2)" }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13.5, marginBottom: 6 }}>
+                          <span>
+                            <strong style={{ color: "var(--muted)", marginRight: 8 }}>#{idx + 1}</strong>
+                            {m}
+                          </span>
+                          <strong className="num">{formatMoney(total, "CNY", masked)}</strong>
+                        </div>
+                        <div className="progress-track">
+                          <div className="progress-fill" style={{ width: `${Math.round((total / topVal) * 100)}%`, background: "var(--teal)" }} />
+                        </div>
+                      </div>
+                    ));
+                  })()}
+                </div>
+              </section>
+
+              <section className="card">
+                <div className="card-head">
+                  <h3 className="card-title">{t(lang, "消费心情与实时汇率", "Moods & FX Rates", "気分・為替レート")}</h3>
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 18 }}>
+                  {CURRENCIES.filter((c) => c.code !== "CNY").map((c) => {
+                    const r = book.settings.currencyRates?.[c.code] || book.settings.autoCurrencyRates?.[c.code];
+                    if (!r) return null;
+                    return (
+                      <span key={c.code} className="badge badge-primary num" style={{ padding: "6px 11px" }}>
+                        1 {c.code} ≈ ¥{r.toFixed(4)}
+                      </span>
+                    );
+                  })}
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 10 }}>
+                  {MOODS.map((m) => {
+                    const sum = monthEntries
+                      .filter((e) => e.type === "expense" && (e.mood || "none") === m.id)
+                      .reduce((s, e) => s + entryAmountInCny(e, book.settings), 0);
+                    return (
+                      <div key={m.id} style={{ padding: 14, borderRadius: 14, background: "var(--surface-2)", border: "1px solid var(--border)" }}>
+                        <div style={{ fontSize: 13, fontWeight: 600 }}>
+                          {m.emoji} {m.label}
+                        </div>
+                        <div className="num" style={{ fontSize: 17, fontWeight: 800, marginTop: 6 }}>
+                          {formatMoney(sum, "CNY", masked)}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            </div>
+          )}
+
+          {tab === "sync" && (
+            <div className="grid-2">
+              <section className="card" style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", gap: 18 }}>
+                <div>
+                  <div className="card-head">
+                    <h3 className="card-title">
+                      <ShieldCheck size={18} color="var(--income)" />
+                      {t(lang, "端到端加密云控制中心", "E2EE Sync Control", "暗号化同期センター")}
+                    </h3>
+                    <span className="badge badge-ok">{conn ? `v${cloudVersion ?? 1} · 在线` : "离线文件"}</span>
+                  </div>
+
+                  {conn ? (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 10, padding: 14, borderRadius: 16, background: "var(--surface-2)", border: "1px solid var(--border)" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
+                        <span style={{ color: "var(--muted)" }}>同步节点</span>
+                        <span className="mono">{conn.serverUrl}</span>
+                      </div>
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
+                        <span style={{ color: "var(--muted)" }}>账本 ID (Vault ID)</span>
+                        <span className="mono" style={{ fontWeight: 700 }}>{conn.vaultId}</span>
+                      </div>
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
+                        <span style={{ color: "var(--muted)" }}>加密协议</span>
+                        <span className="mono">cx2 · PBKDF2(210k) + AES-256-GCM</span>
+                      </div>
+                      {latestChecksum && (
+                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
+                          <span style={{ color: "var(--muted)" }}>密文 SHA-256</span>
+                          <span className="mono">{latestChecksum.slice(0, 16)}…</span>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: 13.5, color: "var(--muted)" }}>
+                      当前通过本地 `.json` 文件打开。锁定退出后切换到「云端密文连接」即可实时与手机端合并同步。
+                    </div>
+                  )}
+
+                  {conn && (
+                    <div style={{ display: "flex", gap: 10, marginTop: 14, flexWrap: "wrap" }}>
+                      <button className="btn btn-primary" onClick={handleSyncMergeAndPush} disabled={syncBusy}>
+                        <CloudUpload size={15} />
+                        {t(lang, "本地加密并推送合并", "Encrypt, Merge & Push", "暗号化して同期")}
+                      </button>
+                      <button className="btn btn-soft" onClick={handlePullLatest} disabled={syncBusy}>
+                        <CloudDownload size={15} />
+                        {t(lang, "从云端拉取最新密文", "Pull Latest Ciphertext", "最新密文を取得")}
+                      </button>
+                      <button
+                        className="btn"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(`${conn.serverUrl} | VaultID: ${conn.vaultId}`);
+                          notify("已复制服务器与 Vault ID");
+                        }}
+                      >
+                        <Copy size={14} />
+                        复制手机配置
+                      </button>
                     </div>
                   )}
                 </div>
-              </div>
 
-              <div className="card">
-                <div className="card-title">
-                  <span>{t(lang, "近期日支出趋势", "Daily Spend Trend", "日別支出推移")}</span>
-                  <span className="badge">{selectedMonth}</span>
-                </div>
-                {stats.dailySeries.length > 0 ? (
-                  <div style={{ display: "flex", alignItems: "flex-end", gap: 8, height: 170, paddingTop: 12 }}>
-                    {(() => {
-                      const maxVal = Math.max(...stats.dailySeries.map((d) => d.amt), 1);
-                      return stats.dailySeries.map((d) => (
-                        <div
-                          key={d.day}
-                          style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", gap: 6, height: "100%" }}
-                          title={`${d.day}日: ${formatMoney(d.amt, "CNY", masked)}`}
-                        >
-                          <div style={{ flex: 1, width: "100%", display: "flex", alignItems: "flex-end" }}>
-                            <div
-                              style={{
-                                width: "100%",
-                                borderRadius: "8px 8px 4px 4px",
-                                height: `${Math.max(8, Math.round((d.amt / maxVal) * 100))}%`,
-                                background: "linear-gradient(180deg, var(--teal), var(--primary))",
-                              }}
-                            />
-                          </div>
-                          <span style={{ fontSize: 11, color: "var(--muted)" }}>{d.day}</span>
-                        </div>
-                      ));
-                    })()}
-                  </div>
-                ) : (
-                  <div style={{ color: "var(--muted)", fontSize: 13.5 }}>
-                    {t(lang, "暂无趋势数据", "No trend data yet", "データなし")}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <div className="card" style={{ marginTop: 18 }}>
-              <div className="card-title">
-                <span>{t(lang, "最近流水", "Recent Entries", "最近の明細")}</span>
-                <button className="btn btn-soft" onClick={() => setTab("entries")}>
-                  {t(lang, "查看全部", "See All", "すべて表示")}
-                </button>
-              </div>
-              <div className="entry-list">
-                {monthEntries.slice(0, 8).map((e) => {
-                  const cat = categoryById(e.categoryId, book.settings);
-                  return (
-                    <div key={e.id} className="entry-row" onClick={() => setEditingEntry(e)}>
-                      <div className="entry-left">
-                        <div className="cat-bubble" style={{ background: `${cat.color}22` }}>
-                          {cat.emoji}
-                        </div>
-                        <div style={{ minWidth: 0 }}>
-                          <div className="entry-title">{e.title || e.merchant || categoryLabel(lang, cat.id, cat.name)}</div>
-                          <div className="entry-sub">
-                            {e.occurredAt.slice(0, 16).replace("T", " ")} {e.merchant ? `· ${e.merchant}` : ""}
-                          </div>
-                        </div>
-                      </div>
-                      <div
-                        className="entry-amt"
-                        style={{ color: e.type === "income" ? "var(--income)" : e.type === "expense" ? "var(--text)" : "var(--primary)" }}
-                      >
-                        {e.type === "income" ? "+" : e.type === "expense" ? "-" : ""}
-                        {formatMoney(e.amount, e.currency, masked)}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </>
-        )}
-
-        {tab === "entries" && (
-          <div className="card">
-            <div className="card-title">
-              <span>
-                {t(lang, "账本流水明细", "Transactions", "明細一覧")} ({filteredEntries.length})
-              </span>
-              <button className="btn" onClick={handleExportCsv}>
-                <Download size={14} />
-                {t(lang, "导出 CSV", "Export CSV", "CSV 出力")}
-              </button>
-            </div>
-
-            <div className="grid-3" style={{ marginBottom: 16 }}>
-              <div style={{ position: "relative" }}>
-                <Search size={15} style={{ position: "absolute", left: 12, top: 13, color: "var(--muted)" }} />
-                <input
-                  className="input"
-                  style={{ paddingLeft: 34 }}
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder={t(lang, "搜索商户、标题、标签…", "Search merchant, title, tag…", "検索…")}
-                />
-              </div>
-              <select className="select" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value as "all" | EntryType)}>
-                <option value="all">{t(lang, "全部类型", "All Types", "すべて")}</option>
-                <option value="expense">{t(lang, "仅支出", "Expense", "支出")}</option>
-                <option value="income">{t(lang, "仅收入", "Income", "収入")}</option>
-                <option value="transfer">{t(lang, "仅转账", "Transfer", "振替")}</option>
-              </select>
-              <select className="select" value={catFilter} onChange={(e) => setCatFilter(e.target.value)}>
-                <option value="all">{t(lang, "全部分类", "All Categories", "全カテゴリ")}</option>
-                {allCategories(book.settings).map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.emoji} {categoryLabel(lang, c.id, c.name)}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="entry-list">
-              {filteredEntries.map((e) => {
-                const cat = categoryById(e.categoryId, book.settings);
-                return (
-                  <div key={e.id} className="entry-row" onClick={() => setEditingEntry(e)}>
-                    <div className="entry-left">
-                      <div className="cat-bubble" style={{ background: `${cat.color}22` }}>
-                        {cat.emoji}
-                      </div>
-                      <div style={{ minWidth: 0 }}>
-                        <div className="entry-title">{e.title || e.merchant || categoryLabel(lang, cat.id, cat.name)}</div>
-                        <div className="entry-sub">
-                          {e.occurredAt.slice(0, 16).replace("T", " ")} · {categoryLabel(lang, cat.id, cat.name)}
-                          {e.merchant ? ` · ${e.merchant}` : ""}
-                          {e.sourceLabel ? ` · ${e.sourceLabel}` : ""}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="entry-amt" style={{ color: e.type === "income" ? "var(--income)" : "var(--text)" }}>
-                      {e.type === "income" ? "+" : e.type === "expense" ? "-" : ""}
-                      {formatMoney(e.amount, e.currency, masked)}
-                    </div>
-                  </div>
-                );
-              })}
-              {filteredEntries.length === 0 && (
-                <div style={{ textAlign: "center", padding: 32, color: "var(--muted)" }}>
-                  {t(lang, "没有匹配的记录", "No matching entries", "一致する明細がありません")}
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-
-        {tab === "plan" && (
-          <div className="grid-2">
-            <div className="card">
-              <div className="card-title">{t(lang, "月度预算包", "Budgets", "予算")}</div>
-              <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
-                <select className="select" value={newBudgetCat} onChange={(e) => setNewBudgetCat(e.target.value)}>
-                  {allCategories(book.settings)
-                    .filter((c) => c.type === "expense")
-                    .map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.emoji} {c.name}
-                      </option>
-                    ))}
-                </select>
-                <input
-                  className="input"
-                  value={newBudgetName}
-                  onChange={(e) => setNewBudgetName(e.target.value)}
-                  placeholder={t(lang, "预算名", "Name", "名前")}
-                />
-                <input
-                  className="input"
-                  type="number"
-                  value={newBudgetLimit}
-                  onChange={(e) => setNewBudgetLimit(e.target.value)}
-                  placeholder="¥"
-                />
-                <button
-                  className="btn btn-primary"
-                  onClick={() => {
-                    const lim = Number(newBudgetLimit);
-                    if (!Number.isFinite(lim) || lim <= 0) return;
-                    updateBookState((prev) => ({
-                      ...prev,
-                      budgets: [
-                        ...prev.budgets,
-                        {
-                          id: crypto.randomUUID(),
-                          categoryId: newBudgetCat,
-                          name: newBudgetName.trim() || categoryById(newBudgetCat, prev.settings).name,
-                          limitAmount: lim,
-                          isOverall: false,
-                        },
-                      ],
-                    }));
-                    setNewBudgetName("");
-                    setNewBudgetLimit("");
-                  }}
-                >
-                  <Plus size={15} />
-                </button>
-              </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                {book.budgets.map((b) => {
-                  const spent = b.isOverall
-                    ? stats.expense
-                    : monthEntries
-                        .filter((e) => e.type === "expense" && e.categoryId === b.categoryId)
-                        .reduce((s, e) => s + entryAmountInCny(e, book.settings), 0);
-                  const pct = b.limitAmount > 0 ? Math.min(100, Math.round((spent / b.limitAmount) * 100)) : 0;
-                  return (
-                    <div key={b.id} className="entry-row" style={{ flexDirection: "column", alignItems: "stretch" }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                        <strong>{b.name}</strong>
-                        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                          <span>
-                            {formatMoney(spent, "CNY", masked)} / {formatMoney(b.limitAmount, "CNY", masked)}
-                          </span>
-                          <button
-                            className="btn"
-                            style={{ padding: 5 }}
-                            onClick={() =>
-                              updateBookState((prev) => ({
-                                ...prev,
-                                budgets: prev.budgets.filter((x) => x.id !== b.id),
-                              }))
-                            }
-                          >
-                            <Trash2 size={14} />
-                          </button>
-                        </div>
-                      </div>
-                      <div className="progress-track">
-                        <div
-                          className="progress-fill"
-                          style={{ width: `${pct}%`, background: pct > 90 ? "var(--danger)" : "var(--primary)" }}
-                        />
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="card">
-              <div className="card-title">{t(lang, "自定义收支分类 (与手机端同步)", "Custom Categories", "カスタムカテゴリ")}</div>
-              <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
-                <input
-                  className="input"
-                  style={{ width: 64, textAlign: "center" }}
-                  value={newCustomCatEmoji}
-                  onChange={(e) => setNewCustomCatEmoji(e.target.value)}
-                />
-                <input
-                  className="input"
-                  value={newCustomCatName}
-                  onChange={(e) => setNewCustomCatName(e.target.value)}
-                  placeholder={t(lang, "新分类名称（如：奶茶）", "New category name", "新規カテゴリ名")}
-                />
-                <button
-                  className="btn btn-primary"
-                  onClick={() => {
-                    if (!newCustomCatName.trim()) return;
-                    const created: CustomCategory = {
-                      id: `custom_${crypto.randomUUID().slice(0, 8)}`,
-                      name: newCustomCatName.trim(),
-                      type: "expense",
-                      emoji: newCustomCatEmoji.trim() || "🏷️",
-                      colorHex: 0xff00897b,
-                    };
-                    updateBookState((prev) => ({
-                      ...prev,
-                      settings: {
-                        ...prev.settings,
-                        customCategories: [...(prev.settings.customCategories || []), created],
-                      },
-                    }));
-                    setNewCustomCatName("");
-                  }}
-                >
-                  <Plus size={15} />
-                </button>
-              </div>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-                {(book.settings.customCategories || []).map((c) => (
-                  <span key={c.id} className="badge" style={{ padding: "7px 12px" }}>
-                    {c.emoji} {c.name}
-                    <button
-                      type="button"
-                      style={{ border: 0, background: "transparent", cursor: "pointer", marginLeft: 4 }}
-                      onClick={() =>
-                        updateBookState((prev) => ({
-                          ...prev,
-                          settings: {
-                            ...prev.settings,
-                            customCategories: (prev.settings.customCategories || []).filter((x) => x.id !== c.id),
-                          },
-                        }))
-                      }
-                    >
-                      ×
-                    </button>
-                  </span>
-                ))}
-              </div>
-
-              <div className="card-title" style={{ marginTop: 22 }}>
-                {t(lang, "周期订阅与储蓄目标", "Subscriptions & Goals", "定期・貯蓄目標")}
-              </div>
-              <div style={{ fontSize: 13.5, color: "var(--muted)" }}>
-                {t(lang, "固定订阅", "Subscriptions", "サブスク")}: {book.subscriptions.length} ·{" "}
-                {t(lang, "存钱目标", "Goals", "目標")}: {book.goals.length} ·{" "}
-                {t(lang, "资产账户", "Accounts", "口座")}: {book.assetAccounts.length}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {tab === "insights" && (
-          <div className="grid-2">
-            <div className="card">
-              <div className="card-title">{t(lang, "常用商户支出 Top 8", "Top Merchants", "よく使う店舗 Top 8")}</div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                {Object.entries(
-                  monthEntries
-                    .filter((e) => e.type === "expense")
-                    .reduce<Record<string, number>>((acc, e) => {
-                      const key = e.merchant || e.title || "其他";
-                      acc[key] = (acc[key] || 0) + entryAmountInCny(e, book.settings);
-                      return acc;
-                    }, {}),
-                )
-                  .sort((a, b) => b[1] - a[1])
-                  .slice(0, 8)
-                  .map(([m, total]) => (
-                    <div key={m} className="entry-row">
-                      <span>{m}</span>
-                      <strong>{formatMoney(total, "CNY", masked)}</strong>
-                    </div>
-                  ))}
-              </div>
-            </div>
-
-            <div className="card">
-              <div className="card-title">{t(lang, "多币种汇率与心情分布", "FX Rates & Moods", "為替レート・気分別")}</div>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 16 }}>
-                {CURRENCIES.filter((c) => c.code !== "CNY").map((c) => {
-                  const r = book.settings.currencyRates?.[c.code] || book.settings.autoCurrencyRates?.[c.code];
-                  if (!r) return null;
-                  return (
-                    <span key={c.code} className="badge">
-                      1 {c.code} ≈ ¥{r.toFixed(4)}
-                    </span>
-                  );
-                })}
-              </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                {MOODS.map((m) => {
-                  const sum = monthEntries
-                    .filter((e) => e.type === "expense" && (e.mood || "none") === m.id)
-                    .reduce((s, e) => s + entryAmountInCny(e, book.settings), 0);
-                  if (sum <= 0) return null;
-                  return (
-                    <div key={m.id} className="entry-row">
-                      <span>
-                        {m.emoji} {m.label}
-                      </span>
-                      <strong>{formatMoney(sum, "CNY", masked)}</strong>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {tab === "sync" && (
-          <div className="grid-2">
-            <div className="card">
-              <div className="card-title">{t(lang, "端到端加密云同步", "E2EE Cloud Sync", "クラウド暗号化同期")}</div>
-              {conn ? (
-                <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                  <div style={{ fontSize: 13.5, color: "var(--muted)" }}>
-                    <div>Server: {conn.serverUrl}</div>
-                    <div>Vault ID: {conn.vaultId}</div>
-                    <div>Cloud Version: v{cloudVersion ?? "-"}</div>
+                <div style={{ paddingTop: 14, borderTop: "1px solid var(--border)" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13.5, fontWeight: 700, marginBottom: 10 }}>
+                    <Smartphone size={15} color="var(--primary)" />
+                    Android 互操作与备份导出
                   </div>
                   <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-                    <button className="btn btn-primary" onClick={handleSyncMergeAndPush} disabled={syncBusy}>
-                      <CloudUpload size={15} />
-                      {t(lang, "合并并加密推送", "Merge & Push", "マージしてプッシュ")}
+                    <button className="btn" onClick={handleExportEncryptedFile}>
+                      <KeyRound size={14} />
+                      {t(lang, "导出 cx2 加密备份 (.json)", "Export cx2 (.json)", "cx2 暗号化出力")}
                     </button>
-                    <button className="btn btn-soft" onClick={handlePullLatest} disabled={syncBusy}>
-                      <CloudDownload size={15} />
-                      {t(lang, "从云端拉取最新", "Pull Latest", "最新を取得")}
+                    <button className="btn" onClick={handleExportCsv}>
+                      <Download size={14} />
+                      {t(lang, "导出本月 CSV", "Export CSV", "CSV 出力")}
                     </button>
                   </div>
                 </div>
-              ) : (
-                <div style={{ fontSize: 13.5, color: "var(--muted)" }}>
-                  {t(lang, "当前为本地备份打开模式。锁定后切换至「连接云端保险库」即可上云同步。", "Opened from local file. Lock & connect Cloud Vault to sync.", "ローカルファイルモードです。")}
+              </section>
+
+              <section className="card">
+                <div className="card-head">
+                  <h3 className="card-title">{t(lang, "云端密文历史快照", "Encrypted Cloud Snapshots", "クラウド暗号化履歴")}</h3>
+                  <span className="badge">最多保留 12 版</span>
                 </div>
-              )}
-
-              <div className="card-title" style={{ marginTop: 22 }}>
-                {t(lang, "跨端导出文件", "Export Backup", "ファイル書き出し")}
-              </div>
-              <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-                <button className="btn" onClick={handleExportEncryptedFile}>
-                  <Download size={15} />
-                  {t(lang, "导出 cx2 加密备份 (.json)", "Export cx2 Backup (.json)", "cx2 暗号化ファイルを保存")}
-                </button>
-                <button className="btn" onClick={handleExportCsv}>
-                  <Download size={15} />
-                  {t(lang, "导出当前筛选 CSV", "Export CSV", "CSV を保存")}
-                </button>
-              </div>
-            </div>
-
-            <div className="card">
-              <div className="card-title">{t(lang, "云端密文历史快照 (最近 12 版)", "Cloud Snapshots", "クラウド履歴")}</div>
-              <div className="entry-list">
-                {snapshots.map((s) => (
-                  <div key={s.version} className="entry-row">
-                    <div>
-                      <div className="entry-title">
-                        v{s.version} · {s.clientDevice || "client"}
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  {snapshots.map((s) => (
+                    <div key={s.version} className="ledger-row" style={{ cursor: "default" }}>
+                      <div>
+                        <div className="ledger-title">
+                          <span className="mono" style={{ marginRight: 8 }}>v{s.version}</span>
+                          {s.clientDevice || "client"}
+                        </div>
+                        <div className="ledger-meta">
+                          <span className="mono">{s.updatedAt.slice(0, 19).replace("T", " ")}</span>
+                          <span>· {s.entryCount} 笔</span>
+                          <span className="mono">· {s.checksumSha256.slice(0, 8)}</span>
+                        </div>
                       </div>
-                      <div className="entry-sub">
-                        {s.updatedAt.slice(0, 19).replace("T", " ")} · {s.entryCount} 笔
-                      </div>
+                      <button className="btn btn-soft" onClick={() => handleRestoreSnapshot(s.version)} disabled={syncBusy}>
+                        {t(lang, "加载预览", "Preview", "プレビュー")}
+                      </button>
                     </div>
-                    <button className="btn btn-soft" onClick={() => handleRestoreSnapshot(s.version)} disabled={syncBusy}>
-                      {t(lang, "回滚此版", "Load", "復元")}
-                    </button>
-                  </div>
-                ))}
-                {snapshots.length === 0 && (
-                  <div style={{ fontSize: 13.5, color: "var(--muted)" }}>
-                    {t(lang, "暂无云端快照记录", "No snapshots yet", "履歴はまだありません")}
-                  </div>
-                )}
-              </div>
+                  ))}
+                  {snapshots.length === 0 && (
+                    <div style={{ textAlign: "center", padding: 32, color: "var(--muted)", fontSize: 13.5 }}>
+                      暂无云端快照记录
+                    </div>
+                  )}
+                </div>
+              </section>
             </div>
-          </div>
-        )}
-      </main>
+          )}
+        </main>
+      </div>
 
       <nav className="mobile-nav">
         {navItems.map((n) => (
