@@ -25,7 +25,101 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
   const [pendingJson, setPendingJson] = useState<string | null>(null);
+  const [offerCreateOnMissing, setOfferCreateOnMissing] = useState(false);
 
+  const isLocalHost =
+    window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost";
+  const hasWebCrypto = Boolean(globalThis.crypto?.subtle);
+
+  const unlockWithParams = async (conn: SyncConnection, shouldCreate: boolean) => {
+    setError("");
+    setStatus("");
+    setOfferCreateOnMissing(false);
+    if (!conn.vaultId || conn.syncToken.length < 4 || conn.passphrase.length < 4) {
+      setError(
+        t(
+          lang,
+          "请填写账本 ID（至少 3 位）、访问令牌（至少 4 位）与端到端加密口令（至少 4 位）",
+          "Vault ID (3+ chars), Sync Token (4+ chars), and E2EE Passphrase (4+ chars) are required.",
+          "台帳 ID・トークン（4文字以上）・暗号化パスコード（4文字以上）が必要です。",
+        ),
+      );
+      return;
+    }
+
+    setBusy(true);
+    try {
+      localStorage.setItem("zz_server_url", conn.serverUrl);
+      localStorage.setItem("zz_vault_id", conn.vaultId);
+
+      if (shouldCreate) {
+        const freshBook = createEmptyBook();
+        freshBook.settings.cloudSyncEnabled = true;
+        freshBook.settings.cloudServerUrl = conn.serverUrl;
+        freshBook.settings.cloudVaultId = conn.vaultId;
+        const pushed = await pushCloudVault(conn, freshBook, null);
+        if (pushed.conflict) {
+          throw new Error(
+            t(
+              lang,
+              "该账本 ID 已存在，请直接点击「解锁已有账本」。",
+              "Vault already exists on server. Click 'Pull & Decrypt' instead.",
+              "この台帳 ID は既に存在します。取得して復号してください。",
+            ),
+          );
+        }
+        onUnlock(freshBook, conn, pushed.record?.version ?? 1);
+      } else {
+        const { record, book } = await pullCloudVault(conn);
+        onUnlock(book, conn, record.version);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "解锁失败";
+      if (!shouldCreate && (msg.includes("not found") || msg.includes("404"))) {
+        setOfferCreateOnMissing(true);
+        setError(
+          t(
+            lang,
+            `云端尚无账本「${conn.vaultId}」。如果是首次使用，请点击上方「立即新建」按钮初始化。`,
+            `Vault "${conn.vaultId}" does not exist yet. Click "Create Vault" above to initialize it.`,
+            `クラウド上に「${conn.vaultId}」が見つかりません。上の「新規作成」から初期化できます。`,
+          ),
+        );
+      } else {
+        setError(msg);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCloudSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await unlockWithParams(
+      {
+        serverUrl: serverUrl.trim() || window.location.origin,
+        vaultId: vaultId.trim(),
+        syncToken: syncToken.trim(),
+        passphrase,
+      },
+      createNew,
+    );
+  };
+
+  const handleDemoQuickLogin = async () => {
+    const demoConn: SyncConnection = {
+      serverUrl: window.location.origin,
+      vaultId: "demo-ledger",
+      syncToken: "demo2026",
+      passphrase: "demo2026",
+    };
+    setServerUrl(demoConn.serverUrl);
+    setVaultId(demoConn.vaultId);
+    setSyncToken(demoConn.syncToken);
+    setPassphrase(demoConn.passphrase);
+    setCreateNew(false);
+    await unlockWithParams(demoConn, false);
+  };
   const handleTest = async () => {
     setError("");
     setStatus("");
@@ -41,61 +135,6 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
       );
     } catch (e) {
       setError(e instanceof Error ? e.message : "连接失败");
-    }
-  };
-
-  const handleCloudSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError("");
-    setStatus("");
-    const conn: SyncConnection = {
-      serverUrl: serverUrl.trim() || window.location.origin,
-      vaultId: vaultId.trim(),
-      syncToken: syncToken.trim(),
-      passphrase,
-    };
-    if (!conn.vaultId || conn.syncToken.length < 4 || conn.passphrase.length < 4) {
-      setError(
-        t(
-          lang,
-          "请填写账本 ID、访问令牌（至少 4 位）与端到端加密口令（至少 4 位）",
-          "Vault ID, Sync Token (4+ chars), and E2EE Passphrase (4+ chars) are required.",
-          "台帳 ID・トークン（4文字以上）・暗号化パスコード（4文字以上）が必要です。",
-        ),
-      );
-      return;
-    }
-
-    setBusy(true);
-    try {
-      localStorage.setItem("zz_server_url", conn.serverUrl);
-      localStorage.setItem("zz_vault_id", conn.vaultId);
-
-      if (createNew) {
-        const freshBook = createEmptyBook();
-        freshBook.settings.cloudSyncEnabled = true;
-        freshBook.settings.cloudServerUrl = conn.serverUrl;
-        freshBook.settings.cloudVaultId = conn.vaultId;
-        const pushed = await pushCloudVault(conn, freshBook, null);
-        if (pushed.conflict) {
-          throw new Error(
-            t(
-              lang,
-              "该账本 ID 已在云端存在，请取消「新建」直接拉取解锁。",
-              "Vault already exists on server. Uncheck 'Create New' to pull it.",
-              "この台帳 ID は既に存在します。「新規作成」を外して取得してください。",
-            ),
-          );
-        }
-        onUnlock(freshBook, conn, pushed.record?.version ?? 1);
-      } else {
-        const { record, book } = await pullCloudVault(conn);
-        onUnlock(book, conn, record.version);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "解锁失败");
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -134,6 +173,9 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
   return (
     <div className="unlock-shell">
       <section className="unlock-showcase">
+        <div className="hero-orb orb-a" />
+        <div className="hero-orb orb-b" />
+        <div className="hero-orb orb-c" />
         <div className="aurora-grid-pattern" />
         <div style={{ position: "relative", display: "flex", alignItems: "center", gap: 12 }}>
           <img src="/zhizhang.svg" alt="知账" style={{ width: 42, height: 42, borderRadius: 12 }} />
@@ -170,7 +212,7 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
               "スマホ自動記帳とゼロ知識クラウド同期",
             )}
           </h1>
-          <p style={{ fontSize: 14.5, lineHeight: 1.65, color: "rgba(226,232,240,0.8)", margin: 0 }}>
+          <p style={{ fontSize: 14.5, lineHeight: 1.65, color: "rgba(226,232,240,0.84)", margin: 0 }}>
             {t(
               lang,
               "每一笔账单在端侧通过 PBKDF2-SHA256 (210,000 次) + AES-256-GCM 本地封装为 cx2 密文；自托管云服务器只见盲文密块与版本号，解密只发生在你的浏览器内存中。",
@@ -178,6 +220,11 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
               "すべての明細は端末内で AES-256-GCM 暗号化されてから送信され、復号はブラウザ内のみで完結します。",
             )}
           </p>
+          <div className="showcase-floating-pills">
+            <span className="float-pill">☕ 瑞幸咖啡 · -¥16.90</span>
+            <span className="float-pill">🚇 港铁八达通 · -HK$34.00</span>
+            <span className="float-pill">💼 薪资入账 · +¥18,500</span>
+          </div>
         </div>
 
         <div style={{ position: "relative", display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, maxWidth: 500 }}>
@@ -221,6 +268,14 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
               ))}
             </div>
           </div>
+
+          {!hasWebCrypto && (
+            <div className="badge badge-warn" style={{ padding: "10px 12px", borderRadius: 12, whiteSpace: "normal", lineHeight: 1.45 }}>
+              当前浏览器未启用 WebCrypto：若你在本机访问，请使用{" "}
+              <strong className="mono">http://127.0.0.1:8787</strong> 或{" "}
+              <strong className="mono">http://localhost:8787</strong>；公网请通过 HTTPS 域名访问。
+            </div>
+          )}
 
           <div className="tabs-pill">
             <button type="button" className={`tab-pill ${mode === "cloud" ? "active" : ""}`} onClick={() => setMode("cloud")}>
@@ -299,6 +354,42 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
                 </span>
                 {!busy && !createNew && <ArrowRight size={15} />}
               </button>
+
+              {offerCreateOnMissing && (
+                <button
+                  type="button"
+                  className="btn btn-soft"
+                  disabled={busy}
+                  onClick={() =>
+                    unlockWithParams(
+                      {
+                        serverUrl: serverUrl.trim() || window.location.origin,
+                        vaultId: vaultId.trim(),
+                        syncToken: syncToken.trim(),
+                        passphrase,
+                      },
+                      true,
+                    )
+                  }
+                  style={{ width: "100%", padding: "10px 14px" }}
+                >
+                  <PlusCircle size={15} />
+                  {t(lang, `立即新建「${vaultId.trim()}」云端加密账本`, `Create Vault "${vaultId.trim()}" Now`, `「${vaultId.trim()}」を新規作成`)}
+                </button>
+              )}
+
+              {isLocalHost && (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busy}
+                  onClick={handleDemoQuickLogin}
+                  style={{ width: "100%", padding: "9px 14px", fontSize: 12.5 }}
+                >
+                  <Sparkles size={14} color="var(--primary)" />
+                  {t(lang, "一键进入本地演示账本 (demo-ledger)", "Try Local Demo Vault (demo-ledger)", "デモ台帳でプレビュー (demo-ledger)")}
+                </button>
+              )}
             </form>
           ) : (
             <form onSubmit={handleFileDecrypt} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -331,8 +422,27 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
             </form>
           )}
 
-          {status && <div className="badge badge-ok" style={{ padding: "8px 12px", borderRadius: 10 }}>{status}</div>}
-          {error && <div className="badge" style={{ padding: "8px 12px", borderRadius: 10, background: "var(--danger-soft)", color: "var(--danger)" }}>{error}</div>}
+          {status && (
+            <div className="badge badge-ok" style={{ padding: "9px 12px", borderRadius: 12, whiteSpace: "normal", lineHeight: 1.45 }}>
+              {status}
+            </div>
+          )}
+          {error && (
+            <div
+              className="badge"
+              style={{
+                padding: "9px 12px",
+                borderRadius: 12,
+                background: "var(--danger-soft)",
+                color: "var(--danger)",
+                whiteSpace: "normal",
+                lineHeight: 1.45,
+                wordBreak: "break-word",
+              }}
+            >
+              {error}
+            </div>
+          )}
         </div>
       </section>
     </div>
