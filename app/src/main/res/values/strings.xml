@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">知账</string>
+    <string name="notification_listener_label">知账自动记账</string>
+</resources>

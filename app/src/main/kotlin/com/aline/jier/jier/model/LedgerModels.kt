@@ -359,6 +359,7 @@ data class VaultSettings(
     val amoledDark: Boolean = false,
     val shakeToHideAmounts: Boolean = true,
     val useMirrorForModelDownload: Boolean = true,
+    val language: AppLanguageOption = AppLanguageOption.system,
 ) {
     fun isSourceEnabled(source: String): Boolean = when (source) {
         "wechat" -> wechatEnabled

@@ -63,6 +63,8 @@ import com.aline.jier.jier.RawNotification
 import com.aline.jier.jier.ai.LocalAiModel
 import com.aline.jier.jier.ai.ModelDownloadStatus
 import com.aline.jier.jier.model.AppCategories
+import com.aline.jier.jier.model.AppI18n
+import com.aline.jier.jier.model.AppLanguageOption
 import com.aline.jier.jier.model.CategorizationRule
 import com.aline.jier.jier.model.Currencies
 import com.aline.jier.jier.model.CustomCategory
@@ -72,6 +74,9 @@ import com.aline.jier.jier.model.LedgerEntry
 import com.aline.jier.jier.model.ThemeModeOption
 import com.aline.jier.jier.model.ThemePaletteOption
 import com.aline.jier.jier.model.VaultSettings
+import com.aline.jier.jier.model.localizedLabel
+import com.aline.jier.jier.model.localizedName
+import com.aline.jier.jier.model.tr
 import com.aline.jier.jier.ui.ChaoxiUiState
 import com.aline.jier.jier.ui.components.ChaoxiCard
 import com.aline.jier.jier.ui.components.CustomCategoryCreatorDialog
@@ -519,18 +524,22 @@ fun CustomCategoriesPage(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item {
-            SubPageHeader("自定义收支分类", onBack) {
+            SubPageHeader(tr("自定义收支分类", "Custom Categories", "カスタムカテゴリ"), onBack) {
                 FilledTonalButton(onClick = { showCreate = true }) {
                     Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("新建")
+                    Text(tr("新建", "New", "新規"))
                 }
             }
         }
         item {
             ChaoxiCard {
                 Text(
-                    "自定义分类可在记账弹窗中直接选用，也会同步提供给本地千问 AI 识别与对账统计。",
+                    tr(
+                        "自定义分类可在记账弹窗中直接选用，也会同步提供给本地千问 AI 识别与对账统计。",
+                        "Custom categories appear in Add Entry, analytics, and local Qwen AI classification.",
+                        "カスタムカテゴリは記帳・集計・ローカルAI分類に自動反映されます。",
+                    ),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -540,7 +549,11 @@ fun CustomCategoriesPage(
             item {
                 ChaoxiCard {
                     Text(
-                        "还没有自定义分类，点右上角「新建」或记账页的「➕ 自定义」即可添加（如：奶茶、摄影、宠物零食）。",
+                        tr(
+                            "还没有自定义分类，点右上角「新建」或记账页的「➕ 自定义」即可添加（如：奶茶、摄影、宠物零食）。",
+                            "No custom categories yet. Tap \"New\" above or \"➕ Custom\" when adding a transaction.",
+                            "カスタムカテゴリがありません。右上の「新規」または記帳画面の「➕ カスタム」から追加できます。",
+                        ),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -566,16 +579,16 @@ fun CustomCategoriesPage(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(cat.name, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
                                 Text(
-                                    "${cat.type.label} · 自定义分类",
+                                    "${cat.type.localizedLabel()} · ${tr("自定义分类", "Custom", "カスタム")}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                             IconButton(onClick = { editingCategory = cat }) {
-                                Icon(Icons.Default.Edit, contentDescription = "编辑分类", tint = MaterialTheme.colorScheme.primary)
+                                Icon(Icons.Default.Edit, contentDescription = tr("编辑分类", "Edit", "編集"), tint = MaterialTheme.colorScheme.primary)
                             }
                             IconButton(onClick = { onDeleteCustomCategory(cat.id) }) {
-                                Icon(Icons.Default.Delete, contentDescription = "删除分类", tint = MaterialTheme.colorScheme.error)
+                                Icon(Icons.Default.Delete, contentDescription = tr("删除分类", "Delete", "削除"), tint = MaterialTheme.colorScheme.error)
                             }
                         }
                     }
@@ -583,7 +596,7 @@ fun CustomCategoriesPage(
             }
         }
         item {
-            SectionHeader("系统内置分类 (${AppCategories.builtin.size})")
+            SectionHeader("${tr("系统内置分类", "Built-in Categories", "標準カテゴリ")} (${AppCategories.builtin.size})")
         }
         item {
             ChaoxiCard {
@@ -597,7 +610,7 @@ fun CustomCategoriesPage(
                             color = Color(cat.colorHex).copy(alpha = 0.12f),
                         ) {
                             Text(
-                                text = "${cat.emoji} ${cat.name}",
+                                text = "${cat.emoji} ${cat.localizedName()}",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -656,7 +669,7 @@ fun CurrencyRatesPage(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        item { SubPageHeader("多币种与实时汇率", onBack) }
+        item { SubPageHeader(tr("多币种与实时汇率", "Currencies & Live FX", "多通貨・リアルタイム為替"), onBack) }
         item {
             ChaoxiCard(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)) {
                 Row(
@@ -665,13 +678,23 @@ fun CurrencyRatesPage(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("自动联网实时换算", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text(tr("自动联网实时换算", "Auto Live FX Sync", "自動オンライン為替換算"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                         Text(
                             if (settings.autoCurrencyRates.isNotEmpty()) {
-                                "已获取 ${settings.autoCurrencyRates.size} 种汇率 · 更新于 $timeLabel" +
-                                    (settings.autoRatesProvider.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty())
+                                tr(
+                                    "已获取 ${settings.autoCurrencyRates.size} 种汇率 · 更新于 $timeLabel" +
+                                        (settings.autoRatesProvider.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()),
+                                    "${settings.autoCurrencyRates.size} rates · Updated $timeLabel" +
+                                        (settings.autoRatesProvider.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()),
+                                    "${settings.autoCurrencyRates.size} 通貨取得済 · 更新 $timeLabel" +
+                                        (settings.autoRatesProvider.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()),
+                                )
                             } else {
-                                "解锁账本后自动从公共汇率节点拉取 1 外币 = ? CNY 实时汇率"
+                                tr(
+                                    "解锁账本后自动从公共汇率节点拉取 1 外币 = ? CNY 实时汇率",
+                                    "Automatically fetches live FX rates on vault unlock",
+                                    "ロック解除時に最新の為替レートを自動取得します",
+                                )
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -692,11 +715,11 @@ fun CurrencyRatesPage(
                     if (isRefreshingRates) {
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.width(8.dp))
-                        Text("正在联网获取最新汇率...")
+                        Text(tr("正在联网获取最新汇率...", "Fetching live rates...", "最新レートを取得中..."))
                     } else {
                         Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("立即联网刷新全部汇率")
+                        Text(tr("立即联网刷新全部汇率", "Refresh All Rates Now", "全通貨レートを今すぐ更新"))
                     }
                 }
             }
@@ -704,7 +727,11 @@ fun CurrencyRatesPage(
         item {
             ChaoxiCard {
                 Text(
-                    "外币流水会原样保留币种与原始金额，统计与预算按最新汇率自动折算为 CNY；若某币种填写了手动汇率，将优先使用你的手动设定。",
+                    tr(
+                        "外币流水会原样保留币种与原始金额，统计与预算按最新汇率自动折算为 CNY；若某币种填写了手动汇率，将优先使用你的手动设定。",
+                        "Original foreign currencies are preserved per transaction. Reports convert to CNY automatically using live rates (manual overrides take precedence).",
+                        "外貨明細は元の通貨・金額を保持したまま、最新レートで CNY へ自動換算されます（手動設定が優先）。",
+                    ),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -723,9 +750,9 @@ fun CurrencyRatesPage(
                             Text("${cur.code} · ${cur.label} (${cur.symbol})", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
                             Text(
                                 when {
-                                    effectiveRate != null && isManual -> "1 ${cur.code} = ¥${"%.4f".format(effectiveRate)} · 手动覆盖"
-                                    effectiveRate != null -> "1 ${cur.code} = ¥${"%.4f".format(effectiveRate)} · 在线实时"
-                                    else -> "待联网同步或点击手动填写"
+                                    effectiveRate != null && isManual -> "1 ${cur.code} = ¥${"%.4f".format(effectiveRate)} · ${tr("手动覆盖", "Manual", "手動設定")}"
+                                    effectiveRate != null -> "1 ${cur.code} = ¥${"%.4f".format(effectiveRate)} · ${tr("在线实时", "Live", "リアルタイム")}"
+                                    else -> tr("待联网同步或点击手动填写", "Tap to set or refresh online", "同期待機中・タップして手動設定")
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (effectiveRate != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -784,44 +811,60 @@ fun AppearanceSettingsPage(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        item { SubPageHeader("外观与个性化", onBack) }
+        item { SubPageHeader(tr("语言、外观与个性化", "Language & Appearance", "言語と外観"), onBack) }
 
         item {
             ChaoxiCard {
-                Text("首页问候名称", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text(tr("界面语言 / Language / 言語", "Language / 语言 / 言語", "言語 / Language / 语言"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(value = nameInput, onValueChange = { nameInput = it }, singleLine = true, modifier = Modifier.weight(1f))
-                    Button(onClick = { onUpdateSettings { it.copy(userName = nameInput.ifBlank { "知账用户" }) } }) { Text("保存") }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AppLanguageOption.entries.forEach { langOpt ->
+                        FilterChip(
+                            selected = settings.language == langOpt,
+                            onClick = { onUpdateSettings { it.copy(language = langOpt) } },
+                            label = { Text(langOpt.localizedLabel()) },
+                        )
+                    }
                 }
             }
         }
 
         item {
             ChaoxiCard {
-                Text("深浅模式", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text(tr("首页问候名称", "Greeting Name", "ホーム表示名"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(value = nameInput, onValueChange = { nameInput = it }, singleLine = true, modifier = Modifier.weight(1f))
+                    Button(onClick = { onUpdateSettings { it.copy(userName = nameInput.ifBlank { AppI18n.t("知账用户", "ZhiZhang User", "知帳ユーザー") }) } }) { Text(tr("保存", "Save", "保存")) }
+                }
+            }
+        }
+
+        item {
+            ChaoxiCard {
+                Text(tr("深浅模式", "Theme Mode", "テーマモード"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(8.dp))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ThemeModeOption.entries.forEach { m ->
                         FilterChip(
                             selected = settings.themeMode == m,
                             onClick = { onUpdateSettings { it.copy(themeMode = m) } },
-                            label = { Text(m.label) },
+                            label = { Text(m.localizedLabel()) },
                         )
                     }
                 }
                 Spacer(Modifier.height(8.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("AMOLED 纯黑背景", style = MaterialTheme.typography.titleSmall)
-                        Text("深色模式下采用纯黑底色与极细卡片描边", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(tr("AMOLED 纯黑背景", "AMOLED Pure Black", "AMOLED ピュアブラック"), style = MaterialTheme.typography.titleSmall)
+                        Text(tr("深色模式下采用纯黑底色与极细卡片描边", "Pure black background with crisp card borders in dark mode", "ダークモード時に純黒背景と細い境界線を使用"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Switch(checked = settings.amoledDark, onCheckedChange = { v -> onUpdateSettings { it.copy(amoledDark = v) } })
                 }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("系统动态取色 (Material You)", style = MaterialTheme.typography.titleSmall)
-                        Text("自动提取系统壁纸强调色（卡片保持干净高对比）", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(tr("系统动态取色 (Material You)", "Dynamic Color (Material You)", "ダイナミックカラー (Material You)"), style = MaterialTheme.typography.titleSmall)
+                        Text(tr("自动提取系统壁纸强调色（卡片保持干净高对比）", "Match system wallpaper accent color with clean contrast", "壁紙のカラーに合わせて自動配色"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Switch(checked = settings.useDynamicColor, onCheckedChange = { v -> onUpdateSettings { it.copy(useDynamicColor = v) } })
                 }
@@ -831,7 +874,7 @@ fun AppearanceSettingsPage(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = if (settings.useDynamicColor) "当前壁纸取色" else "当前预设配色",
+                        text = if (settings.useDynamicColor) tr("当前壁纸取色", "Wallpaper Palette", "現在の壁紙カラー") else tr("当前预设配色", "Selected Palette", "選択中のテーマカラー"),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -853,14 +896,14 @@ fun AppearanceSettingsPage(
 
         item {
             ChaoxiCard {
-                Text("精选配色方案", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text(tr("精选配色方案", "Color Palettes", "カラーパレット"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(8.dp))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     ThemePaletteOption.entries.forEach { p ->
                         FilterChip(
                             selected = !settings.useDynamicColor && settings.themePalette == p,
                             onClick = { onUpdateSettings { it.copy(useDynamicColor = false, themePalette = p) } },
-                            label = { Text(p.label) },
+                            label = { Text(p.localizedLabel()) },
                         )
                     }
                 }
@@ -871,8 +914,8 @@ fun AppearanceSettingsPage(
             ChaoxiCard {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("摇一摇快速隐藏/显示金额", style = MaterialTheme.typography.titleSmall)
-                        Text("在公共场合轻晃手机即可一键打码所有金额", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(tr("摇一摇快速隐藏/显示金额", "Shake to Toggle Masked Amounts", "シェイクで金額表示を切替"), style = MaterialTheme.typography.titleSmall)
+                        Text(tr("在公共场合轻晃手机即可一键打码所有金额", "Shake phone gently to mask sensitive amounts anytime", "軽く振るだけですべての金額を隠せます"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Switch(checked = settings.shakeToHideAmounts, onCheckedChange = { v -> onUpdateSettings { it.copy(shakeToHideAmounts = v) } })
                 }

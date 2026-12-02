@@ -65,6 +65,7 @@ import com.aline.jier.jier.model.ExpenseMood
 import com.aline.jier.jier.model.LedgerBook
 import com.aline.jier.jier.model.LedgerEntry
 import com.aline.jier.jier.model.parseIsoLocal
+import com.aline.jier.jier.model.tr
 import com.aline.jier.jier.ui.components.ChaoxiCard
 import com.aline.jier.jier.ui.components.ChaoxiFilterPill
 import com.aline.jier.jier.ui.components.CleanTransactionRow
@@ -93,6 +94,23 @@ private enum class TxFilter(val label: String) {
     PDD("拼多多"),
     XIANYU("闲鱼"),
     LOCATION("含位置"),
+}
+
+@Composable
+private fun TxFilter.localizedLabel(): String = when (this) {
+    TxFilter.ALL -> tr("全部", "All", "すべて")
+    TxFilter.EXPENSE -> tr("支出", "Expense", "支出")
+    TxFilter.INCOME -> tr("收入", "Income", "収入")
+    TxFilter.TRANSFER -> tr("转账", "Transfer", "振替")
+    TxFilter.AUTO -> tr("自动导入", "Auto", "自動")
+    TxFilter.REVIEW -> tr("待确认", "Review", "確認")
+    TxFilter.WECHAT -> tr("微信", "WeChat", "WeChat")
+    TxFilter.ALIPAY -> tr("支付宝", "Alipay", "Alipay")
+    TxFilter.TAOBAO -> tr("淘宝", "Taobao", "Taobao")
+    TxFilter.JD -> tr("京东", "JD", "JD")
+    TxFilter.PDD -> tr("拼多多", "PDD", "PDD")
+    TxFilter.XIANYU -> tr("闲鱼", "Xianyu", "Xianyu")
+    TxFilter.LOCATION -> tr("含位置", "Location", "場所あり")
 }
 
 @Composable
@@ -168,7 +186,7 @@ fun TransactionsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "流水明细",
+                        text = tr("流水明细", "Activity", "取引履歴"),
                         style = MaterialTheme.typography.headlineMedium,
                         fontWeight = FontWeight.Bold,
                     )
@@ -178,7 +196,7 @@ fun TransactionsScreen(
                         border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
                     ) {
                         Text(
-                            text = "${filtered.size} 笔",
+                            text = tr("${filtered.size} 笔", "${filtered.size} items", "${filtered.size} 件"),
                             style = MaterialTheme.typography.labelLarge.tabular(),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
@@ -198,7 +216,7 @@ fun TransactionsScreen(
                         onValueChange = { search = it },
                         placeholder = {
                             Text(
-                                "搜索商户、物品、集合账期、卡尾号、金额…",
+                                tr("搜索商户、物品、集合账期、卡尾号、金额…", "Search merchant, item, period, card, amount…", "店舗・品名・カード・金額で検索…"),
                                 style = MaterialTheme.typography.bodyMedium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -261,7 +279,7 @@ fun TransactionsScreen(
                     TxFilter.entries.forEach { f ->
                         val active = selectedFilter == f
                         ChaoxiFilterPill(
-                            label = f.label,
+                            label = f.localizedLabel(),
                             selected = active,
                             onClick = { selectedFilter = f },
                         )
@@ -269,7 +287,7 @@ fun TransactionsScreen(
                     book.periods.forEach { period ->
                         val active = selectedPeriodId == period.id
                         ChaoxiFilterPill(
-                            label = "集合:${period.name}",
+                            label = "${tr("集合", "Group", "期間")}:${period.name}",
                             selected = active,
                             onClick = {
                                 selectedPeriodId = if (active) null else period.id
@@ -284,13 +302,13 @@ fun TransactionsScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     CashflowStatPill(
-                        label = "筛选支出",
+                        label = tr("筛选支出", "Expense", "支出合計"),
                         amountText = Currencies.cny.format(totalExpenseCny, masked = masked),
                         accent = MaterialTheme.colorScheme.expenseColor,
                         modifier = Modifier.weight(1f),
                     )
                     CashflowStatPill(
-                        label = "筛选收入",
+                        label = tr("筛选收入", "Income", "収入合計"),
                         amountText = Currencies.cny.format(totalIncomeCny, masked = masked),
                         accent = MaterialTheme.colorScheme.incomeColor,
                         modifier = Modifier.weight(1f),

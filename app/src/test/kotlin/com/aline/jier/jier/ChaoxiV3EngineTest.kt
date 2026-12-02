@@ -13,10 +13,16 @@ import com.aline.jier.jier.engine.ExchangeRateService
 import com.aline.jier.jier.engine.LedgerStatsEngine
 import com.aline.jier.jier.engine.NlpParser
 import com.aline.jier.jier.model.AppCategories
+import com.aline.jier.jier.model.AppI18n
+import com.aline.jier.jier.model.AppLanguageOption
 import com.aline.jier.jier.model.BudgetEnvelope
 import com.aline.jier.jier.model.CategorizationRule
 import com.aline.jier.jier.model.Currencies
 import com.aline.jier.jier.model.CustomCategory
+import com.aline.jier.jier.model.UiLang
+import com.aline.jier.jier.model.localizedLabel
+import com.aline.jier.jier.model.localizedName
+import java.util.Locale
 import com.aline.jier.jier.model.EntryType
 import com.aline.jier.jier.model.LedgerBook
 import com.aline.jier.jier.model.LedgerEntry
@@ -720,5 +726,24 @@ class ChaoxiV3EngineTest {
         )
         // AI/engine auto-confirms without nagging needsReview = true
         assertFalse(updated.entries.first().needsReview)
+    }
+
+    @Test
+    fun `i18n resolves system zh en ja locales and localized category type labels`() {
+        assertEquals(UiLang.EN, AppI18n.resolve(AppLanguageOption.system, Locale.US))
+        assertEquals(UiLang.JA, AppI18n.resolve(AppLanguageOption.system, Locale.JAPAN))
+        assertEquals(UiLang.ZH, AppI18n.resolve(AppLanguageOption.system, Locale.CHINA))
+
+        AppI18n.sync(AppLanguageOption.en, Locale.CHINA)
+        assertEquals("Food", AppCategories.byId("food").localizedName())
+        assertEquals("Expense", EntryType.expense.localizedLabel())
+
+        AppI18n.sync(AppLanguageOption.ja, Locale.US)
+        assertEquals("食費", AppCategories.byId("food").localizedName())
+        assertEquals("収入", EntryType.income.localizedLabel())
+
+        // Reset to zh default cleanly
+        AppI18n.sync(AppLanguageOption.zh, Locale.CHINA)
+        assertEquals("餐饮", AppCategories.byId("food").localizedName())
     }
 }

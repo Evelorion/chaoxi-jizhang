@@ -115,6 +115,7 @@ private fun ChaoxiRootApp(
         useDynamicColor = settings.useDynamicColor,
         amoledDark = settings.amoledDark,
         maskAmounts = settings.maskAmounts,
+        language = settings.language,
     ) {
         if (uiState.authState == VaultAuthState.Unlocked) {
             ShakeToHideEffect(

@@ -27,8 +27,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import com.aline.jier.jier.model.AppI18n
+import com.aline.jier.jier.model.AppLanguageOption
+import com.aline.jier.jier.model.LocalUiLang
 import com.aline.jier.jier.model.ThemeModeOption
 import com.aline.jier.jier.model.ThemePaletteOption
+import java.util.Locale
 
 val LocalMaskAmounts = staticCompositionLocalOf { false }
 
@@ -378,8 +382,10 @@ fun ChaoxiTheme(
     useDynamicColor: Boolean = true,
     amoledDark: Boolean = false,
     maskAmounts: Boolean = false,
+    language: AppLanguageOption = AppLanguageOption.system,
     content: @Composable () -> Unit,
 ) {
+    val resolvedLang = AppI18n.sync(language, Locale.getDefault())
     val darkTheme = when (themeMode) {
         ThemeModeOption.system -> isSystemInDarkTheme()
         ThemeModeOption.light -> false
@@ -406,7 +412,10 @@ fun ChaoxiTheme(
         }
     }
 
-    CompositionLocalProvider(LocalMaskAmounts provides maskAmounts) {
+    CompositionLocalProvider(
+        LocalMaskAmounts provides maskAmounts,
+        LocalUiLang provides resolvedLang,
+    ) {
         MaterialTheme(
             colorScheme = finalScheme,
             typography = ChaoxiTypography,

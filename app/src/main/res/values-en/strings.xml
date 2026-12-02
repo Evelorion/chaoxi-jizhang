@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">ZhiZhang</string>
+    <string name="notification_listener_label">ZhiZhang Auto Capture</string>
+</resources>

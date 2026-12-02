@@ -48,6 +48,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import com.aline.jier.jier.model.tr
 import com.aline.jier.jier.ui.components.ChaoxiCard
 
 @Composable
@@ -103,16 +104,25 @@ fun VaultAuthScreen(
 
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    text = if (isSetup) "创建知账加密账本" else "知账已锁定",
+                    text = if (isSetup) tr("创建知账加密账本", "Create ZhiZhang Vault", "知帳暗号化ボールト作成")
+                    else tr("知账已锁定", "ZhiZhang Locked", "知帳はロックされています"),
                     style = MaterialTheme.typography.headlineMedium,
                     fontWeight = FontWeight.Bold,
                     textAlign = TextAlign.Center,
                 )
                 Text(
                     text = if (isSetup) {
-                        "AES-256-GCM 本地加密存储，不上传云端。请设置至少 6 位口令。"
+                        tr(
+                            "AES-256-GCM 本地加密存储，不上传云端。请设置至少 6 位口令。",
+                            "Encrypted locally with AES-256-GCM. Never uploaded. Set at least 6 characters.",
+                            "AES-256-GCM で端末内に暗号化保存。6文字以上のパスコードを設定してください。",
+                        )
                     } else {
-                        "验证本地口令或生物识别以解密你的账本数据。"
+                        tr(
+                            "验证本地口令或生物识别以解密你的账本数据。",
+                            "Enter passphrase or biometrics to decrypt your local ledger.",
+                            "パスコードまたは生体認証でローカル家計簿を復号します。",
+                        )
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -125,7 +135,12 @@ fun VaultAuthScreen(
                     OutlinedTextField(
                         value = passphrase,
                         onValueChange = { passphrase = it },
-                        label = { Text(if (isSetup) "设置加密口令（至少 6 位）" else "输入解锁口令") },
+                        label = {
+                            Text(
+                                if (isSetup) tr("设置加密口令（至少 6 位）", "Passphrase (min 6 chars)", "パスコード設定（6文字以上）")
+                                else tr("输入解锁口令", "Enter Passphrase", "パスコードを入力")
+                            )
+                        },
                         singleLine = true,
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier.fillMaxWidth(),
@@ -151,7 +166,7 @@ fun VaultAuthScreen(
                         OutlinedTextField(
                             value = confirmPassphrase,
                             onValueChange = { confirmPassphrase = it },
-                            label = { Text("确认加密口令") },
+                            label = { Text(tr("确认加密口令", "Confirm Passphrase", "パスコード確認")) },
                             singleLine = true,
                             shape = RoundedCornerShape(16.dp),
                             modifier = Modifier.fillMaxWidth(),
@@ -165,9 +180,13 @@ fun VaultAuthScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("机密隐私模式", style = MaterialTheme.typography.titleSmall)
+                                Text(tr("机密隐私模式", "Confidential Privacy Mode", "シークレットモード"), style = MaterialTheme.typography.titleSmall)
                                 Text(
-                                    "默认隐藏金额、切后台自动上锁并禁止截屏",
+                                    tr(
+                                        "默认隐藏金额、切后台自动上锁并禁止截屏",
+                                        "Mask amounts, auto-lock on background & block screenshots",
+                                        "金額を隠す・バックグラウンド時ロック・スクショ防止",
+                                    ),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -182,9 +201,13 @@ fun VaultAuthScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text("开启指纹 / 面容解锁", style = MaterialTheme.typography.titleSmall)
+                                    Text(tr("开启指纹 / 面容解锁", "Enable Biometric Unlock", "生体認証を有効化"), style = MaterialTheme.typography.titleSmall)
                                     Text(
-                                        "使用系统 Keystore 加密保存解锁凭据",
+                                        tr(
+                                            "使用系统 Keystore 加密保存解锁凭据",
+                                            "Store encrypted unlock key via Android Keystore",
+                                            "Android Keystore で認証キーを安全に保護",
+                                        ),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -214,7 +237,10 @@ fun VaultAuthScreen(
                         modifier = Modifier.fillMaxWidth().height(50.dp),
                         shape = RoundedCornerShape(16.dp),
                     ) {
-                        Text(if (isSetup) "创建并进入账本" else "解锁账本")
+                        Text(
+                            if (isSetup) tr("创建并进入账本", "Create & Open Vault", "ボールトを作成して開始")
+                            else tr("解锁账本", "Unlock Vault", "ロック解除")
+                        )
                     }
 
                     if (!isSetup && biometricSaved && activity != null) {
@@ -225,7 +251,7 @@ fun VaultAuthScreen(
                         ) {
                             Icon(Icons.Default.Fingerprint, contentDescription = null, modifier = Modifier.size(20.dp))
                             Spacer(Modifier.size(8.dp))
-                            Text("使用指纹 / 面容解锁")
+                            Text(tr("使用指纹 / 面容解锁", "Unlock with Biometrics", "生体認証で解除"))
                         }
                     }
                 }
@@ -233,7 +259,7 @@ fun VaultAuthScreen(
 
             if (!isSetup) {
                 TextButton(onClick = { confirmReset = true }) {
-                    Text("忘记口令？重置本地账本", color = MaterialTheme.colorScheme.error)
+                    Text(tr("忘记口令？重置本地账本", "Forgot Passphrase? Reset Vault", "パスコードを忘れた場合（初期化）"), color = MaterialTheme.colorScheme.error)
                 }
             }
         }
@@ -242,16 +268,24 @@ fun VaultAuthScreen(
     if (confirmReset) {
         AlertDialog(
             onDismissRequest = { confirmReset = false },
-            title = { Text("确认重置本地账本？") },
-            text = { Text("此操作会删除本地加密账本文件且无法找回。如有外部加密备份，可在重置后重新导入恢复。") },
+            title = { Text(tr("确认重置本地账本？", "Reset Local Vault?", "ローカル家計簿を初期化しますか？")) },
+            text = {
+                Text(
+                    tr(
+                        "此操作会删除本地加密账本文件且无法找回。如有外部加密备份，可在重置后重新导入恢复。",
+                        "This permanently deletes the local encrypted vault. You can re-import an encrypted backup afterwards.",
+                        "端末内の暗号化家計簿データを削除します。外部バックアップがあれば後で復元できます。",
+                    )
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     confirmReset = false
                     onResetVault()
-                }) { Text("确认重置", color = MaterialTheme.colorScheme.error) }
+                }) { Text(tr("确认重置", "Reset", "初期化"), color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
-                TextButton(onClick = { confirmReset = false }) { Text("取消") }
+                TextButton(onClick = { confirmReset = false }) { Text(tr("取消", "Cancel", "キャンセル")) }
             },
         )
     }

@@ -82,6 +82,7 @@ import com.aline.jier.jier.ui.components.WavyMeter
 import com.aline.jier.jier.ui.theme.LocalMaskAmounts
 import com.aline.jier.jier.ui.theme.isAppInDarkTheme
 import com.aline.jier.jier.ui.theme.tabular
+import com.aline.jier.jier.model.tr
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.ZoneId
@@ -93,6 +94,15 @@ private enum class PlanSection(val label: String, val icon: ImageVector) {
     SUBSCRIPTIONS("周期订阅", Icons.Default.Autorenew),
     PERIODS("账期集合", Icons.Default.CalendarMonth),
     ACCOUNTS("资产账户", Icons.Default.AccountBalanceWallet),
+}
+
+@Composable
+private fun PlanSection.localizedLabel(): String = when (this) {
+    PlanSection.BUDGETS -> tr("预算信封", "Budgets", "予算枠")
+    PlanSection.GOALS -> tr("储蓄目标", "Goals", "貯蓄目標")
+    PlanSection.SUBSCRIPTIONS -> tr("周期订阅", "Subscriptions", "サブスク")
+    PlanSection.PERIODS -> tr("账期集合", "Periods", "期間まとめ")
+    PlanSection.ACCOUNTS -> tr("资产账户", "Accounts", "口座資産")
 }
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
@@ -162,9 +172,9 @@ fun PlanScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("计划与集合", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+                    Text(tr("计划与集合", "Plan & Budgets", "予算と計画"), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
                     Text(
-                        text = "预算控制 · 储蓄目标 · 周期订阅 · 账期集合",
+                        text = tr("预算控制 · 储蓄目标 · 周期订阅 · 账期集合", "Budgets · Goals · Subscriptions · Periods", "予算管理・貯蓄目標・サブスク・期間"),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -176,7 +186,7 @@ fun PlanScreen(
                 ) {
                     Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.size(4.dp))
-                    Text("创建")
+                    Text(tr("创建", "New", "作成"))
                 }
             }
         }
@@ -216,7 +226,7 @@ fun PlanScreen(
                                     tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                                 Text(
-                                    text = s.label,
+                                    text = s.localizedLabel(),
                                     style = MaterialTheme.typography.labelLarge,
                                     fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                                     color = if (active) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
