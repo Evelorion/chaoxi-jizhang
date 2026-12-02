@@ -1,8 +1,13 @@
 package com.aline.jier.jier.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -106,6 +111,7 @@ fun SettingsAndVaultScreen(
     initialSubRoute: SettingsSubRoute = SettingsSubRoute.MAIN,
     onBack: () -> Unit,
     onOpenNotificationAccess: () -> Unit,
+    onOpenAppDetails: () -> Unit = {},
     onOpenBatterySettings: () -> Unit,
     onSyncCapture: () -> Unit,
     onToggleNotificationSource: (String, Boolean) -> Unit,
@@ -138,6 +144,10 @@ fun SettingsAndVaultScreen(
     var showResetDialog by remember { mutableStateOf(false) }
     var pendingExportBackupUri by remember { mutableStateOf<Uri?>(null) }
     var pendingImportBackupUri by remember { mutableStateOf<Uri?>(null) }
+    val context = LocalContext.current
+    val postNotifLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
 
     val exportFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) onExportReports(uri)
@@ -319,11 +329,37 @@ fun SettingsAndVaultScreen(
                                 onCheckedChange = { v -> onUpdateSettings { it.copy(autoCaptureEnabled = v) } },
                             )
                         }
+                        if (!uiState.notificationAccessEnabled) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = "若点开后灰色或被系统拒绝（Android 13+ 受限设置）：先点下方「去解除受限」→ 点击应用详情右上角「⋮」→「允许受限设置」，再回来开「通知使用权」。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         Spacer(Modifier.height(12.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (!uiState.notificationAccessEnabled) {
-                                Button(onClick = onOpenNotificationAccess, modifier = Modifier.weight(1f), shape = CircleShape) {
+                                Button(
+                                    onClick = {
+                                        if (Build.VERSION.SDK_INT >= 33 &&
+                                            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                                        ) {
+                                            postNotifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                        }
+                                        onOpenNotificationAccess()
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    shape = CircleShape,
+                                ) {
                                     Text("开启通知权限")
+                                }
+                                OutlinedButton(
+                                    onClick = onOpenAppDetails,
+                                    modifier = Modifier.weight(1f),
+                                    shape = CircleShape,
+                                ) {
+                                    Text("去解除受限")
                                 }
                             } else {
                                 FilledTonalButton(onClick = onSyncCapture, modifier = Modifier.weight(1f), shape = CircleShape) {
@@ -331,11 +367,11 @@ fun SettingsAndVaultScreen(
                                     Spacer(Modifier.size(4.dp))
                                     Text("立即整理")
                                 }
-                            }
-                            OutlinedButton(onClick = onOpenBatterySettings, modifier = Modifier.weight(1f), shape = CircleShape) {
-                                Icon(Icons.Default.BatteryChargingFull, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.size(4.dp))
-                                Text("后台保活")
+                                OutlinedButton(onClick = onOpenBatterySettings, modifier = Modifier.weight(1f), shape = CircleShape) {
+                                    Icon(Icons.Default.BatteryChargingFull, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.size(4.dp))
+                                    Text("后台保活")
+                                }
                             }
                         }
                     }
