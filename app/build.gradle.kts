@@ -46,6 +46,14 @@ android {
         buildConfig = true
     }
 
+    packaging {
+        jniLibs {
+            // Extract libggml-cpu-android_*.so to nativeLibraryDir so ggml_backend_load_all_from_path
+            // can inspect HWCAP scores and load the optimal ARM64 SIMD backend at runtime.
+            useLegacyPackaging = true
+        }
+    }
+
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")

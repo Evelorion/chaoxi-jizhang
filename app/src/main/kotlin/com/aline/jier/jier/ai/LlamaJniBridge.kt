@@ -23,8 +23,16 @@ object LlamaJniBridge {
     fun cpuAbiLabel(): String {
         val abis = safeAbis().joinToString()
         val primary = safeAbis().firstOrNull().orEmpty()
+        val backendSuffix = if (nativeLibAvailable) {
+            runCatching { nativeBackendInfo().trim() }.getOrDefault("")
+                .takeIf { it.isNotBlank() }
+                ?.let { " · $it" }
+                .orEmpty()
+        } else {
+            ""
+        }
         return when {
-            primary.contains("arm64") -> "64 位 ARM ($abis，原生支持)"
+            primary.contains("arm64") -> "64 位 ARM ($abis$backendSuffix)"
             primary.contains("x86_64") -> "64 位 x86 ($abis，模拟器环境)"
             primary.contains("armeabi") -> "32 位 ARM ($abis，不支持本地推理)"
             else -> abis
@@ -46,9 +54,12 @@ object LlamaJniBridge {
 
     external fun nativeDetectGpu(outStats: LongArray): String?
 
+    external fun nativeBackendInfo(): String
+
     external fun nativeLoadModel(
         path: String,
         nThreads: Long,
+        nThreadsBatch: Long,
         ctxSize: Long,
         nGpuLayers: Long,
         progressCallback: Function1<Double, Unit>,

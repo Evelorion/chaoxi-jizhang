@@ -236,24 +236,37 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
     ): ChatAnswerResult? {
         val model = aiEngine.selectedModel(book.settings)
         val today = LocalDate.now()
-        val recentCtx = history.takeLast(2).joinToString(" | ") { "${it.role}:${it.text.take(45)}" }
-        val merchantCatalog = buildMerchantDirectorySummary(book)
+        val preRuleSpec = parseQueryByRules(question)
         val preConcepts = SemanticConceptIndex.matchClusters(question)
-        val conceptCatalogHint = if (preConcepts.isNotEmpty()) {
-            preConcepts.joinToString("；") { c -> "${c.name}(常见商户:${c.aliases.take(6).joinToString("/")})" }
+        val preFuzzy = if (preRuleSpec == null && preConcepts.isEmpty()) {
+            searchFuzzy(question, book, limit = 6)
         } else {
-            ""
+            emptyList()
         }
-        val planSys = buildString {
-            appendLine("你是潮汐记账AI大脑的语义推理规划器。请先思考用户话背后的真实消费意图，再结合账本已有商户做常识联想（例如：「汉堡的店」→麦当劳/肯德基/汉堡王，「咖啡」→星巴克/瑞幸，「茶餐厅」→大家乐/太兴，「打车」→滴滴/Uber），并自动修正错别字（如「粘贴→昨天」）。只输出一行严格 JSON：")
-            appendLine("""{"mode":"query|add|analyze|chat","corrected":"理解后的问句","intent":"find|sum|count|average|compare|top_merchant|top_category|latest|monthly_summary|budget_status|anomalies","days_ago":null,"start":null,"end":null,"merchant":null,"category":null,"channel":null,"keyword":null,"related_terms":[],"reasoning":"一句话关联推理","amount":null,"title":null,"type":"expense"}""")
-            appendLine("说明：今天=$today；days_ago 填0=今天,1=昨天,2=前天,7=近7天,30=本月,-1=上月；无明确时间则为null。related_terms 请填入你联想到的相关商户或同义词数组。")
-            if (merchantCatalog.isNotBlank()) appendLine("用户账本中已有商户：$merchantCatalog")
-            if (conceptCatalogHint.isNotBlank()) append("常识联想参考：$conceptCatalogHint")
+        val preTopicHint = handleSpecialTopicQuestion(question, book)
+
+        // Avoid a redundant blocking Stage-A JSON pass when deterministic parsers / concept index /
+        // fuzzy retrieval already understood the intent cleanly — cuts LLM latency nearly in half!
+        val needsStageAPlanner = preRuleSpec == null &&
+            preConcepts.isEmpty() &&
+            preFuzzy.isEmpty() &&
+            preTopicHint == null
+
+        val plan: AiBrainQueryPlan? = if (needsStageAPlanner) {
+            val recentCtx = history.takeLast(2).joinToString("|") { "${it.role}:${it.text.take(36)}" }
+            val merchantCatalog = buildMerchantDirectorySummary(book, limit = 12)
+            val planSys = buildString {
+                appendLine("你是本地记账AI规划器。修正常见错别字并关联可能商户/分类，仅输出一行严格JSON：")
+                appendLine("""{"mode":"query|add|analyze|chat","corrected":"理解后问句","intent":"find|sum|count|average|compare|top_merchant|top_category|latest|monthly_summary|budget_status|anomalies","days_ago":null,"start":null,"end":null,"merchant":null,"category":null,"channel":null,"keyword":null,"related_terms":[],"reasoning":"简短思路","amount":null,"title":null,"type":"expense"}""")
+                append("今天=$today；days_ago:0今天,1昨天,7近7天,30本月,-1上月。")
+                if (merchantCatalog.isNotBlank()) append("常见商户:$merchantCatalog")
+            }
+            val planPrompt = if (recentCtx.isNotBlank()) "上文($recentCtx)\n输入:$question" else question
+            val rawPlan = aiEngine.generateOnce(model, planSys, planPrompt, maxTokens = 96, temperature = 0.1, noThink = true)
+            rawPlan?.let { parseBrainPlanJson(it, today) }
+        } else {
+            null
         }
-        val planPrompt = if (recentCtx.isNotBlank()) "上文($recentCtx)\n当前输入：$question" else "当前输入：$question"
-        val rawPlan = aiEngine.generateOnce(model, planSys, planPrompt, maxTokens = 160, temperature = 0.15, noThink = true)
-        val plan = rawPlan?.let { parseBrainPlanJson(it, today) }
 
         // Handle AI-extracted quick add draft
         if (plan?.mode == "add" && plan.addAmount != null && plan.addAmount > 0.0) {
@@ -567,14 +580,14 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
             entry.tags.any { it.lowercase().contains(t) }
     }
 
-    private fun buildMerchantDirectorySummary(book: LedgerBook): String {
+    private fun buildMerchantDirectorySummary(book: LedgerBook, limit: Int = 12): String {
         return book.entries
             .sortedByDescending { it.occurredAt }
             .asSequence()
             .map { e -> e.merchant.ifBlank { e.title } to AppCategories.byId(e.categoryId).name }
             .filter { (name, _) -> name.isNotBlank() }
             .distinctBy { it.first }
-            .take(36)
+            .take(limit)
             .joinToString("、") { (name, cat) -> "$name($cat)" }
     }
 
@@ -604,7 +617,11 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         )
     }
 
-    private fun buildLedgerDigest(book: LedgerBook, matchedEntries: List<LedgerEntry> = emptyList()): String {
+    private fun buildLedgerDigest(
+        book: LedgerBook,
+        matchedEntries: List<LedgerEntry> = emptyList(),
+        includeMatchedSection: Boolean = true,
+    ): String {
         val today = LocalDate.now()
         val yesterday = today.minusDays(1)
         val ym = YearMonth.from(today)
@@ -631,11 +648,10 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         val heroBudget = LedgerStatsEngine.overallHeroBudget(book, today)
         val subLoad = LedgerStatsEngine.subscriptionMonthlyLoad(book.subscriptions, book.settings)
         val netWorth = computeNetWorthCny(book)
-        val recentLines = book.entries.sortedByDescending { it.occurredAt }.take(20).joinToString("；") { e ->
+        val recentLimit = if (matchedEntries.isNotEmpty()) 6 else 12
+        val recentLines = book.entries.sortedByDescending { it.occurredAt }.take(recentLimit).joinToString("；") { e ->
             val d = e.occurredLocalDateTime().toLocalDate()
-            val cTags = SemanticConceptIndex.conceptTagsForEntry(e)
-            val tagStr = if (cTags.isNotEmpty()) "·${cTags.first()}" else ""
-            "$d ${entryDisplayName(e)} ${Currencies.of(e.currency).format(e.amount)}(${AppCategories.byId(e.categoryId).name}$tagStr)"
+            "$d ${entryDisplayName(e)} ${Currencies.of(e.currency).format(e.amount)}(${AppCategories.byId(e.categoryId).name})"
         }
 
         return buildString {
@@ -649,7 +665,7 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
             if (subLoad > 0.0) append("月固定订阅${Currencies.cny.format(subLoad)}。")
             if (book.assetAccounts.isNotEmpty()) append("净资产${Currencies.cny.format(netWorth)}。")
             if (recentLines.isNotBlank()) append("最近流水明细：$recentLines。")
-            if (matchedEntries.isNotEmpty()) {
+            if (includeMatchedSection && matchedEntries.isNotEmpty()) {
                 append("重点匹配流水：")
                 matchedEntries.take(8).forEach { e ->
                     val d = e.occurredLocalDateTime().toLocalDate()
@@ -668,10 +684,14 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         extraGroundingFacts: String = "",
     ): String? {
         val model = aiEngine.selectedModel(book.settings)
-        val digest = buildLedgerDigest(book, matchedEntries)
-        val recentTurns = history.takeLast(4).joinToString("\n") {
+        val digest = buildLedgerDigest(
+            book = book,
+            matchedEntries = matchedEntries,
+            includeMatchedSection = extraGroundingFacts.isBlank(),
+        )
+        val recentTurns = history.takeLast(2).joinToString("\n") {
             val who = if (it.role == "user") "用户" else "助手"
-            "$who：${it.text.take(90)}"
+            "$who：${it.text.take(70)}"
         }
         val sys = buildString {
             appendLine("你是「潮汐」本地隐私记账 AI 大脑，既要有智慧和生活常识推理能力，又要严格忠于真实账本数据：")
