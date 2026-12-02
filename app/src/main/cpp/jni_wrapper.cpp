@@ -7,8 +7,10 @@
 #include <mutex>
 #include <ctime>
 #include <cstring>
+#include <dlfcn.h>
 #include <android/log.h>
 #include "llama.cpp/include/llama.h"
+#include "llama.cpp/ggml/include/ggml-backend.h"
 #include <vulkan/vulkan.h>
 
 
@@ -343,24 +345,63 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeDetectGpu(
     return env->NewStringUTF(props.deviceName);
 }
 
+static std::string g_active_backend_desc;
+
+static void ensureGgmlBackendsLoaded() {
+    if (ggml_backend_reg_count() > 0) {
+        return;
+    }
+    Dl_info dl_info{};
+    if (dladdr(reinterpret_cast<const void*>(&ensureGgmlBackendsLoaded), &dl_info) != 0 && dl_info.dli_fname) {
+        std::string so_path(dl_info.dli_fname);
+        size_t slash = so_path.find_last_of('/');
+        if (slash != std::string::npos) {
+            std::string native_dir = so_path.substr(0, slash);
+            LOGI("Loading ggml backends from native dir: %s", native_dir.c_str());
+            ggml_backend_load_all_from_path(native_dir.c_str());
+        }
+    }
+    if (ggml_backend_reg_count() == 0) {
+        ggml_backend_load_all();
+    }
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (cpu_dev) {
+        const char* desc = ggml_backend_dev_description(cpu_dev);
+        g_active_backend_desc = desc ? desc : "";
+        LOGI("Active CPU backend: %s", g_active_backend_desc.c_str());
+    }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeBackendInfo(
+        JNIEnv* env, jobject /* this */) {
+    std::lock_guard<std::mutex> lock(g_jni_mutex);
+    ensureGgmlBackendsLoaded();
+    return env->NewStringUTF(g_active_backend_desc.c_str());
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeLoadModel(
     JNIEnv* env, jobject thiz,
-    jstring path, jlong n_threads, jlong ctx_size, jlong n_gpu_layers,
+    jstring path, jlong n_threads, jlong n_threads_batch, jlong ctx_size, jlong n_gpu_layers,
     jobject progress_callback) {
     
     std::lock_guard<std::mutex> lock(g_jni_mutex);
+    ensureGgmlBackendsLoaded();
     if (g_sampler) { llama_sampler_free(g_sampler); g_sampler = nullptr; }
     if (g_ctx) { llama_free(g_ctx); g_ctx = nullptr; }
     if (g_model) { llama_model_free(g_model); g_model = nullptr; }
     g_vocab = nullptr;
     g_n_past = 0;
     const char* model_path = env->GetStringUTFChars(path, nullptr);
-    LOGI("Loading model: %s", model_path);
+    LOGI("Loading model: %s (decodeThreads=%lld, batchThreads=%lld)",
+         model_path, static_cast<long long>(n_threads), static_cast<long long>(n_threads_batch));
 
-    // Model parameters
+    // Model parameters: keep mmap + extra CPU buffer repacking enabled for ARM SIMD fast paths
     llama_model_params model_params = llama_model_default_params();
     model_params.n_gpu_layers = n_gpu_layers;
+    model_params.use_mmap = true;
+    model_params.use_extra_bufts = true;
     
     // Load model
     g_model = llama_model_load_from_file(model_path, model_params);
@@ -373,14 +414,17 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeLoadModel(
         return;
     }
 
-    // Context parameters with memory optimizations for low-end devices
+    // Context parameters tuned for ARM64 big.LITTLE:
+    // - n_threads targets high-clock Prime/Performance cores for memory-bound decode
+    // - n_threads_batch uses additional cores for compute-bound prompt prefill
     llama_context_params ctx_params = llama_context_default_params();
-    ctx_params.n_ctx = ctx_size;
-    ctx_params.n_threads = n_threads;
-    ctx_params.n_threads_batch = n_threads;
-    
-    // Memory optimization: reduce memory usage by limiting batch processing
-    ctx_params.n_batch = 512;  // Process smaller batches to reduce memory spikes
+    ctx_params.n_ctx = static_cast<uint32_t>(ctx_size);
+    ctx_params.n_threads = static_cast<int32_t>(n_threads);
+    ctx_params.n_threads_batch = static_cast<int32_t>(n_threads_batch > 0 ? n_threads_batch : n_threads);
+    ctx_params.n_batch = 512;
+    ctx_params.n_ubatch = 512;
+    ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+    ctx_params.no_perf = true;
 
     // Create context (using new API)
     g_ctx = llama_init_from_model(g_model, ctx_params);
@@ -457,8 +501,7 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeGenerate(
     g_stop_flag = false;
     
     const int prompt_len = strlen(prompt_str);
-    LOGI("Tokenizing prompt: '%s' (length: %d)", prompt_str, prompt_len);
-    LOGI("Vocab pointer: %p, Model pointer: %p", (void*)g_vocab, (void*)g_model);
+    LOGI("Tokenizing prompt (length: %d bytes)", prompt_len);
 
     // Sanitize the UTF-8 string before tokenizing
     std::string sanitized_prompt = sanitizeUTF8(prompt_str, prompt_len);
@@ -648,6 +691,10 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeGenerate(
                     env->DeleteLocalRef(token_str);
                 }
             }
+        }
+
+        if (i + 1 >= max_tokens || g_stop_flag) {
+            break;
         }
 
         // Prepare next batch

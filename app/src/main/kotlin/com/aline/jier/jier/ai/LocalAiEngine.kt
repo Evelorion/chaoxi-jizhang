@@ -204,7 +204,7 @@ private object NativeInferenceRuntime {
     fun scheduleIdleRelease() {
         idleJob?.cancel()
         idleJob = scope.launch {
-            delay(5 * 60_000L)
+            delay(10 * 60_000L)
             if (!generating.get()) {
                 mutex.withLock {
                     if (!generating.get()) releaseLocked()
@@ -356,9 +356,29 @@ class LocalAiEngine(private val context: Context) {
         )
     }
 
-    private fun threadCount(): Long {
-        val cores = Runtime.getRuntime().availableProcessors()
-        return if (cores <= 4) max(2, cores - 1).toLong() else min(4, cores - 2).toLong()
+    private val cpuThreadProfile: Pair<Long, Long> by lazy { detectCpuThreadProfile() }
+
+    private fun detectCpuThreadProfile(): Pair<Long, Long> {
+        val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+        val freqs = runCatching {
+            (0 until cores).mapNotNull { idx ->
+                val f = File("/sys/devices/system/cpu/cpu$idx/cpufreq/cpuinfo_max_freq")
+                if (f.canRead()) f.readText().trim().toLongOrNull() else null
+            }
+        }.getOrDefault(emptyList())
+
+        if (freqs.size >= 4) {
+            val topFreq = freqs.maxOrNull() ?: 0L
+            // Performance + Prime cores (ignore efficiency cores <70% of peak clock so decode barriers never stall)
+            val perfCores = freqs.count { it >= (topFreq * 70L) / 100L }
+            val decodeThreads = perfCores.coerceIn(2, 4).toLong()
+            val batchThreads = max(perfCores, cores - 2).coerceIn(4, 6).toLong()
+            return decodeThreads to batchThreads
+        }
+
+        val decodeThreads = if (cores <= 4) max(2, cores - 1).toLong() else min(4, cores - 2).toLong()
+        val batchThreads = if (cores <= 4) max(2, cores).toLong() else min(6, max(4, cores - 2)).toLong()
+        return decodeThreads to batchThreads
     }
 
     suspend fun generateOnce(
@@ -411,9 +431,11 @@ class LocalAiEngine(private val context: Context) {
                         runCatching { LlamaJniBridge.nativeFreeModel() }
                         NativeInferenceRuntime.loadedModelPath = null
                     }
+                    val (decodeThreads, batchThreads) = cpuThreadProfile
                     LlamaJniBridge.nativeLoadModel(
                         path = path,
-                        nThreads = threadCount(),
+                        nThreads = decodeThreads,
+                        nThreadsBatch = batchThreads,
                         ctxSize = 2048L,
                         nGpuLayers = 0L,
                         progressCallback = {},
@@ -543,11 +565,15 @@ class LocalAiEngine(private val context: Context) {
             }
         }
 
+        private val thinkBlockRegex = Regex("""<think>[\s\S]*?</think>""")
+        private val strayCloseThinkRegex = Regex("""^[\s\S]*?</think>""")
+        private val unclosedThinkRegex = Regex("""<think>[\s\S]*$""")
+
         fun cleanVisibleOutput(raw: String): String {
             return raw
-                .replace(Regex("""<think>[\s\S]*?</think>"""), "")
-                .replace(Regex("""^[\s\S]*?</think>"""), "")
-                .replace(Regex("""<think>[\s\S]*$"""), "")
+                .replace(thinkBlockRegex, "")
+                .replace(strayCloseThinkRegex, "")
+                .replace(unclosedThinkRegex, "")
                 .replace("<|im_end|>", "")
                 .replace("<|im_start|>", "")
                 .replace("<|endoftext|>", "")
