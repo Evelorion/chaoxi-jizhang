@@ -8,9 +8,8 @@ local.properties
 build/
 app/build/
 key.properties
-ChaoxiRelease/key.properties
-ChaoxiRelease/*.apk
+ChaoxiRelease/
 记账APP密钥/
 *.jks
-!debug.keystore
+*.keystore
 .DS_Store

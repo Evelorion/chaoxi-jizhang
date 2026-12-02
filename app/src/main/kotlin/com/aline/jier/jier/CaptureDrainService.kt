@@ -141,7 +141,7 @@ class CaptureDrainService : Service() {
             Notification.Builder(this)
         }
         return builder
-            .setContentTitle("潮汐本地 AI 大脑正在整理账单")
+            .setContentTitle("知账本地 AI 大脑正在整理账单")
             .setContentText(
                 if (pending > 0) "正在语义理解与归类，还有 $pending 条通知" else "即将完成整理",
             )

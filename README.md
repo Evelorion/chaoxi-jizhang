@@ -1,4 +1,8 @@
-# 潮汐账本 (Chaoxi Jizhang) · v3.5 Kotlin 原生重构版
+<p align="center">
+  <img src="branding/zhizhang_icon_master.png" width="96" alt="知账图标" />
+</p>
+
+# 知账 (ZhiZhang · 原潮汐账本) · v3.5 Kotlin 原生版
 
 > 一款隐私优先的 Android 本地 AI 智能个人记账应用，全面基于 **纯 Kotlin + Jetpack Compose（Material 3 Expressive）+ 本地 llama.cpp JNI 引擎**构建，完整覆盖自动通知抓取、跨通知电商/支付关联联想、自定义分类、自动联网实时汇率、多维洞察与消费地图，所有账本数据均采用 **PBKDF2-SHA256 + AES-256-GCM** 本地加密存储，不上传任何云端服务器。
 
