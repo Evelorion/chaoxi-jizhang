@@ -6,13 +6,14 @@ export interface DailyPoint {
   amt: number;
 }
 
-const ARTISTIC_PALETTE = [
-  "#6366f1",
-  "#ec4899",
-  "#f59e0b",
-  "#10b981",
-  "#06b6d4",
-  "#a855f7",
+// Editorial muted Scandinavian/Fintech palette — harmonious & easy on the eyes
+const HARMONIOUS_PALETTE = [
+  "#146c63", // Deep Seafoam Teal
+  "#3b6fb6", // Muted Cobalt
+  "#d97757", // Warm Terracotta
+  "#c9933b", // Ochre Amber
+  "#6e63b8", // Soft Iris
+  "#2e8b6e", // Sage Leaf
 ];
 
 export const SpendAreaChart: React.FC<{ data: DailyPoint[]; masked: boolean }> = ({ data, masked }) => {
@@ -27,8 +28,8 @@ export const SpendAreaChart: React.FC<{ data: DailyPoint[]; masked: boolean }> =
 
   const w = 520;
   const h = 190;
-  const padX = 26;
-  const padY = 22;
+  const padX = 28;
+  const padY = 24;
   const maxVal = Math.max(...data.map((d) => d.amt), 1);
   const avgVal = data.reduce((s, d) => s + d.amt, 0) / data.length;
 
@@ -56,9 +57,9 @@ export const SpendAreaChart: React.FC<{ data: DailyPoint[]; masked: boolean }> =
   return (
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 8 }}>
-        <div className="num" style={{ fontSize: 21, fontWeight: 800 }}>
-          {active ? formatMoney(active.amt, "CNY", masked) : "-"}
-          <span style={{ fontSize: 12, fontWeight: 600, color: "var(--rose)", marginLeft: 8 }}>
+        <div className={`num privacy-blur ${masked ? "is-masked" : ""}`} style={{ fontSize: 21, fontWeight: 800 }}>
+          {active ? formatMoney(active.amt, "CNY", false) : "-"}
+          <span style={{ fontSize: 12, fontWeight: 600, color: "var(--primary)", marginLeft: 8 }}>
             {active ? `${active.day} 日支出` : ""}
           </span>
         </div>
@@ -67,19 +68,9 @@ export const SpendAreaChart: React.FC<{ data: DailyPoint[]; masked: boolean }> =
 
       <svg viewBox={`0 0 ${w} ${h}`} style={{ width: "100%", height: 178, overflow: "visible" }}>
         <defs>
-          <linearGradient id="prismAreaGrad" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stopColor="#6366f1" stopOpacity="0.35" />
-            <stop offset="50%" stopColor="#ec4899" stopOpacity="0.22" />
-            <stop offset="100%" stopColor="#f59e0b" stopOpacity="0.06" />
-          </linearGradient>
-          <linearGradient id="prismLineGrad" x1="0" y1="0" x2="1" y2="0">
-            <stop offset="0%" stopColor="#6366f1" />
-            <stop offset="50%" stopColor="#ec4899" />
-            <stop offset="100%" stopColor="#f59e0b" />
-          </linearGradient>
-          <linearGradient id="prismBarGrad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#ec4899" stopOpacity="0.65" />
-            <stop offset="100%" stopColor="#6366f1" stopOpacity="0.16" />
+          <linearGradient id="calmAreaGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="var(--primary)" stopOpacity="0.24" />
+            <stop offset="100%" stopColor="var(--primary)" stopOpacity="0.01" />
           </linearGradient>
         </defs>
 
@@ -89,20 +80,34 @@ export const SpendAreaChart: React.FC<{ data: DailyPoint[]; masked: boolean }> =
           x2={w - padX}
           y2={avgY}
           stroke="var(--border-strong)"
-          strokeDasharray="5 5"
+          strokeDasharray="4 4"
           strokeWidth="1.2"
         />
 
-        <path d={areaPath} fill="url(#prismAreaGrad)" />
+        {active && (
+          <line
+            x1={active.x}
+            y1={padY - 8}
+            x2={active.x}
+            y2={h - padY}
+            stroke="var(--primary)"
+            strokeOpacity="0.28"
+            strokeDasharray="3 3"
+            strokeWidth="1.5"
+            style={{ transition: "all 0.2s cubic-bezier(0.22, 1, 0.36, 1)" }}
+          />
+        )}
+
+        <path d={areaPath} fill="url(#calmAreaGrad)" />
         {pts.length > 1 && (
           <path
             d={linePath}
             fill="none"
-            stroke="url(#prismLineGrad)"
-            strokeWidth="3.5"
+            stroke="var(--primary)"
+            strokeWidth="3"
             strokeLinecap="round"
-            strokeDasharray="1400"
-            style={{ animation: "svgPathReveal 1.1s cubic-bezier(0.22, 1, 0.36, 1) forwards" }}
+            strokeDasharray="1200"
+            style={{ animation: "svgPathDraw 1s cubic-bezier(0.22, 1, 0.36, 1) forwards" }}
           />
         )}
 
@@ -115,16 +120,16 @@ export const SpendAreaChart: React.FC<{ data: DailyPoint[]; masked: boolean }> =
               onMouseEnter={() => setHoverIdx(idx)}
               onMouseLeave={() => setHoverIdx(null)}
             >
-              <rect x={p.x - 18} y={0} width={36} height={h} fill="transparent" />
+              <rect x={p.x - 20} y={0} width={40} height={h} fill="transparent" />
               {pts.length <= 4 && (
                 <rect
-                  x={p.x - 12}
+                  x={p.x - 11}
                   y={p.y}
-                  width={24}
+                  width={22}
                   height={Math.max(5, h - padY - p.y)}
-                  rx={8}
-                  fill="url(#prismBarGrad)"
-                  opacity={isActive ? 0.95 : 0.45}
+                  rx={6}
+                  fill="var(--primary)"
+                  opacity={isActive ? 0.2 : 0.08}
                   style={{ transition: "opacity 0.2s ease" }}
                 />
               )}
@@ -132,20 +137,20 @@ export const SpendAreaChart: React.FC<{ data: DailyPoint[]; masked: boolean }> =
                 <circle
                   cx={p.x}
                   cy={p.y}
-                  r={11}
-                  fill="#ec4899"
+                  r={10}
+                  fill="var(--primary)"
                   opacity="0.22"
-                  style={{ transformOrigin: `${p.x}px ${p.y}px`, animation: "pulseRing 2s infinite" }}
+                  style={{ transformOrigin: `${p.x}px ${p.y}px`, animation: "beaconPulse 2.2s infinite" }}
                 />
               )}
               <circle
                 cx={p.x}
                 cy={p.y}
-                r={isActive ? 6 : 4}
-                fill="var(--surface-solid)"
-                stroke={isActive ? "#ec4899" : "#6366f1"}
+                r={isActive ? 5.5 : 3.8}
+                fill="var(--surface)"
+                stroke="var(--primary)"
                 strokeWidth={isActive ? 3 : 2.2}
-                style={{ transition: "all 0.2s ease" }}
+                style={{ transition: "all 0.22s cubic-bezier(0.34, 1.56, 0.64, 1)" }}
               />
               <text
                 x={p.x}
@@ -179,46 +184,60 @@ export const CategoryDonut: React.FC<{
   masked: boolean;
 }> = ({ slices, total, masked }) => {
   const [hoverId, setHoverId] = useState<string | null>(null);
-  const r = 56;
-  const cx = 76;
-  const cy = 76;
+  const r = 54;
+  const cx = 80;
+  const cy = 80;
   const circ = 2 * Math.PI * r;
 
-  let accOffset = 0;
-  const coloredSlices = slices.map((s, idx) => ({
-    ...s,
-    artColor: ARTISTIC_PALETTE[idx % ARTISTIC_PALETTE.length] || s.color,
-  }));
+  let accFrac = 0;
+  const coloredSlices = slices.slice(0, 6).map((s, idx) => {
+    const frac = total > 0 ? s.value / total : 0;
+    const midAngle = (accFrac + frac / 2) * 2 * Math.PI - Math.PI / 2;
+    const startFrac = accFrac;
+    accFrac += frac;
+    return {
+      ...s,
+      frac,
+      startFrac,
+      midAngle,
+      tone: HARMONIOUS_PALETTE[idx % HARMONIOUS_PALETTE.length] || s.color,
+    };
+  });
   const activeSlice = coloredSlices.find((s) => s.id === hoverId) || coloredSlices[0];
 
   return (
-    <div style={{ display: "grid", gridTemplateColumns: "158px minmax(0, 1fr)", gap: 16, alignItems: "center" }}>
-      <svg viewBox="0 0 152 152" style={{ width: 152, height: 152 }}>
-        <circle cx={cx} cy={cy} r={r} fill="none" stroke="var(--bg-subtle)" strokeWidth="18" />
+    <div style={{ display: "grid", gridTemplateColumns: "164px minmax(0, 1fr)", gap: 16, alignItems: "center" }}>
+      <svg viewBox="0 0 160 160" style={{ width: 160, height: 160, overflow: "visible" }}>
+        <circle cx={cx} cy={cy} r={r} fill="none" stroke="var(--bg-subtle)" strokeWidth="17" />
         {total > 0 &&
-          coloredSlices.slice(0, 6).map((s) => {
-            const frac = s.value / total;
-            const dash = Math.max(0, frac * circ - 3);
-            const dashOffset = -accOffset;
-            accOffset += frac * circ;
+          coloredSlices.map((s) => {
+            const dash = Math.max(0, s.frac * circ - 2.5);
+            const dashOffset = -(s.startFrac * circ);
             const isHover = hoverId === s.id;
+            // Playful slice pop-out along its angular bisector on hover!
+            const popDx = isHover ? Math.cos(s.midAngle) * 5.5 : 0;
+            const popDy = isHover ? Math.sin(s.midAngle) * 5.5 : 0;
             return (
-              <circle
+              <g
                 key={s.id}
-                cx={cx}
-                cy={cy}
-                r={r}
-                fill="none"
-                stroke={s.artColor}
-                strokeWidth={isHover ? 22 : 17}
-                strokeLinecap="round"
-                strokeDasharray={`${dash} ${circ}`}
-                strokeDashoffset={dashOffset}
-                transform={`rotate(-90 ${cx} ${cy})`}
-                style={{ cursor: "pointer", transition: "stroke-width 0.2s cubic-bezier(0.22, 1, 0.36, 1)" }}
+                transform={`translate(${popDx}, ${popDy})`}
+                style={{ cursor: "pointer", transition: "transform 0.28s cubic-bezier(0.34, 1.56, 0.64, 1)" }}
                 onMouseEnter={() => setHoverId(s.id)}
                 onMouseLeave={() => setHoverId(null)}
-              />
+              >
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={r}
+                  fill="none"
+                  stroke={s.tone}
+                  strokeWidth={isHover ? 20 : 16}
+                  strokeDasharray={`${dash} ${circ}`}
+                  strokeDashoffset={dashOffset}
+                  transform={`rotate(-90 ${cx} ${cy})`}
+                  style={{ transition: "stroke-width 0.24s cubic-bezier(0.34, 1.56, 0.64, 1)" }}
+                />
+              </g>
             );
           })}
         <text x={cx} y={cy - 5} textAnchor="middle" fontSize="11.5" fill="var(--muted)" fontWeight="600">
@@ -226,14 +245,14 @@ export const CategoryDonut: React.FC<{
         </text>
         <text x={cx} y={cy + 16} textAnchor="middle" fontSize="15" fill="var(--text)" fontWeight="800" className="num">
           {activeSlice && total > 0
-            ? `${Math.round((activeSlice.value / total) * 100)}%`
+            ? `${Math.round(activeSlice.frac * 100)}%`
             : formatMoney(total, "CNY", masked)}
         </text>
       </svg>
 
-      <div style={{ display: "flex", flexDirection: "column", gap: 8, minWidth: 0 }}>
+      <div style={{ display: "flex", flexDirection: "column", gap: 7, minWidth: 0 }}>
         {coloredSlices.slice(0, 5).map((s) => {
-          const pct = total > 0 ? Math.round((s.value / total) * 100) : 0;
+          const pct = total > 0 ? Math.round(s.frac * 100) : 0;
           const isHover = hoverId === s.id;
           return (
             <div
@@ -250,22 +269,54 @@ export const CategoryDonut: React.FC<{
                 padding: "5px 8px",
                 borderRadius: 10,
                 background: isHover ? "var(--surface-hover)" : "transparent",
-                transform: isHover ? "translateX(3px)" : "none",
-                transition: "all 0.18s ease",
+                transform: isHover ? "translateX(4px)" : "none",
+                transition: "all 0.22s cubic-bezier(0.34, 1.56, 0.64, 1)",
               }}
             >
               <span style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                <span style={{ width: 10, height: 10, borderRadius: 99, background: s.artColor, boxShadow: `0 0 8px ${s.artColor}66`, flexShrink: 0 }} />
+                <span style={{ width: 9, height: 9, borderRadius: 99, background: s.tone, flexShrink: 0 }} />
                 <span>{s.emoji}</span>
                 <span>{s.label}</span>
               </span>
-              <span className="num" style={{ fontWeight: 700, whiteSpace: "nowrap" }}>
-                {formatMoney(s.value, "CNY", masked)} <span style={{ color: s.artColor, fontWeight: 700 }}>({pct}%)</span>
+              <span className={`num privacy-blur ${masked ? "is-masked" : ""}`} style={{ fontWeight: 700, whiteSpace: "nowrap" }}>
+                {formatMoney(s.value, "CNY", false)} <span style={{ color: "var(--muted)", fontWeight: 500 }}>({pct}%)</span>
               </span>
             </div>
           );
         })}
         {slices.length === 0 && <div style={{ color: "var(--muted)", fontSize: 13 }}>本月暂无支出分类</div>}
+      </div>
+    </div>
+  );
+};
+
+export const BudgetWaveTank: React.FC<{
+  pct: number;
+  spentText: string;
+  limitText: string;
+  masked: boolean;
+}> = ({ pct, spentText, limitText, masked }) => {
+  const clamped = Math.max(6, Math.min(100, pct));
+  const waveColor = pct > 85 ? "var(--warn)" : "var(--primary)";
+  return (
+    <div className="wave-tank">
+      <div className="wave-fill-wrap" style={{ height: `${clamped}%`, background: `color-mix(in srgb, ${waveColor} 14%, transparent)` }}>
+        <svg viewBox="0 0 240 20" preserveAspectRatio="none" className="wave-svg">
+          <path
+            d="M0 10 Q 30 0, 60 10 T 120 10 T 180 10 T 240 10 L 240 20 L 0 20 Z"
+            fill={waveColor}
+            fillOpacity="0.22"
+          />
+        </svg>
+      </div>
+      <div style={{ position: "relative", zIndex: 1 }}>
+        <div style={{ fontSize: 12, color: "var(--muted)", fontWeight: 600 }}>预算液位进度</div>
+        <div className={`num privacy-blur ${masked ? "is-masked" : ""}`} style={{ fontSize: 16, fontWeight: 800, marginTop: 4 }}>
+          {spentText} <span style={{ fontSize: 12, fontWeight: 500, color: "var(--muted)" }}>/ {limitText}</span>
+        </div>
+      </div>
+      <div className="num" style={{ position: "relative", zIndex: 1, fontSize: 28, fontWeight: 800, color: waveColor }}>
+        {pct}%
       </div>
     </div>
   );

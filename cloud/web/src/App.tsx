@@ -52,7 +52,7 @@ import { buildEncryptedBackupEnvelope } from "./lib/vaultCipher";
 import { categoryLabel, t, type WebLang } from "./lib/i18n";
 import { UnlockView } from "./components/UnlockView";
 import { EntryModal } from "./components/EntryModal";
-import { CategoryDonut, SpendAreaChart } from "./components/Charts";
+import { CategoryDonut, SpendAreaChart, BudgetWaveTank } from "./components/Charts";
 
 type TabKey = "overview" | "entries" | "plan" | "insights" | "sync";
 
@@ -347,6 +347,12 @@ export const App: React.FC = () => {
   const animIncome = useCountUp(stats.income);
   const animNet = useCountUp(stats.net);
   const animWorth = useCountUp(stats.netAssets);
+  const [heroTilt, setHeroTilt] = useState<{ rx: number; ry: number; mx: string; my: string }>({
+    rx: 0,
+    ry: 0,
+    mx: "75%",
+    my: "20%",
+  });
 
   if (!book) {
     return (
@@ -384,13 +390,7 @@ export const App: React.FC = () => {
   const savingsRate = stats.income > 0 ? Math.max(0, Math.round(((stats.income - stats.expense) / stats.income) * 100)) : 0;
 
   return (
-    <>
-      <div className="ambient-backdrop">
-        <div className="ambient-blob blob-1" />
-        <div className="ambient-blob blob-2" />
-        <div className="ambient-blob blob-3" />
-      </div>
-      <div className="app-shell">
+    <div className="app-shell">
       <aside className="sidebar">
         <div className="brand-card">
           <img src="/zhizhang.svg" alt="知账" />
@@ -498,90 +498,102 @@ export const App: React.FC = () => {
           {tab === "overview" && (
             <>
               <div className="bento-hero-grid">
-                <section className="aurora-hero anim-rise">
-                  <div className="hero-orb orb-a" />
-                  <div className="hero-orb orb-b" />
-                  <div className="hero-orb orb-c" />
-                  <div className="aurora-grid-pattern" />
+                <section
+                  className="metal-hero anim-rise"
+                  onMouseMove={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const px = (e.clientX - rect.left) / rect.width;
+                    const py = (e.clientY - rect.top) / rect.height;
+                    setHeroTilt({
+                      rx: (0.5 - py) * 6,
+                      ry: (px - 0.5) * 7,
+                      mx: `${Math.round(px * 100)}%`,
+                      my: `${Math.round(py * 100)}%`,
+                    });
+                  }}
+                  onMouseLeave={() => setHeroTilt({ rx: 0, ry: 0, mx: "75%", my: "20%" })}
+                  style={{
+                    transform: `rotateX(${heroTilt.rx}deg) rotateY(${heroTilt.ry}deg)`,
+                    ["--mx" as string]: heroTilt.mx,
+                    ["--my" as string]: heroTilt.my,
+                  }}
+                >
+                  <div className="metal-hero-sheen" />
+                  <div className="metal-hero-grain" />
                   <div style={{ position: "relative", display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
                     <div>
                       <div className="hero-kicker">
                         <ShieldCheck size={14} color="#5eead4" />
                         <span>{selectedMonth} · {t(lang, "本月综合支出 (CNY 折算)", "Monthly Outflow", "今月の支出合計")}</span>
                       </div>
-                      <div className="hero-amount num">{formatMoney(animExpense, "CNY", masked)}</div>
+                      <div className={`hero-amount num privacy-blur ${masked ? "is-masked" : ""}`}>
+                        {formatMoney(animExpense, "CNY", false)}
+                      </div>
                       <div className="hero-subline">
                         {monthEntries.length} {t(lang, "笔多币种流水已本地解密", "decrypted entries", "件を復号表示中")}
                       </div>
                     </div>
-                    <span className="badge" style={{ background: "rgba(255,255,255,0.16)", color: "#fff", border: "1px solid rgba(255,255,255,0.24)" }}>
+                    <span className="badge" style={{ background: "rgba(255,255,255,0.12)", color: "#fff", border: "1px solid rgba(255,255,255,0.18)" }}>
                       {conn ? `E2EE · v${cloudVersion ?? 1}` : "Offline Backup"}
                     </span>
                   </div>
 
                   <div className="hero-kpis">
-                    <div className="hero-kpi kpi-income">
+                    <div className="hero-kpi">
                       <div className="hero-kpi-label" style={{ display: "flex", alignItems: "center", gap: 4 }}>
                         <ArrowDownRight size={13} color="#6ee7b7" />
                         {t(lang, "本月收入", "Income", "収入")}
                       </div>
-                      <div className="hero-kpi-val num">{formatMoney(animIncome, "CNY", masked)}</div>
+                      <div className={`hero-kpi-val num privacy-blur ${masked ? "is-masked" : ""}`}>
+                        {formatMoney(animIncome, "CNY", false)}
+                      </div>
                     </div>
-                    <div className="hero-kpi kpi-net">
+                    <div className="hero-kpi">
                       <div className="hero-kpi-label" style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                        <ArrowUpRight size={13} color="#7dd3fc" />
+                        <ArrowUpRight size={13} color="#5eead4" />
                         {t(lang, "月度净结余", "Net Cashflow", "純残高")}
                       </div>
-                      <div className="hero-kpi-val num">{formatMoney(animNet, "CNY", masked)}</div>
+                      <div className={`hero-kpi-val num privacy-blur ${masked ? "is-masked" : ""}`}>
+                        {formatMoney(animNet, "CNY", false)}
+                      </div>
                     </div>
-                    <div className="hero-kpi kpi-worth">
+                    <div className="hero-kpi">
                       <div className="hero-kpi-label" style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                        <Wallet size={13} color="#fde68a" />
+                        <Wallet size={13} color="#fbbf24" />
                         {t(lang, "账户净资产", "Net Worth", "純資産")}
                       </div>
-                      <div className="hero-kpi-val num">{formatMoney(animWorth, "CNY", masked)}</div>
+                      <div className={`hero-kpi-val num privacy-blur ${masked ? "is-masked" : ""}`}>
+                        {formatMoney(animWorth, "CNY", false)}
+                      </div>
                     </div>
                   </div>
                 </section>
 
-                <section className="card card-accent-top anim-rise" style={{ animationDelay: "70ms", display: "flex", flexDirection: "column", justifyContent: "space-between" }}>
-                  <div>
-                    <div className="card-head">
-                      <h3 className="card-title">{t(lang, "预算与储蓄健康度", "Budget & Savings", "予算・貯蓄ヘルス")}</h3>
-                      <span className={`badge ${budgetPct > 85 ? "badge-warn" : "badge-ok"}`}>
-                        {stats.overallLimit > 0 ? `${budgetPct}%` : "未设限"}
-                      </span>
-                    </div>
-
-                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, marginBottom: 6 }}>
-                      <span style={{ color: "var(--muted)" }}>{t(lang, "本月总预算进度", "Monthly Budget", "月間予算進捗")}</span>
-                      <strong className="num">
-                        {stats.overallLimit > 0
-                          ? `${formatMoney(stats.expense, "CNY", masked)} / ${formatMoney(stats.overallLimit, "CNY", masked)}`
-                          : t(lang, "未设置", "Not set", "未設定")}
-                      </strong>
-                    </div>
-                    <div className="progress-track" style={{ height: 9, marginBottom: 16 }}>
-                      <div
-                        className="progress-fill"
-                        style={{
-                          width: `${budgetPct}%`,
-                          background: budgetPct > 85 ? "linear-gradient(90deg, #f59e0b, #f43f5e)" : "linear-gradient(90deg, #6366f1, #ec4899, #10b981)",
-                        }}
-                      />
-                    </div>
+                <section className="card anim-rise" style={{ animationDelay: "70ms", display: "flex", flexDirection: "column", justifyContent: "space-between", gap: 12 }}>
+                  <div className="card-head" style={{ marginBottom: 4 }}>
+                    <h3 className="card-title">{t(lang, "预算与储蓄健康度", "Budget & Savings", "予算・貯蓄ヘルス")}</h3>
+                    <span className={`badge ${budgetPct > 85 ? "badge-warn" : "badge-ok"}`}>
+                      {stats.overallLimit > 0 ? `${budgetPct}%` : "未设限"}
+                    </span>
                   </div>
 
+                  <BudgetWaveTank
+                    pct={budgetPct}
+                    spentText={formatMoney(stats.expense, "CNY", false)}
+                    limitText={stats.overallLimit > 0 ? formatMoney(stats.overallLimit, "CNY", false) : "未设置"}
+                    masked={masked}
+                  />
+
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-                    <div style={{ padding: 14, borderRadius: 15, background: "linear-gradient(135deg, rgba(16,185,129,0.12), rgba(6,182,212,0.08))", border: "1px solid rgba(16,185,129,0.22)" }}>
+                    <div style={{ padding: 12, borderRadius: 14, background: "var(--surface-2)", border: "1px solid var(--border)" }}>
                       <div style={{ fontSize: 11.5, color: "var(--muted)", fontWeight: 600 }}>月储蓄率</div>
-                      <div className="num" style={{ fontSize: 23, fontWeight: 800, color: "var(--income)", marginTop: 4 }}>
+                      <div className="num" style={{ fontSize: 21, fontWeight: 800, color: "var(--income)", marginTop: 3 }}>
                         {savingsRate}%
                       </div>
                     </div>
-                    <div style={{ padding: 14, borderRadius: 15, background: "linear-gradient(135deg, rgba(168,85,247,0.12), rgba(244,63,94,0.08))", border: "1px solid rgba(168,85,247,0.22)" }}>
+                    <div style={{ padding: 12, borderRadius: 14, background: "var(--surface-2)", border: "1px solid var(--border)" }}>
                       <div style={{ fontSize: 11.5, color: "var(--muted)", fontWeight: 600 }}>订阅目标数</div>
-                      <div className="num" style={{ fontSize: 23, fontWeight: 800, color: "var(--violet)", marginTop: 4 }}>
+                      <div className="num" style={{ fontSize: 21, fontWeight: 800, marginTop: 3 }}>
                         {book.subscriptions.length + book.goals.length}
                       </div>
                     </div>
@@ -590,7 +602,7 @@ export const App: React.FC = () => {
               </div>
 
               <div className="grid-2" style={{ marginBottom: 18 }}>
-                <section className="card card-accent-top anim-rise" style={{ animationDelay: "130ms" }}>
+                <section className="card anim-rise" style={{ animationDelay: "120ms" }}>
                   <div className="card-head">
                     <h3 className="card-title">{t(lang, "支出曲线趋势", "Spend Curve", "支出推移")}</h3>
                     <span className="badge badge-primary">{selectedMonth}</span>
@@ -598,7 +610,7 @@ export const App: React.FC = () => {
                   <SpendAreaChart data={stats.dailySeries} masked={masked} />
                 </section>
 
-                <section className="card card-accent-top anim-rise" style={{ animationDelay: "190ms" }}>
+                <section className="card anim-rise" style={{ animationDelay: "180ms" }}>
                   <div className="card-head">
                     <h3 className="card-title">{t(lang, "分类占比结构", "Category Share", "カテゴリ内訳")}</h3>
                     <span className="badge badge-primary">{stats.catTotals.length} 类</span>
@@ -617,7 +629,7 @@ export const App: React.FC = () => {
                 </section>
               </div>
 
-              <section className="card anim-rise" style={{ animationDelay: "240ms" }}>
+              <section className="card anim-rise" style={{ animationDelay: "230ms" }}>
                 <div className="card-head">
                   <h3 className="card-title">{t(lang, "最近消费动态", "Recent Activity", "最近の取引")}</h3>
                   <button className="btn btn-soft" onClick={() => setTab("entries")}>
@@ -629,7 +641,7 @@ export const App: React.FC = () => {
                     const cat = categoryById(e.categoryId, book.settings);
                     const cnyVal = entryAmountInCny(e, book.settings);
                     return (
-                      <div key={e.id} className="ledger-row" style={{ animationDelay: `${260 + idx * 45}ms` }} onClick={() => setEditingEntry(e)}>
+                      <div key={e.id} className="ledger-row" style={{ animationDelay: `${250 + idx * 45}ms` }} onClick={() => setEditingEntry(e)}>
                         <div className="ledger-left">
                           <div className="cat-icon" style={{ background: `${cat.color}1a`, border: `1px solid ${cat.color}33` }}>
                             {cat.emoji}
@@ -1116,7 +1128,6 @@ export const App: React.FC = () => {
           </div>
         </main>
       </div>
-      </div>
 
       <nav className="mobile-nav">
         {navItems.map((n) => (
@@ -1139,6 +1150,6 @@ export const App: React.FC = () => {
       )}
 
       {toast && <div className={`toast ${toast.err ? "error" : ""}`}>{toast.msg}</div>}
-    </>
+    </div>
   );
 };

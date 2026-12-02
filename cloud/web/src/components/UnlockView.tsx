@@ -173,9 +173,6 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
   return (
     <div className="unlock-shell">
       <section className="unlock-showcase">
-        <div className="hero-orb orb-a" />
-        <div className="hero-orb orb-b" />
-        <div className="hero-orb orb-c" />
         <div className="aurora-grid-pattern" />
         <div style={{ position: "relative", display: "flex", alignItems: "center", gap: 12 }}>
           <img src="/zhizhang.svg" alt="知账" style={{ width: 42, height: 42, borderRadius: 12 }} />
