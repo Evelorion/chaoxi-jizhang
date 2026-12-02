@@ -176,6 +176,7 @@ private fun ChaoxiRootApp(
                                     initialSubRoute = currentOverlay.sub,
                                     onBack = { overlay = null },
                                     onOpenNotificationAccess = viewModel.autoCapture::openNotificationAccessSettings,
+                                    onOpenAppDetails = viewModel.autoCapture::openAppDetailsSettings,
                                     onOpenBatterySettings = viewModel.autoCapture::openBatteryOptimizationSettings,
                                     onSyncCapture = { viewModel.syncAutoCaptureNow(silent = false) },
                                     onToggleNotificationSource = viewModel::toggleNotificationSource,
