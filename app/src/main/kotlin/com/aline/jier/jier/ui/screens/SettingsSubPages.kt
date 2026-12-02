@@ -792,7 +792,7 @@ fun AppearanceSettingsPage(
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(value = nameInput, onValueChange = { nameInput = it }, singleLine = true, modifier = Modifier.weight(1f))
-                    Button(onClick = { onUpdateSettings { it.copy(userName = nameInput.ifBlank { "潮汐用户" }) } }) { Text("保存") }
+                    Button(onClick = { onUpdateSettings { it.copy(userName = nameInput.ifBlank { "知账用户" }) } }) { Text("保存") }
                 }
             }
         }

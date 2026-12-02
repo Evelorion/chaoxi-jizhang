@@ -103,7 +103,7 @@ fun VaultAuthScreen(
 
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    text = if (isSetup) "创建潮汐加密账本" else "潮汐账本已锁定",
+                    text = if (isSetup) "创建知账加密账本" else "知账已锁定",
                     style = MaterialTheme.typography.headlineMedium,
                     fontWeight = FontWeight.Bold,
                     textAlign = TextAlign.Center,

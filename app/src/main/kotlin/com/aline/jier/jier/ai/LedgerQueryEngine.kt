@@ -731,7 +731,7 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
             val monthCount = monthEntries.size
             val budget = LedgerStatsEngine.overallHeroBudget(book, today)
             val reply = buildString {
-                append("你好！我是潮汐本地记账助手，所有账本数据仅保存在你的手机本地。")
+                append("你好！我是知账本地记账助手，所有账本数据仅保存在你的手机本地。")
                 if (monthCount > 0) {
                     append("\n截至今天，本月已记录 $monthCount 笔流水，累计支出 ${Currencies.cny.format(monthExp)}。")
                     budget?.let {

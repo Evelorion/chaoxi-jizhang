@@ -352,7 +352,7 @@ data class VaultSettings(
     val localAiModelId: String = "qwen35-2b-q4",
     val autoAiCaptureEnabled: Boolean = true,
     // v3.0 UI & PennyWise-inspired personalization
-    val userName: String = "潮汐用户",
+    val userName: String = "知账用户",
     val themeMode: ThemeModeOption = ThemeModeOption.system,
     val themePalette: ThemePaletteOption = ThemePaletteOption.tidal,
     val useDynamicColor: Boolean = true,

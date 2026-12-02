@@ -16,7 +16,7 @@
         android:name=".ChaoxiApplication"
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
-        android:label="潮汐账本"
+        android:label="知账"
         android:supportsRtl="true"
         android:theme="@style/Theme.Chaoxi">
 
@@ -41,7 +41,7 @@
         <service
             android:name=".LedgerNotificationListenerService"
             android:exported="true"
-            android:label="潮汐账本自动记账"
+            android:label="知账自动记账"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />

@@ -276,7 +276,7 @@ class ChaoxiV3EngineTest {
         val engine = LedgerQueryEngine(LocalAiEngine(android.app.Application()))
 
         val greet = engine.answerQuestion("你好", book)
-        assertTrue(greet.replyText.contains("潮汐"))
+        assertTrue(greet.replyText.contains("知账"))
         assertTrue(greet.replyText.contains("38"))
 
         val advice = engine.answerQuestion("帮我分析一下怎么省钱", book)

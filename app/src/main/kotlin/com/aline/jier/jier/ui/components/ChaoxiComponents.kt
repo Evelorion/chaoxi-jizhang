@@ -470,7 +470,7 @@ fun GreetingHeader(
                     )
                 }
                 Text(
-                    text = userName.ifBlank { "潮汐账本" },
+                    text = userName.ifBlank { "知账" },
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onBackground,

@@ -88,7 +88,7 @@ object CaptureBacklogNotifier {
             Notification.Builder(context)
         }
         return builder
-            .setContentTitle("潮汐账本：有新账单待整理")
+            .setContentTitle("知账：有新账单待整理")
             .setContentText("$pending 条支付通知已存好，点开自动记账")
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentIntent(openApp)

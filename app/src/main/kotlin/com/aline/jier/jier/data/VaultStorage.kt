@@ -160,7 +160,7 @@ class VaultStorage(private val context: Context) {
     fun getSavedBiometricPassphrase(): String? =
         biometricPrefs.getString(KEY_BIOMETRIC_PASSPHRASE, null)
 
-    suspend fun authenticateBiometric(activity: FragmentActivity, title: String = "生物识别解锁潮汐账本"): Boolean =
+    suspend fun authenticateBiometric(activity: FragmentActivity, title: String = "生物识别解锁知账"): Boolean =
         suspendCancellableCoroutine { cont ->
             val executor = ContextCompat.getMainExecutor(activity)
             val prompt = BiometricPrompt(
