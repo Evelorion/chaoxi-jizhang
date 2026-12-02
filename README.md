@@ -29,11 +29,12 @@
 - **自动联网实时汇率换算**：支持 **22 种货币**，解锁账本后自动从公共 HTTPS 节点（ExchangeRate-API 主站 + jsDelivr / Cloudflare 镜像容灾）拉取实时人民币汇率，手动自定义汇率保持最高优先级。
 - **创意总览顶部与全局丝滑动画**：极光多色渐变主卡搭配浮动光斑与动态 `Canvas` 潮汐波形、金额数字平滑滚动动画、Tab 方向性滑动渐变切换、叠加层弹性进出及 `ChaoxiCard` 弹簧高度形变，支持 Material You 动态取色、AMOLED 纯黑与「摇一摇隐藏金额」。
 
-## 本地构建与签名打包
+- **多语言国际化**：内置 **简体中文 / English / 日本語** 三语界面与桌面名称适配（支持设置页即时切换或跟随系统语言）。
+- **本地构建与签名打包**：
 
 ```powershell
 $env:JAVA_HOME = "C:\Program Files\Java\jdk-17"
-.\gradlew :app:testDebugUnitTest :app:assembleRelease :app:assembleDebug --no-daemon
+.\gradlew :app:testDebugUnitTest :app:assembleRelease --no-daemon
 ```
 
 > Release 签名配置文件见密钥模板 `key.properties.example`（放在项目根目录或 `ChaoxiRelease/` / `记账APP密钥/` 文件夹中即可自动加载；私钥 `.jks` 与 `key.properties` 已加入 `.gitignore`，不会上传至 Git 仓库）。

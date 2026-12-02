@@ -111,6 +111,9 @@ import com.aline.jier.jier.model.Currencies
 import com.aline.jier.jier.model.CustomCategory
 import com.aline.jier.jier.model.EntryType
 import com.aline.jier.jier.model.LedgerEntry
+import com.aline.jier.jier.model.localizedLabel
+import com.aline.jier.jier.model.localizedName
+import com.aline.jier.jier.model.tr
 import com.aline.jier.jier.ui.theme.LocalMaskAmounts
 import com.aline.jier.jier.ui.theme.expenseColor
 import com.aline.jier.jier.ui.theme.incomeColor
@@ -128,6 +131,15 @@ enum class ChaoxiTab(val label: String, val icon: ImageVector) {
     AskAi("问 AI", Icons.Default.AutoAwesome),
     Plan("计划", Icons.Default.CalendarMonth),
     Insights("洞察", Icons.Default.Insights),
+}
+
+@Composable
+fun ChaoxiTab.localizedLabel(): String = when (this) {
+    ChaoxiTab.Home -> tr("总览", "Home", "概要")
+    ChaoxiTab.Transactions -> tr("流水", "Activity", "履歴")
+    ChaoxiTab.AskAi -> tr("问 AI", "Ask AI", "AIに聞く")
+    ChaoxiTab.Plan -> tr("计划", "Plan", "計画")
+    ChaoxiTab.Insights -> tr("洞察", "Insights", "分析")
 }
 
 enum class ListItemPosition {
@@ -406,12 +418,12 @@ fun GreetingHeader(
 ) {
     val hour = remember { LocalTime.now().hour }
     val (greeting, tideEmoji, tideDesc) = when (hour) {
-        in 5..8 -> Triple("早安", "🌅", "晨潮轻涌")
-        in 9..11 -> Triple("上午好", "☀️", "晴朗有度")
-        in 12..13 -> Triple("午安", "🍵", "午间小憩")
-        in 14..17 -> Triple("下午好", "🌤️", "稳步前行")
-        in 18..22 -> Triple("晚上好", "🌙", "暮色复盘")
-        else -> Triple("夜深了", "✨", "静谧记账")
+        in 5..8 -> Triple(tr("早安", "Good Morning", "おはようございます"), "🌅", tr("晨潮轻涌", "Fresh Dawn", "清々しい朝"))
+        in 9..11 -> Triple(tr("上午好", "Morning", "おはようございます"), "☀️", tr("晴朗有度", "Steady Pace", "順調な一日"))
+        in 12..13 -> Triple(tr("午安", "Good Afternoon", "こんにちは"), "🍵", tr("午间小憩", "Midday Pause", "ひと休み"))
+        in 14..17 -> Triple(tr("下午好", "Afternoon", "こんにちは"), "🌤️", tr("稳步前行", "On Track", "着実に前進"))
+        in 18..22 -> Triple(tr("晚上好", "Good Evening", "こんばんは"), "🌙", tr("暮色复盘", "Evening Review", "夜の振り返り"))
+        else -> Triple(tr("夜深了", "Late Night", "おやすみなさい"), "✨", tr("静谧记账", "Quiet Ledger", "静かな記録"))
     }
     val isDark = isAppInDarkTheme()
     val inf = rememberInfiniteTransition(label = "headerPulse")
@@ -720,15 +732,16 @@ fun FloatingNavDock(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center,
                         ) {
+                            val tabLabel = tab.localizedLabel()
                             Icon(
                                 imageVector = tab.icon,
-                                contentDescription = tab.label,
+                                contentDescription = tabLabel,
                                 modifier = Modifier.size(19.dp),
                                 tint = if (selected) MaterialTheme.colorScheme.primary
                                 else MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Text(
-                                text = tab.label,
+                                text = tabLabel,
                                 fontSize = 10.sp,
                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                 color = if (selected) MaterialTheme.colorScheme.primary
@@ -803,12 +816,12 @@ fun TransactionRowItem(
         DateTimeFormatter.ofPattern(if (showDate) "MM/dd HH:mm" else "HH:mm")
     )
     val subtitle = buildList {
-        add(cat.name)
+        add(cat.localizedName())
         if (entry.fundingAccount.isNotBlank()) add(entry.fundingAccount)
         else if (entry.sourceLabel.isNotBlank()) add(entry.sourceLabel)
         add(timeText)
-        if (entry.needsReview) add("待确认")
-        else if (entry.isAiTagged) add("AI整理")
+        if (entry.needsReview) add(tr("待确认", "Review", "要確認"))
+        else if (entry.isAiTagged) add(tr("AI整理", "AI", "AI整理"))
     }.joinToString(" · ")
 
     GroupedRow(
@@ -827,7 +840,7 @@ fun TransactionRowItem(
         }
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
-                text = entry.title.ifBlank { entry.merchant.ifBlank { cat.name } },
+                text = entry.title.ifBlank { entry.merchant.ifBlank { cat.localizedName() } },
                 style = MaterialTheme.typography.bodyLarge,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
@@ -911,7 +924,7 @@ fun CustomCategoryCreatorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (initial == null) "新建自定义分类" else "编辑自定义分类") },
+        title = { Text(if (initial == null) tr("新建自定义分类", "New Custom Category", "カスタムカテゴリ作成") else tr("编辑自定义分类", "Edit Custom Category", "カテゴリ編集")) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -919,21 +932,21 @@ fun CustomCategoryCreatorDialog(
                         FilterChip(
                             selected = type == t,
                             onClick = { type = t },
-                            label = { Text(t.label) },
+                            label = { Text(t.localizedLabel()) },
                         )
                     }
                 }
                 OutlinedTextField(
                     value = name,
                     onValueChange = { if (it.length <= 12) name = it },
-                    label = { Text("分类名称（如：奶茶、摄影）") },
+                    label = { Text(tr("分类名称（如：奶茶、摄影）", "Category name (e.g., Coffee)", "カテゴリ名（例：カフェ、趣味）")) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     value = emoji,
                     onValueChange = { if (it.length <= 4) emoji = it },
-                    label = { Text("图标 Emoji") },
+                    label = { Text(tr("图标 Emoji", "Icon Emoji", "アイコン Emoji")) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -987,11 +1000,11 @@ fun CustomCategoryCreatorDialog(
                 },
                 enabled = name.trim().isNotEmpty(),
             ) {
-                Text("保存分类")
+                Text(tr("保存分类", "Save", "保存"))
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(onClick = onDismiss) { Text(tr("取消", "Cancel", "キャンセル")) }
         },
     )
 }

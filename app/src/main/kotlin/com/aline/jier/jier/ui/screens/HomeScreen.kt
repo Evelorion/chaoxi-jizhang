@@ -80,6 +80,7 @@ import com.aline.jier.jier.engine.LedgerStatsEngine
 import com.aline.jier.jier.model.Currencies
 import com.aline.jier.jier.model.EntryType
 import com.aline.jier.jier.model.LedgerEntry
+import com.aline.jier.jier.model.tr
 import com.aline.jier.jier.ui.ChaoxiUiState
 import com.aline.jier.jier.ui.components.ChaoxiCard
 import com.aline.jier.jier.ui.components.ChaoxiTab
@@ -162,15 +163,18 @@ fun HomeScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         item {
-            val statusLine = buildString {
-                append(if (aiModelReady) "✨ 本地千问自动确认" else "⚡ 本地规则引擎守护")
-                if (book.settings.autoCurrencyRates.isNotEmpty()) {
-                    append(" · 实时汇率已同步")
-                }
-                if (monthEntries.isNotEmpty()) {
-                    append(" · 本月 ${monthEntries.size} 笔")
-                }
+            val aiPill = if (aiModelReady) {
+                tr("✨ 本地千问自动确认", "✨ Qwen Auto-Confirm", "✨ Qwen 自動確認")
+            } else {
+                tr("⚡ 本地规则引擎守护", "⚡ Local Rule Engine", "⚡ ローカルルール保護")
             }
+            val fxPill = if (book.settings.autoCurrencyRates.isNotEmpty()) {
+                tr(" · 实时汇率已同步", " · Live FX Synced", " · 為替レート同期済")
+            } else ""
+            val countPill = if (monthEntries.isNotEmpty()) {
+                tr(" · 本月 ${monthEntries.size} 笔", " · ${monthEntries.size} this mo", " · 今月 ${monthEntries.size} 件")
+            } else ""
+            val statusLine = "$aiPill$fxPill$countPill"
             GreetingHeader(
                 userName = book.settings.userName,
                 pendingCount = pendingBacklog + reviewCount,
@@ -276,9 +280,9 @@ fun HomeScreen(
                             ) {
                                 Text(
                                     text = when {
-                                        heroBudget == null -> "${ym.monthValue}月净结余"
-                                        isBudgetOver -> "${heroBudget.name} · 已超支"
-                                        else -> "${heroBudget.name} · 剩余可用"
+                                        heroBudget == null -> tr("${ym.monthValue}月净结余", "Month Net Balance", "今月の純残高")
+                                        isBudgetOver -> tr("${heroBudget.name} · 已超支", "${heroBudget.name} · Over", "${heroBudget.name} · 超過")
+                                        else -> tr("${heroBudget.name} · 剩余可用", "${heroBudget.name} · Left", "${heroBudget.name} · 残高")
                                     },
                                     style = MaterialTheme.typography.labelLarge,
                                     color = heroContent,
@@ -294,7 +298,11 @@ fun HomeScreen(
                                     color = Color.White.copy(alpha = 0.16f),
                                 ) {
                                     Text(
-                                        text = if (todayAiCount > 0) "今日 AI $todayAiCount 笔" else "CNY 综合折算",
+                                        text = if (todayAiCount > 0) {
+                                            tr("今日 AI $todayAiCount 笔", "AI $todayAiCount today", "本日AI ${todayAiCount}件")
+                                        } else {
+                                            tr("CNY 综合折算", "CNY Total", "CNY 換算合計")
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = heroContent.copy(alpha = 0.92f),
                                         modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
@@ -360,7 +368,11 @@ fun HomeScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    text = "剩余 ${heroBudget.daysLeft} 天 · 已用 ${Currencies.cny.format(heroBudget.spent, masked = masked)} / ${Currencies.cny.format(heroBudget.limit, masked = masked)}",
+                                    text = tr(
+                                        "剩余 ${heroBudget.daysLeft} 天 · 已用 ${Currencies.cny.format(heroBudget.spent, masked = masked)} / ${Currencies.cny.format(heroBudget.limit, masked = masked)}",
+                                        "${heroBudget.daysLeft}d left · ${Currencies.cny.format(heroBudget.spent, masked = masked)} / ${Currencies.cny.format(heroBudget.limit, masked = masked)}",
+                                        "残り ${heroBudget.daysLeft} 日 · ${Currencies.cny.format(heroBudget.spent, masked = masked)} / ${Currencies.cny.format(heroBudget.limit, masked = masked)}",
+                                    ),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = heroContent.copy(alpha = 0.88f),
                                 )
@@ -380,7 +392,7 @@ fun HomeScreen(
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Surface(shape = CircleShape, color = Color.White.copy(alpha = 0.16f)) {
                                         Text(
-                                            text = "支出 ${Currencies.cny.format(monthExpenseCny, masked = masked)}",
+                                            text = "${tr("支出", "Out", "支出")} ${Currencies.cny.format(monthExpenseCny, masked = masked)}",
                                             style = MaterialTheme.typography.labelMedium.tabular(),
                                             color = heroContent,
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -388,7 +400,7 @@ fun HomeScreen(
                                     }
                                     Surface(shape = CircleShape, color = Color.White.copy(alpha = 0.16f)) {
                                         Text(
-                                            text = "收入 ${Currencies.cny.format(monthIncomeCny, masked = masked)}",
+                                            text = "${tr("收入", "In", "収入")} ${Currencies.cny.format(monthIncomeCny, masked = masked)}",
                                             style = MaterialTheme.typography.labelMedium.tabular(),
                                             color = heroContent,
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -428,15 +440,15 @@ fun HomeScreen(
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
                                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text("本月收入", style = MaterialTheme.typography.bodySmall, color = heroContent.copy(alpha = 0.86f))
+                                        Text(tr("本月收入", "Month Income", "今月の収入"), style = MaterialTheme.typography.bodySmall, color = heroContent.copy(alpha = 0.86f))
                                         Text(Currencies.cny.format(monthIncomeCny, masked = masked), style = MaterialTheme.typography.bodyMedium.tabular(), color = heroContent, fontWeight = FontWeight.SemiBold)
                                     }
                                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text("本月支出", style = MaterialTheme.typography.bodySmall, color = heroContent.copy(alpha = 0.86f))
+                                        Text(tr("本月支出", "Month Spend", "今月の支出"), style = MaterialTheme.typography.bodySmall, color = heroContent.copy(alpha = 0.86f))
                                         Text(Currencies.cny.format(monthExpenseCny, masked = masked), style = MaterialTheme.typography.bodyMedium.tabular(), color = heroContent, fontWeight = FontWeight.SemiBold)
                                     }
                                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text("固定订阅月压", style = MaterialTheme.typography.bodySmall, color = heroContent.copy(alpha = 0.86f))
+                                        Text(tr("固定订阅月压", "Subscriptions", "サブスク月額"), style = MaterialTheme.typography.bodySmall, color = heroContent.copy(alpha = 0.86f))
                                         Text(Currencies.cny.format(subLoadCny, masked = masked), style = MaterialTheme.typography.bodyMedium.tabular(), color = heroContent, fontWeight = FontWeight.SemiBold)
                                     }
                                 }
@@ -461,7 +473,11 @@ fun HomeScreen(
                             ) {
                                 Column {
                                     Text(
-                                        text = if (isBudgetOver) "预算已超支，剩余天数暂无可用额度" else "每日安全消费额度",
+                                        text = if (isBudgetOver) {
+                                            tr("预算已超支，剩余天数暂无可用额度", "Over budget for remaining days", "予算超過のため残り日数の余裕がありません")
+                                        } else {
+                                            tr("每日安全消费额度", "Safe Daily Allowance", "1日の安全支出目安")
+                                        },
                                         style = MaterialTheme.typography.labelMedium,
                                         color = if (isBudgetOver) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -471,7 +487,7 @@ fun HomeScreen(
                                         burnRate.safePerDayRemaining
                                     }
                                     Text(
-                                        text = "${Currencies.cny.format(dailyVal, signed = dailyVal < 0.0, masked = masked)} / 天",
+                                        text = "${Currencies.cny.format(dailyVal, signed = dailyVal < 0.0, masked = masked)} / ${tr("天", "day", "日")}",
                                         style = MaterialTheme.typography.titleMedium.tabular(),
                                         fontWeight = FontWeight.Bold,
                                         color = if (dailyVal < 0.0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
@@ -502,21 +518,21 @@ fun HomeScreen(
                 ) {
                     QuickActionTile(
                         icon = Icons.Default.Mic,
-                        label = "语音速记",
+                        label = tr("语音速记", "Voice", "音声入力"),
                         accent = MaterialTheme.colorScheme.primary,
                         onClick = onOpenVoiceAdd,
                         modifier = Modifier.weight(1f),
                     )
                     QuickActionTile(
                         icon = Icons.Default.AutoAwesome,
-                        label = "问 AI",
+                        label = tr("问 AI", "Ask AI", "AIに聞く"),
                         accent = Color(0xFF7C3AED),
                         onClick = onOpenAskAi,
                         modifier = Modifier.weight(1f),
                     )
                     QuickActionTile(
                         icon = Icons.Default.LocationOn,
-                        label = "消费地图",
+                        label = tr("消费地图", "Map", "マップ"),
                         accent = Color(0xFF0D9488),
                         onClick = onOpenSpendMap,
                         modifier = Modifier.weight(1f),
@@ -524,7 +540,7 @@ fun HomeScreen(
                     if (reviewCount > 0) {
                         QuickActionTile(
                             icon = Icons.Default.PendingActions,
-                            label = "待审 $reviewCount",
+                            label = tr("待审 $reviewCount", "Review $reviewCount", "要確認 $reviewCount"),
                             accent = MaterialTheme.colorScheme.error,
                             onClick = onOpenNeedsReview,
                             modifier = Modifier.weight(1f),
@@ -532,7 +548,7 @@ fun HomeScreen(
                     } else {
                         QuickActionTile(
                             icon = Icons.Default.NotificationsActive,
-                            label = "通知原文",
+                            label = tr("通知原文", "Inbox", "通知ログ"),
                             accent = Color(0xFFD97706),
                             onClick = onOpenRawNotifications,
                             modifier = Modifier.weight(1f),
@@ -558,7 +574,7 @@ fun HomeScreen(
                     contentPadding = 14.dp,
                     onClick = { onOpenTab(ChaoxiTab.Insights) },
                 ) {
-                    Text("本月预计支出", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(tr("本月预计支出", "Projected Spend", "今月予測支出"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.height(4.dp))
                     Text(
                         text = Currencies.cny.format(burnRate.projectedMonthTotal, masked = masked),
@@ -569,7 +585,11 @@ fun HomeScreen(
                     )
                     Spacer(Modifier.height(3.dp))
                     Text(
-                        text = if (burnRate.overBudget) "按当前节奏将超支" else "日均 ${Currencies.cny.format(burnRate.dailyAverage, masked = masked)}",
+                        text = if (burnRate.overBudget) {
+                            tr("按当前节奏将超支", "Pace exceeds budget", "現在のペースで超過予測")
+                        } else {
+                            "${tr("日均", "Avg", "日平均")} ${Currencies.cny.format(burnRate.dailyAverage, masked = masked)}"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -586,13 +606,13 @@ fun HomeScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("AI 大脑", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(tr("AI 大脑", "AI Brain", "AIエンジン"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Surface(
                             shape = CircleShape,
                             color = if (aiModelReady) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
                         ) {
                             Text(
-                                text = if (aiModelReady) "就绪" else "待机",
+                                text = if (aiModelReady) tr("就绪", "Ready", "準備完了") else tr("待机", "Standby", "待機中"),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (aiModelReady) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
@@ -609,7 +629,7 @@ fun HomeScreen(
                     Spacer(Modifier.height(3.dp))
                     Text(
                         text = latestTrace?.let { "${it.merchant}·${it.categoryName}" }
-                            ?: "已整理 ${telemetry.totalProcessed} 笔通知",
+                            ?: tr("已整理 ${telemetry.totalProcessed} 笔通知", "${telemetry.totalProcessed} captured", "通知 ${telemetry.totalProcessed} 件処理済"),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -664,8 +684,8 @@ fun HomeScreen(
         // Recent Transactions inside one crisp unified white card
         item {
             SectionHeader(
-                title = "最近流水",
-                actionLabel = if (book.entries.isNotEmpty()) "全部 ${book.entries.size} 笔" else null,
+                title = tr("最近流水", "Recent Activity", "最近の履歴"),
+                actionLabel = if (book.entries.isNotEmpty()) tr("全部 ${book.entries.size} 笔", "All ${book.entries.size}", "すべて (${book.entries.size})") else null,
                 onAction = { onOpenTab(ChaoxiTab.Transactions) },
             )
             Spacer(Modifier.height(8.dp))
@@ -674,10 +694,14 @@ fun HomeScreen(
             }
             if (recent.isEmpty()) {
                 ChaoxiCard(shape = RoundedCornerShape(22.dp), contentPadding = 22.dp) {
-                    Text("还没有记账流水", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(tr("还没有记账流水", "No Transactions Yet", "まだ記録がありません"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "点右下角「+」快速记一笔，或在设置里开启「通知自动记账」。",
+                        tr(
+                            "点右下角「+」快速记一笔，或在设置里开启「通知自动记账」。",
+                            "Tap '+' below to add an entry, or enable Auto Capture in Settings.",
+                            "右下の「+」で素早く記録するか、設定から自動記帳を有効にしてください。",
+                        ),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

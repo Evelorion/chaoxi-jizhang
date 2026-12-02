@@ -86,6 +86,9 @@ import com.aline.jier.jier.model.FavoriteLocation
 import com.aline.jier.jier.model.LedgerEntry
 import com.aline.jier.jier.model.LocationTrackingMode
 import com.aline.jier.jier.model.PaymentChannel
+import com.aline.jier.jier.model.localizedLabel
+import com.aline.jier.jier.model.localizedName
+import com.aline.jier.jier.model.tr
 import com.aline.jier.jier.ui.components.ChaoxiCard
 import com.aline.jier.jier.ui.components.ChaoxiFilterPill
 import com.aline.jier.jier.ui.components.CustomCategoryCreatorDialog
@@ -210,7 +213,7 @@ fun AddEntrySheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = if (initialEntry == null) "记一笔" else "编辑流水",
+                    text = if (initialEntry == null) tr("记一笔", "Add Entry", "記録する") else tr("编辑流水", "Edit Entry", "明細編集"),
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
                 )
@@ -236,7 +239,7 @@ fun AddEntrySheet(
                                 tint = if (voiceMode) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary,
                             )
                             Text(
-                                text = if (voiceMode) "返回手动" else "语音速记",
+                                text = if (voiceMode) tr("返回手动", "Manual", "手動へ") else tr("语音速记", "Voice", "音声入力"),
                                 style = MaterialTheme.typography.labelLarge,
                                 color = if (voiceMode) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
                             )
@@ -384,7 +387,7 @@ fun AddEntrySheet(
                             ) {
                                 Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
                                     Text(
-                                        text = t.label,
+                                        text = t.localizedLabel(),
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                         color = if (selected) typeAccent else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -496,7 +499,7 @@ fun AddEntrySheet(
                     EntryType.transfer -> listOf(AppCategories.byId("transfer"))
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("选择分类", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(tr("选择分类", "Category", "カテゴリ"), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     categories.chunked(4).forEach { rowCats ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -521,7 +524,7 @@ fun AddEntrySheet(
                                         ) {
                                             Text("➕", fontSize = 20.sp)
                                             Text(
-                                                text = "自定义",
+                                                text = tr("自定义", "Custom", "カスタム"),
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontWeight = FontWeight.SemiBold,
                                                 color = MaterialTheme.colorScheme.primary,
@@ -549,7 +552,7 @@ fun AddEntrySheet(
                                         ) {
                                             Text(cat.emoji, fontSize = 20.sp)
                                             Text(
-                                                text = cat.name,
+                                                text = cat.localizedName(),
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                                 color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -757,7 +760,7 @@ fun AddEntrySheet(
                     modifier = Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 18.dp).height(50.dp),
                     shape = CircleShape,
                 ) {
-                    Text(if (initialEntry == null) "保存入账" else "保存修改", fontWeight = FontWeight.Bold)
+                    Text(if (initialEntry == null) tr("保存入账", "Save Entry", "保存する") else tr("保存修改", "Save Changes", "変更を保存"), fontWeight = FontWeight.Bold)
                 }
             }
         }

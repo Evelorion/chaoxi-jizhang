@@ -66,6 +66,8 @@ import com.aline.jier.jier.ui.components.SectionHeader
 import com.aline.jier.jier.ui.components.WavyMeter
 import com.aline.jier.jier.ui.theme.LocalMaskAmounts
 import com.aline.jier.jier.ui.theme.tabular
+import com.aline.jier.jier.model.localizedName
+import com.aline.jier.jier.model.tr
 import java.time.LocalDate
 import java.time.YearMonth
 import kotlin.math.abs
@@ -75,6 +77,14 @@ private enum class InsightsPeriod(val label: String) {
     LAST_MONTH("上月"),
     LAST_3_MONTHS("近3月"),
     THIS_YEAR("今年"),
+}
+
+@Composable
+private fun InsightsPeriod.localizedLabel(): String = when (this) {
+    InsightsPeriod.THIS_MONTH -> tr("本月", "This Month", "今月")
+    InsightsPeriod.LAST_MONTH -> tr("上月", "Last Month", "先月")
+    InsightsPeriod.LAST_3_MONTHS -> tr("近3月", "3 Months", "過去3ヶ月")
+    InsightsPeriod.THIS_YEAR -> tr("今年", "This Year", "今年")
 }
 
 @Composable
@@ -175,11 +185,11 @@ fun InsightsScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("洞察分析", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
+                Text(tr("洞察分析", "Insights", "分析レポート"), style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
                 FilledTonalButton(onClick = onOpenSpendMap, shape = CircleShape) {
                     Icon(Icons.Default.LocationOn, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.size(4.dp))
-                    Text("消费地图")
+                    Text(tr("消费地图", "Spend Map", "支出マップ"))
                 }
             }
         }
@@ -194,13 +204,16 @@ fun InsightsScreen(
                         FilterChip(
                             selected = period == p,
                             onClick = { period = p },
-                            label = { Text(p.label) },
+                            label = { Text(p.localizedLabel()) },
                             shape = CircleShape,
                         )
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(EntryType.expense to "筛选 · 支出", EntryType.income to "筛选 · 收入").forEach { (t, lbl) ->
+                    listOf(
+                        EntryType.expense to tr("筛选 · 支出", "Filter · Expense", "表示 · 支出"),
+                        EntryType.income to tr("筛选 · 收入", "Filter · Income", "表示 · 収入"),
+                    ).forEach { (t, lbl) ->
                         FilterChip(
                             selected = typeFilter == t,
                             onClick = { typeFilter = t },
@@ -216,7 +229,7 @@ fun InsightsScreen(
         item {
             ChaoxiCard(shape = MaterialTheme.shapes.extraLarge, contentPadding = 20.dp) {
                 Text(
-                    text = "${typeFilter.label} · ${period.label}",
+                    text = "${if (typeFilter == EntryType.expense) tr("支出", "Expense", "支出") else tr("收入", "Income", "収入")} · ${period.localizedLabel()}",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

@@ -34,6 +34,7 @@ import com.aline.jier.jier.engine.ExchangeRateService
 import com.aline.jier.jier.engine.LedgerStatsEngine
 import com.aline.jier.jier.engine.LocationEngine
 import com.aline.jier.jier.model.AppCategories
+import com.aline.jier.jier.model.AppI18n
 import com.aline.jier.jier.model.AssetAccount
 import com.aline.jier.jier.model.BudgetEnvelope
 import com.aline.jier.jier.model.CategorizationRule
@@ -206,6 +207,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
             }.onSuccess { book ->
                 sessionPassphrase = passphrase
                 AppCategories.syncCustomCategories(book.settings.customCategories)
+                AppI18n.sync(book.settings.language)
                 AiBrainStore.syncContextFromBook(getApplication(), book)
                 _uiState.update {
                     it.copy(
@@ -233,6 +235,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
                 .onSuccess { book ->
                     sessionPassphrase = passphrase
                     AppCategories.syncCustomCategories(book.settings.customCategories)
+                    AppI18n.sync(book.settings.language)
                     AiBrainStore.syncContextFromBook(getApplication(), book)
                     _uiState.update {
                         it.copy(
@@ -348,6 +351,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
         val pass = sessionPassphrase ?: return
         val updated = transform(_uiState.value.book)
         AppCategories.syncCustomCategories(updated.settings.customCategories)
+        AppI18n.sync(updated.settings.language)
         AiBrainStore.syncContextFromBook(getApplication(), updated)
         _uiState.update {
             it.copy(

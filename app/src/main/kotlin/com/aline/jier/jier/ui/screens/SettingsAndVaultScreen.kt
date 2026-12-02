@@ -85,6 +85,8 @@ import com.aline.jier.jier.model.CustomCategory
 import com.aline.jier.jier.model.EntryType
 import com.aline.jier.jier.model.LedgerEntry
 import com.aline.jier.jier.model.VaultSettings
+import com.aline.jier.jier.model.localizedLabel
+import com.aline.jier.jier.model.tr
 import com.aline.jier.jier.ui.ChaoxiUiState
 import androidx.compose.material.icons.filled.Category
 import com.aline.jier.jier.ui.components.ChaoxiCard
@@ -256,10 +258,10 @@ fun SettingsAndVaultScreen(
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         IconButton(onClick = onBack, modifier = Modifier.padding(start = 0.dp)) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = tr("返回", "Back", "戻る"))
                         }
                         Text(
-                            text = "设置",
+                            text = tr("设置", "Settings", "設定"),
                             style = MaterialTheme.typography.headlineLarge,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(horizontal = 4.dp),
@@ -303,16 +305,23 @@ fun SettingsAndVaultScreen(
                             }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "通知自动记账",
+                                    text = tr("通知自动记账", "Auto Capture", "通知自動記帳"),
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 Text(
                                     text = when {
-                                        !uiState.notificationAccessEnabled -> "需要授予通知读取权限才能自动记账"
-                                        settings.autoCaptureEnabled ->
-                                            "运行中 · 已抓 ${stats["capturedTotal"] ?: 0} 条 · 待处理 ${stats["pendingCount"] ?: 0}"
-                                        else -> "已暂停自动入账"
+                                        !uiState.notificationAccessEnabled -> tr(
+                                            "需要授予通知读取权限才能自动记账",
+                                            "Grant Notification Access to auto-capture bills",
+                                            "自動記帳には通知アクセス権限が必要です",
+                                        )
+                                        settings.autoCaptureEnabled -> tr(
+                                            "运行中 · 已抓 ${stats["capturedTotal"] ?: 0} 条 · 待处理 ${stats["pendingCount"] ?: 0}",
+                                            "Active · ${stats["capturedTotal"] ?: 0} captured · ${stats["pendingCount"] ?: 0} pending",
+                                            "稼働中 · 取得 ${stats["capturedTotal"] ?: 0} 件 · 待機 ${stats["pendingCount"] ?: 0} 件",
+                                        )
+                                        else -> tr("已暂停自动入账", "Auto capture paused", "自動記帳を一時停止中")
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (uiState.notificationAccessEnabled) {
@@ -332,7 +341,11 @@ fun SettingsAndVaultScreen(
                         if (!uiState.notificationAccessEnabled) {
                             Spacer(Modifier.height(8.dp))
                             Text(
-                                text = "若点开后灰色或被系统拒绝（Android 13+ 受限设置）：先点下方「去解除受限」→ 点击应用详情右上角「⋮」→「允许受限设置」，再回来开「通知使用权」。",
+                                text = tr(
+                                    "若点开后灰色或被系统拒绝（Android 13+ 受限设置）：先点下方「去解除受限」→ 点击应用详情右上角「⋮」→「允许受限设置」，再回来开「通知使用权」。",
+                                    "If blocked by Android 13+ Restricted Settings: tap \"Unlock Restricted\" → tap ⋮ at top-right → \"Allow restricted settings\", then enable Notification Access.",
+                                    "Android 13+ の制限付き設定で拒否される場合：「制限解除へ」→ 右上「⋮」→「制限付き設定を許可」の後に通知アクセスをオンにしてください。",
+                                ),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -352,25 +365,25 @@ fun SettingsAndVaultScreen(
                                     modifier = Modifier.weight(1f),
                                     shape = CircleShape,
                                 ) {
-                                    Text("开启通知权限")
+                                    Text(tr("开启通知权限", "Grant Access", "通知権限を許可"))
                                 }
                                 OutlinedButton(
                                     onClick = onOpenAppDetails,
                                     modifier = Modifier.weight(1f),
                                     shape = CircleShape,
                                 ) {
-                                    Text("去解除受限")
+                                    Text(tr("去解除受限", "Unlock Restricted", "制限解除へ"))
                                 }
                             } else {
                                 FilledTonalButton(onClick = onSyncCapture, modifier = Modifier.weight(1f), shape = CircleShape) {
                                     Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.size(4.dp))
-                                    Text("立即整理")
+                                    Text(tr("立即整理", "Sync Now", "今すぐ整理"))
                                 }
                                 OutlinedButton(onClick = onOpenBatterySettings, modifier = Modifier.weight(1f), shape = CircleShape) {
                                     Icon(Icons.Default.BatteryChargingFull, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.size(4.dp))
-                                    Text("后台保活")
+                                    Text(tr("后台保活", "Battery", "省電力設定"))
                                 }
                             }
                         }
@@ -379,41 +392,54 @@ fun SettingsAndVaultScreen(
 
                 // 1. Notifications & Auto-Capture (Google: Apps & Notifications)
                 item {
-                    GoogleSettingsSectionLabel("通知与自动记账")
+                    GoogleSettingsSectionLabel(tr("通知与自动记账", "Notifications & Categories", "通知・カテゴリ"))
                     GroupedList {
                         SettingsNavRow(
                             icon = Icons.Default.Apps,
-                            title = "管理通知来源",
-                            subtitle = "已发现 ${uiState.notificationSources.size} 个应用 · 含中银香港、微信、支付宝等",
+                            title = tr("管理通知来源", "Notification Sources", "通知ソース管理"),
+                            subtitle = tr(
+                                "已发现 ${uiState.notificationSources.size} 个应用 · 含中银香港、微信、支付宝等",
+                                "${uiState.notificationSources.size} apps discovered · WeChat, Alipay, Banks",
+                                "${uiState.notificationSources.size} 個のアプリを検出（銀行・電子マネー等）",
+                            ),
                             position = ListItemPosition.Top,
                             onClick = { subRoute = SettingsSubRoute.NOTIFICATION_SOURCES },
                         )
                         SettingsNavRow(
                             icon = Icons.AutoMirrored.Filled.FactCheck,
-                            title = "待确认账单",
-                            subtitle = if (reviewCount > 0) "$reviewCount 笔等待确认分类" else "全部自动账单均已确认",
+                            title = tr("待确认账单", "Review Queue", "確認待ち明細"),
+                            subtitle = if (reviewCount > 0) tr("$reviewCount 笔等待确认分类", "$reviewCount pending review", "$reviewCount 件が確認待ち")
+                            else tr("全部自动账单均已确认", "All captured bills auto-confirmed by AI", "AI により全件自動確認済み"),
                             badgeText = if (reviewCount > 0) reviewCount.toString() else null,
                             position = ListItemPosition.Middle,
                             onClick = { subRoute = SettingsSubRoute.NEEDS_REVIEW },
                         )
                         SettingsNavRow(
                             icon = Icons.Default.Inbox,
-                            title = "通知原文收件箱",
-                            subtitle = "查看原始通知 · 补记未识别金额条目",
+                            title = tr("通知原文收件箱", "Raw Notification Inbox", "通知原文受信箱"),
+                            subtitle = tr("查看原始通知 · 补记未识别金额条目", "Inspect raw messages & backfill amounts", "原文確認・未認識金額の手動補完"),
                             position = ListItemPosition.Middle,
                             onClick = { subRoute = SettingsSubRoute.RAW_NOTIFICATIONS },
                         )
                         SettingsNavRow(
                             icon = Icons.Default.Category,
-                            title = "自定义收支分类",
-                            subtitle = "已创建 ${settings.customCategories.size} 个自定义分类 · 支持支出与收入",
+                            title = tr("自定义收支分类", "Custom Categories", "カスタムカテゴリ"),
+                            subtitle = tr(
+                                "已创建 ${settings.customCategories.size} 个自定义分类 · 支持支出与收入",
+                                "${settings.customCategories.size} custom categories created",
+                                "カスタムカテゴリ ${settings.customCategories.size} 件（支出・収入対応）",
+                            ),
                             position = ListItemPosition.Middle,
                             onClick = { subRoute = SettingsSubRoute.CUSTOM_CATEGORIES },
                         )
                         SettingsNavRow(
                             icon = Icons.AutoMirrored.Filled.Rule,
-                            title = "自定义分类规则",
-                            subtitle = "已配置 ${book.customRules.size} 条规则（规则初判 · AI 终审）",
+                            title = tr("自定义分类规则", "Category Rules", "自動分類ルール"),
+                            subtitle = tr(
+                                "已配置 ${book.customRules.size} 条规则（规则初判 · AI 终审）",
+                                "${book.customRules.size} rules (Rules + AI review)",
+                                "${book.customRules.size} 件のルール設定済み",
+                            ),
                             position = ListItemPosition.Bottom,
                             onClick = { subRoute = SettingsSubRoute.CUSTOM_RULES },
                         )
@@ -422,56 +448,68 @@ fun SettingsAndVaultScreen(
 
                 // 2. Local AI Brain (Google: Google / Intelligence)
                 item {
-                    GoogleSettingsSectionLabel("本地 AI 大脑")
+                    GoogleSettingsSectionLabel(tr("本地 AI 大脑", "Local AI Brain", "ローカル AI エンジン"))
                     GroupedList {
                         SettingsNavRow(
                             icon = Icons.Default.Memory,
-                            title = "本地模型与自检",
-                            subtitle = "当前：${LocalAiModel.byId(settings.localAiModelId).title}",
+                            title = tr("本地模型与自检", "Local Model & Diagnostics", "ローカルモデルと診断"),
+                            subtitle = tr("当前：${LocalAiModel.byId(settings.localAiModelId).title}", "Active: ${LocalAiModel.byId(settings.localAiModelId).name}", "現在：${LocalAiModel.byId(settings.localAiModelId).name}"),
                             position = ListItemPosition.Top,
                             onClick = { subRoute = SettingsSubRoute.AI_MODEL },
                         )
                         SettingsNavRow(
                             icon = Icons.Default.AutoAwesome,
-                            title = "AI 推理工作台",
-                            subtitle = "已处理 ${uiState.brainTelemetry.totalProcessed} 笔 · 查看去重与拦截轨迹",
+                            title = tr("AI 推理工作台", "AI Reasoning Console", "AI 推論コンソール"),
+                            subtitle = tr(
+                                "已处理 ${uiState.brainTelemetry.totalProcessed} 笔 · 查看去重与拦截轨迹",
+                                "${uiState.brainTelemetry.totalProcessed} processed · inspect dedup traces",
+                                "${uiState.brainTelemetry.totalProcessed} 件処理済み · 重複排除ログ表示",
+                            ),
                             position = ListItemPosition.Bottom,
                             onClick = { subRoute = SettingsSubRoute.AI_BRAIN_CONSOLE },
                         )
                     }
                 }
 
-                // 3. Display, Theme & Currencies (Google: Display & Wallpaper / Language & Region)
+                // 3. Display, Language, Theme & Currencies
                 item {
-                    GoogleSettingsSectionLabel("显示、外观与币种")
+                    GoogleSettingsSectionLabel(tr("语言、显示与币种", "Language, Display & FX", "言語・表示・為替"))
                     GroupedList {
                         val themeSummary = if (settings.useDynamicColor) {
-                            "${settings.themeMode.label} · Material You 动态取色"
+                            "${settings.language.localizedLabel()} · ${settings.themeMode.localizedLabel()} · Material You"
                         } else {
-                            "${settings.themeMode.label} · ${settings.themePalette.label}"
+                            "${settings.language.localizedLabel()} · ${settings.themeMode.localizedLabel()} · ${settings.themePalette.localizedLabel()}"
                         }
                         SettingsNavRow(
                             icon = Icons.Default.Palette,
-                            title = "外观与动态取色",
+                            title = tr("语言、外观与取色", "Language, Theme & Colors", "言語・外観とカラー"),
                             subtitle = themeSummary,
                             position = ListItemPosition.Top,
                             onClick = { subRoute = SettingsSubRoute.APPEARANCE },
                         )
                         SettingsSwitchRow(
                             icon = Icons.Default.VisibilityOff,
-                            title = "摇一摇隐藏金额",
-                            subtitle = "在公共场合轻晃手机快速遮罩敏感数字",
+                            title = tr("摇一摇隐藏金额", "Shake to Mask Amounts", "振って金額を隠す"),
+                            subtitle = tr("在公共场合轻晃手机快速遮罩敏感数字", "Shake device in public to mask balances", "人前でスマホを振って金額を隠します"),
                             checked = settings.shakeToHideAmounts,
                             position = ListItemPosition.Middle,
                             onCheckedChange = { v -> onUpdateSettings { it.copy(shakeToHideAmounts = v) } },
                         )
                         SettingsNavRow(
                             icon = Icons.Default.CurrencyExchange,
-                            title = "多币种与实时汇率",
+                            title = tr("多币种与实时汇率", "Currencies & Live FX", "多通貨・リアルタイム為替"),
                             subtitle = if (settings.autoCurrencyRates.isNotEmpty()) {
-                                "在线实时汇率已同步 · ${settings.autoCurrencyRates.size} 种外币"
+                                tr(
+                                    "在线实时汇率已同步 · ${settings.autoCurrencyRates.size} 种外币",
+                                    "Live FX synced · ${settings.autoCurrencyRates.size} currencies",
+                                    "オンライン為替同期済 · ${settings.autoCurrencyRates.size} 通貨",
+                                )
                             } else {
-                                "支持 22 种货币 · 开启自动联网换算"
+                                tr(
+                                    "支持 22 种货币 · 开启自动联网换算",
+                                    "22 currencies · Auto live FX conversion",
+                                    "22 通貨対応 · 自動為替換算",
+                                )
                             },
                             position = ListItemPosition.Bottom,
                             onClick = { subRoute = SettingsSubRoute.CURRENCY_RATES },
@@ -479,15 +517,15 @@ fun SettingsAndVaultScreen(
                     }
                 }
 
-                // 4. Security & Privacy (Google: Security & Privacy)
+                // 4. Security & Privacy
                 item {
-                    GoogleSettingsSectionLabel("安全与隐私")
+                    GoogleSettingsSectionLabel(tr("安全与隐私", "Security & Privacy", "セキュリティとプライバシー"))
                     GroupedList {
                         if (uiState.biometricAvailable) {
                             SettingsSwitchRow(
                                 icon = Icons.Default.Fingerprint,
-                                title = "指纹 / 面容解锁",
-                                subtitle = "快速验证身份进入本地加密账本",
+                                title = tr("指纹 / 面容解锁", "Biometric Unlock", "生体認証ロック解除"),
+                                subtitle = tr("快速验证身份进入本地加密账本", "Verify identity to unlock encrypted vault", "生体認証で暗号化ボールトを素早く開く"),
                                 checked = settings.biometricUnlockEnabled,
                                 position = ListItemPosition.Top,
                                 onCheckedChange = onToggleBiometric,
@@ -495,76 +533,76 @@ fun SettingsAndVaultScreen(
                         }
                         SettingsSwitchRow(
                             icon = Icons.Default.PhonelinkLock,
-                            title = "切后台自动锁定",
-                            subtitle = "离开应用后自动上锁（有待记账通知时自动顺延）",
+                            title = tr("切后台自动锁定", "Lock on Background", "バックグラウンド時ロック"),
+                            subtitle = tr("离开应用后自动上锁（有待记账通知时自动顺延）", "Auto-lock when leaving app (deferred if queue pending)", "アプリを離れると自動ロック（未処理通知時は待機）"),
                             checked = settings.quickLockOnBackground,
                             position = if (uiState.biometricAvailable) ListItemPosition.Middle else ListItemPosition.Top,
                             onCheckedChange = { v -> onUpdateSettings { it.copy(quickLockOnBackground = v) } },
                         )
                         SettingsSwitchRow(
                             icon = Icons.Default.Security,
-                            title = "防截屏保护",
-                            subtitle = "禁止系统截图与录屏暴露账单隐私",
+                            title = tr("防截屏保护", "Screenshot Protection", "スクリーンショット防止"),
+                            subtitle = tr("禁止系统截图与录屏暴露账单隐私", "Block screenshots & screen recording", "システム画面収録やスクショから保護"),
                             checked = !settings.allowScreenshots,
                             position = ListItemPosition.Middle,
                             onCheckedChange = { protect -> onUpdateSettings { it.copy(allowScreenshots = !protect) } },
                         )
                         SettingsNavRow(
                             icon = Icons.Default.Key,
-                            title = "修改加密口令",
-                            subtitle = "更新本地保险库主口令",
+                            title = tr("修改加密口令", "Change Passphrase", "パスコード変更"),
+                            subtitle = tr("更新本地保险库主口令", "Update local vault master passphrase", "端末ボールトのパスコードを更新"),
                             position = ListItemPosition.Bottom,
                             onClick = { showChangePassDialog = true },
                         )
                     }
                 }
 
-                // 5. Storage & Backup (Google: System / Storage & Backup)
+                // 5. Storage & Backup
                 item {
-                    GoogleSettingsSectionLabel("备份与数据导出")
+                    GoogleSettingsSectionLabel(tr("备份与数据导出", "Backup & Export", "バックアップと書き出し"))
                     GroupedList {
                         SettingsNavRow(
                             icon = Icons.Default.Download,
-                            title = "导出统计与流水报表",
-                            subtitle = "保存 CSV 分类明细与 JSON 账本快照",
+                            title = tr("导出统计与流水报表", "Export CSV & JSON Reports", "CSV・JSON レポート出力"),
+                            subtitle = tr("保存 CSV 分类明细与 JSON 账本快照", "Save category CSV & ledger JSON snapshot", "分類別 CSV と台帳 JSON を保存"),
                             position = ListItemPosition.Top,
                             onClick = { exportFolderPicker.launch(null) },
                         )
                         SettingsNavRow(
                             icon = Icons.Default.Backup,
-                            title = "导出加密备份文件",
-                            subtitle = "使用独立口令加密 .json 备份以便迁移",
+                            title = tr("导出加密备份文件", "Export Encrypted Backup", "暗号化バックアップ書き出し"),
+                            subtitle = tr("使用独立口令加密 .json 备份以便迁移", "Encrypt .json backup with passphrase for migration", "移行用にパスコード付き暗号化ファイルを出力"),
                             position = ListItemPosition.Middle,
                             onClick = {
                                 val stamp = java.time.LocalDate.now().toString()
-                                backupSavePicker.launch("chaoxi_backup_$stamp.json")
+                                backupSavePicker.launch("zhizhang_backup_$stamp.json")
                             },
                         )
                         SettingsNavRow(
                             icon = Icons.Default.Restore,
-                            title = "从备份文件恢复",
-                            subtitle = "导入加密备份恢复历史账本",
+                            title = tr("从备份文件恢复", "Restore from Backup", "バックアップから復元"),
+                            subtitle = tr("导入加密备份恢复历史账本", "Import encrypted backup to restore history", "暗号化バックアップからデータを復元"),
                             position = ListItemPosition.Bottom,
                             onClick = { backupOpenPicker.launch(arrayOf("application/json", "*/*")) },
                         )
                     }
                 }
 
-                // 6. System / Vault Actions (Google: Reset / Account actions at very bottom)
+                // 6. System / Vault Actions
                 item {
-                    GoogleSettingsSectionLabel("系统与保险库")
+                    GoogleSettingsSectionLabel(tr("系统与保险库", "Vault Actions", "システムとボールト"))
                     GroupedList {
                         SettingsNavRow(
                             icon = Icons.Default.Lock,
-                            title = "立即锁定账本",
-                            subtitle = "退出并需要重新验证才能查看",
+                            title = tr("立即锁定账本", "Lock Vault Now", "今すぐロック"),
+                            subtitle = tr("退出并需要重新验证才能查看", "Require verification to reopen", "閉じて再認証を要求します"),
                             position = ListItemPosition.Top,
                             onClick = onLockNow,
                         )
                         SettingsNavRow(
                             icon = Icons.Default.DeleteOutline,
-                            title = "清空并重置本地数据",
-                            subtitle = "删除全部本地流水、规则与 AI 记忆（不可恢复）",
+                            title = tr("清空并重置本地数据", "Wipe & Reset Local Data", "ローカルデータを完全消去"),
+                            subtitle = tr("删除全部本地流水、规则与 AI 记忆（不可恢复）", "Permanently delete entries, rules & AI memory", "全明細・ルール・AIメモリを完全削除（復元不可）"),
                             tint = MaterialTheme.colorScheme.error,
                             position = ListItemPosition.Bottom,
                             onClick = { showResetDialog = true },
@@ -572,7 +610,11 @@ fun SettingsAndVaultScreen(
                     }
                     Spacer(Modifier.height(14.dp))
                     Text(
-                        text = "Chaoxi Ledger · 端侧本地 AI 与 AES-256-GCM 离线加密存储",
+                        text = tr(
+                            "知账 ZhiZhang · 端侧本地 AI 与 AES-256-GCM 离线加密存储",
+                            "ZhiZhang · On-Device Local AI & AES-256-GCM Encrypted Storage",
+                            "知帳 ZhiZhang · 端末内ローカル AI & AES-256-GCM 暗号化保存",
+                        ),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 6.dp),

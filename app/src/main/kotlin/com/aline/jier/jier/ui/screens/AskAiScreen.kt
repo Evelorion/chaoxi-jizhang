@@ -91,6 +91,7 @@ import com.aline.jier.jier.model.ChatLink
 import com.aline.jier.jier.model.Currencies
 import com.aline.jier.jier.model.EntryType
 import com.aline.jier.jier.model.LedgerAiMessage
+import com.aline.jier.jier.model.tr
 import com.aline.jier.jier.ui.ChaoxiUiState
 import com.aline.jier.jier.ui.components.ChaoxiCard
 import com.aline.jier.jier.ui.components.ChaoxiTab
@@ -193,7 +194,7 @@ fun AskAiScreen(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    text = "问 AI · 账本助手",
+                    text = tr("问 AI · 账本助手", "Ask AI · Ledger Assistant", "AI に聞く · 家計簿アシスタント"),
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
                 )
@@ -214,7 +215,11 @@ fun AskAiScreen(
                             tint = MaterialTheme.colorScheme.primary,
                         )
                         Text(
-                            text = if (aiModelReady) "离线运行 · ${activeModel.name}" else "本地规则引擎在线 · 点击装千问",
+                            text = if (aiModelReady) {
+                                tr("离线运行 · ${activeModel.name}", "Offline Ready · ${activeModel.name}", "オフライン稼働 · ${activeModel.name}")
+                            } else {
+                                tr("本地规则引擎在线 · 点击装千问", "Rule Engine Ready · Tap to get Qwen", "ローカルルール稼働中・AIモデル導入")
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                         )
@@ -258,13 +263,17 @@ fun AskAiScreen(
                                 }
                             }
                             Column {
-                                Text("我是你的本地隐私财务助手", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                                Text("账本数据不离开手机 · 算法算数字，AI 懂人话", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(tr("我是你的本地隐私财务助手", "Your Private Local Finance Assistant", "端末内プライベート家計アシスタント"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                Text(tr("账本数据不离开手机 · 算法算数字，AI 懂人话", "Data stays on device · Exact math & natural AI", "データは端末外に出ず安全・正確な計算とAI理解"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                         Spacer(Modifier.height(12.dp))
                         Text(
-                            text = "你可以直接问：\n• 「这个月在餐饮花了多少？」\n• 「对比上个月呢？」\n• 「预算还剩多少，每天能花多少？」\n• 「帮我记一笔今天午饭花了35元」\n• 「把刚才那笔星巴克改成餐饮」",
+                            text = tr(
+                                "你可以直接问：\n• 「这个月在餐饮花了多少？」\n• 「对比上个月呢？」\n• 「预算还剩多少，每天能花多少？」\n• 「帮我记一笔今天午饭花了35元」\n• 「把刚才那笔星巴克改成餐饮」",
+                                "Try asking:\n• \"How much did I spend on food this month?\"\n• \"Compare with last month\"\n• \"How much budget is left per day?\"\n• \"Log lunch 35 yuan today\"\n• \"Change Starbucks category to Food\"",
+                                "質問例：\n• 「今月の食費はいくら？」\n• 「先月と比べると？」\n• 「残り予算と1日あたりの目安は？」\n• 「今日のランチ35元を記録して」\n• 「スターバックスを食費に変更」",
+                            ),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
