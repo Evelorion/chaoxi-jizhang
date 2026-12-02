@@ -5,6 +5,45 @@
 
 ---
 
+## [v3.5.0] — 2026-12-02
+
+### 核心特性与修复
+- **本地 AI 模型升级至 Qwen3.5 并修复中文流式乱码**：
+  - `LocalAiModel` 新增 `Qwen3.5-0.8B / 2B / 4B` 选项（支持非思考 `<think>\n\n</think>\n\n` prefill 快速输出与国内镜像下载）。
+  - `jni_wrapper.cpp` 新增 `consumeCompleteUtf8ToUtf16` 跨 Token UTF-8 累积缓冲区及 JNI `NewString` 直传 UTF-16，根治中文字符/Emoji 跨 BPE 边界切片导致的 `\uFFFD`（``）乱码与停止词泄露。
+- **跨通知语义联想与港币/中银香港生态适配**：
+  - 淘宝/电商前置消息与微信/支付宝/银行卡扣款按时间窗与语义串联（`RawNotificationStore` + `AiNotificationBrain`），自动提取平台、店铺与商品名并合并同笔流水。
+  - 新增中银香港（`com.bochk.app.aos`）、`BoC Pay+`、AlipayHK、PayMe、八达通等香港支付来源，打通微信跨境港币支出与银行入账的跨应用去重。
+- **AI 自动确认（告别繁琐手动确认）**：
+  - 「问 AI」指令记账/改分类/删账直接由 `ChaoxiViewModel.executeChatActionNow` 自动确认写入并提供快捷跳转胶囊；自动记账与历史待梳理条目自动确认归档。
+- **自定义收支分类**：
+  - 新增 `CustomCategory` 持久化模型与通用 `CustomCategoryCreatorDialog`，支持在记账底部表单（`➕ 自定义`）及设置「自定义收支分类」页面增删改自定义支出/收入分类，并与 AI 分类提示词及统计联动。
+- **自动联网实时汇率换算**：
+  - 新增 `ExchangeRateService`，解锁账本后自动从公共节点拉取 21 种外币实时汇率并在「多币种与实时汇率」页面展示数据源与更新时间；保留手动覆盖优先机制。
+- **创意总览顶部、丝滑动画与动态取色**：
+  - 总览顶部新增时段徽章、呼吸动效 AI/汇率状态微胶囊、极光渐变 + 潮汐波形 Hero 卡片与金额平滑滚动计数；升级全应用 Tab/叠加层/卡片弹簧动画；修复 Material You 动态取色表面层次。
+- **发行版可迁移签名与文档截图更新**：
+  - 支持从隔离密钥目录自动加载独立签名证书，优化 R8/ProGuard 规则并补齐实机截图与测试覆盖。
+
+---
+
+## [v3.0.0] — 2026-12-01
+
+### 架构与语言升级 · Flutter/Dart → 纯原生 Kotlin + Jetpack Compose
+- **全面迁移至原生 Android Kotlin**：移除 Flutter/Dart 依赖，主应用包重构为 Kotlin + Jetpack Compose + Material 3，`minSdk = 26`、`targetSdk = 36`、`compileSdk = 36`，包名保持 `com.aline.jier.jier` 以平滑兼容既有加密账本与通知存储。
+- **本地 Qwen3 JNI 引擎内置化**：将 `llama.cpp` 与 `jni_wrapper.cpp` 集成至 `app/src/main/cpp/`（CMake/NDK 编译 `libllama_jni.so`），保留 `qwen3-06b-q4` / `qwen3-06b-q8` / `qwen3-17b-q4` 下载校验与 `hf-mirror.com` 镜像回退。
+
+### UI 大改版（借鉴 PennyWise AI 设计语言）
+- **悬浮胶囊底栏 + 停靠式快捷按钮**：一级导航升级为 `总览 / 流水 / 问 AI / 计划 / 洞察`，右侧停靠式圆角方按钮随点击弹性形变。
+- **总览主卡升级**：首页主卡展示预算剩余或月度净结余、自绘 `WavyMeter` 波浪进度条、眼睛打码按钮、展开收支与订阅月压明细，以及「每日安全消费额度」胶囊入口。
+- **分组圆角列表与主题引擎**：引入 `GroupedList` / `GroupedRow` 2dp 间距无分割线卡片组，新增 8 套配色方案、AMOLED 纯黑模式、系统动态取色及「摇一摇隐藏金额」。
+
+### AI 交互升级
+- **「问 AI」成为独立一级标签页**：支持离线状态胶囊、动态建议问法、带语音输入的胶囊输入框、可点击的流水/计划跳转标签。
+- **内联确认草稿卡**：支持通过自然语言对话新增多笔流水、修改分类或删除指定流水，以确认卡片形式呈现并支持单笔编辑。
+
+---
+
 ## [v2.4.0] — 2026-10-17
 
 ### 修复 · 四个真机问题：通知抓不全 / 货币认错 / 后台不处理 / AI 存在感太低
