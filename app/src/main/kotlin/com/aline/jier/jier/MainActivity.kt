@@ -22,10 +22,14 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
@@ -324,17 +328,26 @@ private fun ChaoxiRootApp(
                                         }
                                     }
 
-                                    FloatingNavDock(
-                                        selectedTab = uiState.activeTab,
-                                        onSelectTab = viewModel::selectTab,
-                                        onQuickAdd = {
-                                            editingEntry = null
-                                            addVoiceMode = false
-                                            showAddSheet = true
-                                        },
-                                        onVoiceOrSync = { viewModel.syncAutoCaptureNow(silent = false) },
+                                    val density = LocalDensity.current
+                                    val isImeOpen = WindowInsets.ime.getBottom(density) >
+                                        WindowInsets.navigationBars.getBottom(density)
+                                    AnimatedVisibility(
+                                        visible = !isImeOpen,
+                                        enter = fadeIn(tween(150)) + slideInVertically(tween(180)) { it / 2 },
+                                        exit = fadeOut(tween(120)) + slideOutVertically(tween(140)) { it / 2 },
                                         modifier = Modifier.align(Alignment.BottomCenter),
-                                    )
+                                    ) {
+                                        FloatingNavDock(
+                                            selectedTab = uiState.activeTab,
+                                            onSelectTab = viewModel::selectTab,
+                                            onQuickAdd = {
+                                                editingEntry = null
+                                                addVoiceMode = false
+                                                showAddSheet = true
+                                            },
+                                            onVoiceOrSync = { viewModel.syncAutoCaptureNow(silent = false) },
+                                        )
+                                    }
                                 }
                             }
                         }
