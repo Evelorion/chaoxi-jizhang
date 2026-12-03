@@ -7,7 +7,9 @@
 #include <mutex>
 #include <ctime>
 #include <cstring>
+#include <chrono>
 #include <dlfcn.h>
+#include <sys/stat.h>
 #include <android/log.h>
 #include "llama.cpp/include/llama.h"
 #include "llama.cpp/ggml/include/ggml-backend.h"
@@ -346,6 +348,7 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeDetectGpu(
 }
 
 static std::string g_active_backend_desc;
+static std::string g_last_perf_summary;
 
 static void ensureGgmlBackendsLoaded() {
     if (ggml_backend_reg_count() > 0) {
@@ -380,6 +383,13 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeBackendInfo(
     return env->NewStringUTF(g_active_backend_desc.c_str());
 }
 
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeLastPerfSummary(
+        JNIEnv* env, jobject /* this */) {
+    std::lock_guard<std::mutex> lock(g_jni_mutex);
+    return env->NewStringUTF(g_last_perf_summary.c_str());
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeLoadModel(
     JNIEnv* env, jobject thiz,
@@ -394,14 +404,20 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeLoadModel(
     g_vocab = nullptr;
     g_n_past = 0;
     const char* model_path = env->GetStringUTFChars(path, nullptr);
-    LOGI("Loading model: %s (decodeThreads=%lld, batchThreads=%lld)",
-         model_path, static_cast<long long>(n_threads), static_cast<long long>(n_threads_batch));
+    struct stat st{};
+    long long file_bytes = (stat(model_path, &st) == 0) ? static_cast<long long>(st.st_size) : 0LL;
+    const bool is_large_model = file_bytes >= 1800000000LL;
 
-    // Model parameters: keep mmap + extra CPU buffer repacking enabled for ARM SIMD fast paths
+    LOGI("Loading model: %s (size=%lld, decodeThreads=%lld, batchThreads=%lld, extraBufts=%d)",
+         model_path, file_bytes, static_cast<long long>(n_threads), static_cast<long long>(n_threads_batch),
+         is_large_model ? 0 : 1);
+
+    // Model parameters: keep mmap enabled; disable CPU_REPACK extra heap copy on >=1.8GB (4B)
+    // models so Android avoids duplicating 2.4GB+ into anonymous heap & triggering zRAM swapping.
     llama_model_params model_params = llama_model_default_params();
     model_params.n_gpu_layers = n_gpu_layers;
     model_params.use_mmap = true;
-    model_params.use_extra_bufts = true;
+    model_params.use_extra_bufts = !is_large_model;
     
     // Load model
     g_model = llama_model_load_from_file(model_path, model_params);
@@ -555,6 +571,7 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeGenerate(
     llama_batch batch = llama_batch_init(max_batch_size, 0, 1);
 
     LOGI("Context size: %d", llama_n_ctx(g_ctx));
+    const auto prefill_start = std::chrono::steady_clock::now();
 
     while (tokens_processed < tokens.size()) {
         batch.n_tokens = 0;
@@ -584,7 +601,10 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeGenerate(
         tokens_processed += batch_size;
     }
 
-    LOGI("Decode successful! Processed %d total tokens", tokens_processed);
+    const auto prefill_end = std::chrono::steady_clock::now();
+    const double prefill_sec = std::chrono::duration<double>(prefill_end - prefill_start).count();
+    const double prefill_tps = (prefill_sec > 0.001) ? (tokens_processed / prefill_sec) : 0.0;
+    LOGI("Decode successful! Processed %d prompt tokens in %.2fs (%.1f t/s)", tokens_processed, prefill_sec, prefill_tps);
 
     // Update position counter after decoding the whole prompt
     g_n_past += tokens.size();
@@ -657,6 +677,8 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeGenerate(
 
     // Generation loop
     LOGI("Starting generation loop: max_tokens=%lld", static_cast<long long>(max_tokens));
+    const auto gen_start = std::chrono::steady_clock::now();
+    int generated_tokens = 0;
     for (int i = 0; i < max_tokens && !g_stop_flag; i++) {
         // Sample next token
         llama_token new_token_id = llama_sampler_sample(g_sampler, g_ctx, -1);
@@ -666,6 +688,8 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeGenerate(
             LOGI("EOS token detected, ending generation.");
             break;
         }
+
+        generated_tokens++;
 
         // Decode token to raw bytes (with dynamic sizing if piece > 256 bytes)
         int32_t length = llama_token_to_piece(g_vocab, new_token_id, piece_buf.data(), static_cast<int32_t>(piece_buf.size()), 0, true);
@@ -713,7 +737,15 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeGenerate(
 
         g_n_past++;
     }
-    LOGI("Generation loop finished.");
+    const auto gen_end = std::chrono::steady_clock::now();
+    const double gen_sec = std::chrono::duration<double>(gen_end - gen_start).count();
+    const double gen_tps = (gen_sec > 0.001 && generated_tokens > 0) ? (generated_tokens / gen_sec) : 0.0;
+    {
+        char perf_buf[128];
+        snprintf(perf_buf, sizeof(perf_buf), "首字读入 %.1f t/s · 生成 %.1f t/s", prefill_tps, gen_tps);
+        g_last_perf_summary = perf_buf;
+    }
+    LOGI("Generation loop finished: %d tokens in %.2fs (%.1f t/s)", generated_tokens, gen_sec, gen_tps);
 
     if (g_token_callback != nullptr) {
         env->DeleteGlobalRef(g_token_callback);

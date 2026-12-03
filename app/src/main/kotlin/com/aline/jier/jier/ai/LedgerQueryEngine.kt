@@ -175,12 +175,30 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
             )
         }
 
-        // 1. 当本地千问模型已就绪时，AI 大脑主控全局：语义理解（含错别字如“粘贴→昨天”）、调取精确账本切片、生成有理有据的回答！
+        val deepAi = needsDeepAiReasoning(trimmed)
+
+        // 1. 确定性高频问题（如问候、收支统计、预算余额等）先走毫秒级本地精确计算，
+        // 避免让 4B 大模型重跑数百 token；深度分析/建议/错别字/语义联想仍交由千问 AI 大脑处理。
+        if (!deepAi) {
+            handleSpecialTopicQuestion(trimmed, book)?.let { return it }
+
+            val ruleSpec = parseQueryByRules(trimmed)
+            if (ruleSpec != null) {
+                val effective = ruleSpec.mergedWith(lastQuerySpec)
+                val result = executeQuerySpec(effective, book, allowModelPolish = false)
+                if (result.links.isNotEmpty() || effective.intent in setOf(QueryIntent.sum, QueryIntent.count, QueryIntent.budget_status, QueryIntent.anomalies, QueryIntent.monthly_summary)) {
+                    lastQuerySpec = effective
+                    return result.copy(usedRuleFastPath = true, resolvedSpec = effective)
+                }
+            }
+        }
+
+        // 2. 当本地千问模型已就绪时，AI 大脑主控全局：语义理解（含错别字如“粘贴→昨天”）、常识联想与分析建议
         if (aiEngine.isReady(book.settings)) {
             orchestrateWithAiBrain(trimmed, book, history, onStreamChunk)?.let { return it }
         }
 
-        // 2. 离线/未装模型兜底：主题直答 + 规则快路径 + 模糊匹配 + 数据摘要
+        // 3. 离线/未装模型兜底：主题直答 + 规则快路径 + 模糊匹配 + 数据摘要
         handleSpecialTopicQuestion(trimmed, book)?.let { return it }
 
         val ruleSpec = parseQueryByRules(trimmed)
@@ -222,6 +240,16 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
 
         // 4. Tier 4: Dynamic, data-backed conversational reply (never a single canned sentence!)
         return buildDynamicOfflineReply(trimmed, book)
+    }
+
+    private fun needsDeepAiReasoning(question: String): Boolean {
+        val lower = question.lowercase()
+        val keywords = listOf(
+            "分析", "建议", "推荐", "为什么", "怎么", "如何", "原因",
+            "省钱", "优化", "合理", "评估", "预测", "习惯", "评价",
+            "总结一下", "深度", "对比", "趋势",
+        )
+        return keywords.any { lower.contains(it) }
     }
 
     /**
@@ -648,10 +676,14 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         val heroBudget = LedgerStatsEngine.overallHeroBudget(book, today)
         val subLoad = LedgerStatsEngine.subscriptionMonthlyLoad(book.subscriptions, book.settings)
         val netWorth = computeNetWorthCny(book)
-        val recentLimit = if (matchedEntries.isNotEmpty()) 6 else 12
-        val recentLines = book.entries.sortedByDescending { it.occurredAt }.take(recentLimit).joinToString("；") { e ->
-            val d = e.occurredLocalDateTime().toLocalDate()
-            "$d ${entryDisplayName(e)} ${Currencies.of(e.currency).format(e.amount)}(${AppCategories.byId(e.categoryId).name})"
+        val recentLimit = if (matchedEntries.isNotEmpty()) 0 else 6
+        val recentLines = if (recentLimit > 0) {
+            book.entries.sortedByDescending { it.occurredAt }.take(recentLimit).joinToString("；") { e ->
+                val d = e.occurredLocalDateTime().toLocalDate()
+                "$d ${entryDisplayName(e)} ${Currencies.of(e.currency).format(e.amount)}(${AppCategories.byId(e.categoryId).name})"
+            }
+        } else {
+            ""
         }
 
         return buildString {
@@ -694,11 +726,8 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
             "$who：${it.text.take(70)}"
         }
         val sys = buildString {
-            appendLine("你是「潮汐」本地隐私记账 AI 大脑，既要有智慧和生活常识推理能力，又要严格忠于真实账本数据：")
-            appendLine("1. 主动做常识关联与思考（例如用户问「有没有吃汉堡」→关联麦当劳/肯德基/汉堡王；问「喝咖啡」→关联星巴克/瑞幸；问「坐地铁」→关联港铁/八达通；问某类消费时点明你如何联想到的）；")
-            appendLine("2. 仔细核对下方「重点匹配流水」和「最近流水明细」，有相关记录就先给出明确肯定结论 + 具体日期/商户/金额 + 一句有价值的消费观察；")
-            appendLine("3. 严禁编造或猜未出现的交易；只有全部流水与常识关联均确实为 0 条时，才坦诚告知没有相关记录。")
-            appendLine("账本实时摘要：$digest")
+            appendLine("你是「潮汐」本地隐私记账助手。请基于以下真实账本数据简洁、准确地用中文回答，可做生活常识关联（如汉堡→麦当劳/肯德基，咖啡→星巴克/瑞幸），严禁编造未出现的交易：")
+            appendLine("账本摘要：$digest")
             if (extraGroundingFacts.isNotBlank()) {
                 appendLine(extraGroundingFacts)
             }
@@ -713,8 +742,8 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
                 model = model,
                 systemPrompt = sys,
                 userPrompt = userPrompt,
-                maxTokens = 260,
-                temperature = 0.35,
+                maxTokens = 140,
+                temperature = 0.3,
                 noThink = true,
             )
         }
@@ -723,8 +752,8 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
             model = model,
             systemPrompt = sys,
             userPrompt = userPrompt,
-            maxTokens = 260,
-            temperature = 0.35,
+            maxTokens = 140,
+            temperature = 0.3,
             noThink = true,
         ).collect { token ->
             acc.append(token)

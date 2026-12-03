@@ -52,9 +52,16 @@ object LlamaJniBridge {
         }
     }
 
+    fun lastPerfSummary(): String {
+        if (!nativeLibAvailable) return ""
+        return runCatching { nativeLastPerfSummary().trim() }.getOrDefault("")
+    }
+
     external fun nativeDetectGpu(outStats: LongArray): String?
 
     external fun nativeBackendInfo(): String
+
+    external fun nativeLastPerfSummary(): String
 
     external fun nativeLoadModel(
         path: String,
