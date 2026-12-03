@@ -20,6 +20,26 @@ data class CloudSyncOutcome(
     val mergedWithRemote: Boolean,
 )
 
+data class CloudBootstrapStatus(
+    val initialized: Boolean,
+    val allowSelfRegistration: Boolean,
+    val autoDiscoverNewVaults: Boolean,
+)
+
+data class CloudAccountAuthOutcome(
+    val sessionToken: String = "",
+    val username: String = "",
+    val displayName: String = "",
+    val role: String = "user",
+    val defaultVaultId: String = "",
+    val hasKeyBundle: Boolean = false,
+    val vaultIds: List<String> = emptyList(),
+    val masterKey: String = "",
+    val recoveryKeyJustCreated: String? = null,
+    val requires2fa: Boolean = false,
+    val pending2faTicket: String? = null,
+)
+
 class CloudSyncEngine(
     private val cipher: VaultCipher = VaultCipher(),
     private val json: Json = Json {
@@ -45,6 +65,197 @@ class CloudSyncEngine(
             if (!obj.optBoolean("ok", false)) error("Server returned ok=false")
             obj.optString("protocol", "cx2-e2ee")
         }
+    }
+
+    suspend fun fetchBootstrap(serverUrl: String): Result<CloudBootstrapStatus> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = normalizeBaseUrl(serverUrl)
+            val obj = httpJson("GET", "$base/api/v1/auth/bootstrap")
+            CloudBootstrapStatus(
+                initialized = obj.optBoolean("initialized", false),
+                allowSelfRegistration = obj.optBoolean("allowSelfRegistration", true),
+                autoDiscoverNewVaults = obj.optBoolean("autoDiscoverNewVaults", true),
+            )
+        }
+    }
+
+    suspend fun registerOrSetupAdmin(
+        serverUrl: String,
+        username: String,
+        displayName: String,
+        password: String,
+        isSetupAdmin: Boolean,
+    ): Result<CloudAccountAuthOutcome> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = normalizeBaseUrl(serverUrl)
+            val u = username.trim()
+            require(u.length >= 3) { "用户名至少 3 个字符" }
+            require(password.length >= 6) { "登录密码至少 6 位" }
+
+            val generated = cipher.createAccountKeyBundle(password)
+            val payload = JSONObject().apply {
+                put("username", u)
+                if (displayName.isNotBlank()) put("displayName", displayName.trim())
+                put("password", password)
+                put(
+                    "keyBundle",
+                    JSONObject().apply {
+                        put("wrappedByPassword", generated.wrappedByPassword)
+                        put("wrappedByRecovery", generated.wrappedByRecovery)
+                        put("recoveryAuthToken", generated.recoveryAuthToken)
+                    }
+                )
+            }
+            val endpoint = if (isSetupAdmin) "/api/v1/auth/setup-admin" else "/api/v1/auth/register"
+            val obj = httpJson("POST", "$base$endpoint", payload.toString())
+            parseSessionAuthResponse(obj, unwrapPassword = password, recoveryKey = generated.recoveryKey)
+        }
+    }
+
+    suspend fun loginAccount(
+        serverUrl: String,
+        username: String,
+        password: String,
+    ): Result<CloudAccountAuthOutcome> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = normalizeBaseUrl(serverUrl)
+            val u = username.trim()
+            require(u.isNotBlank() && password.isNotEmpty()) { "请输入用户名与登录密码" }
+            val payload = JSONObject().put("username", u).put("password", password)
+            val obj = httpJson("POST", "$base/api/v1/auth/login", payload.toString())
+            if (obj.optBoolean("requires2fa", false)) {
+                return@runCatching CloudAccountAuthOutcome(
+                    username = u,
+                    requires2fa = true,
+                    pending2faTicket = obj.optString("pendingTicket"),
+                )
+            }
+            parseSessionAuthResponse(obj, unwrapPassword = password)
+        }
+    }
+
+    suspend fun verify2faLogin(
+        serverUrl: String,
+        pendingTicket: String,
+        code: String,
+        passwordForUnwrap: String,
+    ): Result<CloudAccountAuthOutcome> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = normalizeBaseUrl(serverUrl)
+            require(code.isNotBlank()) { "请输入 6 位动态验证码或恢复码" }
+            val payload = JSONObject().put("pendingTicket", pendingTicket).put("code", code.trim())
+            val obj = httpJson("POST", "$base/api/v1/auth/login/2fa", payload.toString())
+            parseSessionAuthResponse(obj, unwrapPassword = passwordForUnwrap)
+        }
+    }
+
+    suspend fun recoverPasswordWithPrivateKey(
+        serverUrl: String,
+        username: String,
+        recoveryKey: String,
+        newPassword: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = normalizeBaseUrl(serverUrl)
+            val u = username.trim()
+            require(u.isNotBlank()) { "请输入用户名" }
+            require(newPassword.length >= 6) { "新登录密码至少 6 位" }
+            val (_, authToken) = cipher.deriveRecoverySecrets(recoveryKey)
+            val fetchObj = httpJson(
+                "POST",
+                "$base/api/v1/auth/recovery/fetch",
+                JSONObject().put("username", u).put("recoveryAuthToken", authToken).toString(),
+            )
+            val ticket = fetchObj.getString("recoveryTicket")
+            val wrappedByRecovery = fetchObj.getString("wrappedByRecovery")
+            val masterKey = cipher.unwrapMasterKeyWithRecoveryKey(wrappedByRecovery, recoveryKey)
+            val newWrappedByPass = cipher.wrapMasterKeyWithPassword(masterKey, newPassword)
+            httpJson(
+                "POST",
+                "$base/api/v1/auth/recovery/complete",
+                JSONObject()
+                    .put("recoveryTicket", ticket)
+                    .put("newPassword", newPassword)
+                    .put("wrappedByPassword", newWrappedByPass)
+                    .toString(),
+            )
+            Unit
+        }
+    }
+
+    suspend fun logoutSession(serverUrl: String, sessionToken: String) = withContext(Dispatchers.IO) {
+        runCatching {
+            if (sessionToken.isBlank()) return@runCatching
+            val base = normalizeBaseUrl(sessionUrlBase(serverUrl))
+            httpJson("POST", "$base/api/v1/auth/logout", "{}", bearer = sessionToken)
+        }
+    }
+
+    private fun sessionUrlBase(raw: String): String = raw.ifBlank { "http://localhost:8787" }
+
+    private fun parseSessionAuthResponse(
+        obj: JSONObject,
+        unwrapPassword: String,
+        recoveryKey: String? = null,
+    ): CloudAccountAuthOutcome {
+        val sessionToken = obj.getString("sessionToken")
+        val userObj = obj.getJSONObject("user")
+        val vaultsArr = obj.optJSONArray("vaults")
+        val vaultIds = buildList {
+            if (vaultsArr != null) {
+                for (i in 0 until vaultsArr.length()) {
+                    vaultsArr.optJSONObject(i)?.optString("vaultId")?.takeIf { it.isNotBlank() }?.let(::add)
+                }
+            }
+        }
+        val keyBundleObj = obj.optJSONObject("keyBundle")
+        val wrappedByPass = keyBundleObj?.optString("wrappedByPassword").orEmpty()
+        val masterKey = if (wrappedByPass.startsWith("cx2:") && unwrapPassword.isNotEmpty()) {
+            cipher.unwrapMasterKeyWithPassword(wrappedByPass, unwrapPassword)
+        } else {
+            ""
+        }
+        return CloudAccountAuthOutcome(
+            sessionToken = sessionToken,
+            username = userObj.optString("username"),
+            displayName = userObj.optString("displayName"),
+            role = userObj.optString("role", "user"),
+            defaultVaultId = userObj.optString("defaultVaultId"),
+            hasKeyBundle = userObj.optBoolean("hasKeyBundle", wrappedByPass.startsWith("cx2:")),
+            vaultIds = vaultIds,
+            masterKey = masterKey,
+            recoveryKeyJustCreated = recoveryKey,
+        )
+    }
+
+    private fun httpJson(
+        method: String,
+        urlString: String,
+        bodyText: String? = null,
+        bearer: String? = null,
+    ): JSONObject {
+        val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            if (!bearer.isNullOrBlank()) setRequestProperty("Authorization", "Bearer $bearer")
+            if (bodyText != null) {
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
+            connectTimeout = 10_000
+            readTimeout = 20_000
+        }
+        if (bodyText != null) {
+            conn.outputStream.use { it.write(bodyText.toByteArray(Charsets.UTF_8)) }
+        }
+        val code = conn.responseCode
+        val resp = (if (code in 200..299) conn.inputStream else conn.errorStream)
+            ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+        conn.disconnect()
+        if (code !in 200..299) {
+            val detail = runCatching { JSONObject(resp).optString("error") }.getOrDefault(resp)
+            error("HTTP $code: $detail")
+        }
+        return if (resp.isBlank()) JSONObject() else JSONObject(resp)
     }
 
     suspend fun pullAndMerge(

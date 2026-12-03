@@ -184,6 +184,43 @@ class VaultStorage(private val context: Context) {
             .apply()
     }
 
+    fun saveCloudAccountSession(
+        sessionToken: String,
+        username: String,
+        displayName: String,
+        role: String,
+        hasKeyBundle: Boolean,
+        masterKey: String?,
+    ) {
+        biometricPrefs.edit().apply {
+            putString(KEY_CLOUD_SESSION_TOKEN, sessionToken)
+            putString(KEY_CLOUD_USERNAME, username)
+            putString(KEY_CLOUD_DISPLAY_NAME, displayName)
+            putString(KEY_CLOUD_ROLE, role)
+            putBoolean(KEY_CLOUD_HAS_KEY_BUNDLE, hasKeyBundle)
+            if (!masterKey.isNullOrBlank()) {
+                putString(KEY_CLOUD_E2EE_PASSPHRASE, masterKey)
+            }
+        }.apply()
+    }
+
+    fun getCloudSessionToken(): String = biometricPrefs.getString(KEY_CLOUD_SESSION_TOKEN, "") ?: ""
+    fun getCloudUsername(): String = biometricPrefs.getString(KEY_CLOUD_USERNAME, "") ?: ""
+    fun getCloudDisplayName(): String = biometricPrefs.getString(KEY_CLOUD_DISPLAY_NAME, "") ?: ""
+    fun getCloudRole(): String = biometricPrefs.getString(KEY_CLOUD_ROLE, "") ?: ""
+    fun getCloudHasKeyBundle(): Boolean = biometricPrefs.getBoolean(KEY_CLOUD_HAS_KEY_BUNDLE, false)
+
+    fun clearCloudAccountSession() {
+        biometricPrefs.edit()
+            .remove(KEY_CLOUD_SESSION_TOKEN)
+            .remove(KEY_CLOUD_USERNAME)
+            .remove(KEY_CLOUD_DISPLAY_NAME)
+            .remove(KEY_CLOUD_ROLE)
+            .remove(KEY_CLOUD_HAS_KEY_BUNDLE)
+            .remove(KEY_CLOUD_E2EE_PASSPHRASE)
+            .apply()
+    }
+
     suspend fun authenticateBiometric(activity: FragmentActivity, title: String = "生物识别解锁知账"): Boolean =
         suspendCancellableCoroutine { cont ->
             val executor = ContextCompat.getMainExecutor(activity)
@@ -467,5 +504,10 @@ class VaultStorage(private val context: Context) {
         const val KEY_BIOMETRIC_PASSPHRASE = "vault_biometric_passphrase"
         const val KEY_CLOUD_SYNC_TOKEN = "cloud_sync_token"
         const val KEY_CLOUD_E2EE_PASSPHRASE = "cloud_e2ee_passphrase"
+        const val KEY_CLOUD_SESSION_TOKEN = "cloud_session_token"
+        const val KEY_CLOUD_USERNAME = "cloud_username"
+        const val KEY_CLOUD_DISPLAY_NAME = "cloud_display_name"
+        const val KEY_CLOUD_ROLE = "cloud_role"
+        const val KEY_CLOUD_HAS_KEY_BUNDLE = "cloud_has_key_bundle"
     }
 }

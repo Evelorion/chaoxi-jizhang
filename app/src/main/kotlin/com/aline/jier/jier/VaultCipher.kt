@@ -2,7 +2,9 @@ package com.aline.jier.jier
 
 import android.util.Base64
 import com.aline.esa.crypto.SecureMessageCipher
+import org.json.JSONObject
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
@@ -64,7 +66,94 @@ class VaultCipher(
         return SecretKeySpec(factory.generateSecret(spec).encoded, KEY_ALGORITHM)
     }
 
+    // ── Mode 2 Zero-Knowledge Key Envelope & Recovery Private Key ─────────
+
+    data class GeneratedKeyBundle(
+        val masterKey: String,
+        val recoveryKey: String,
+        val wrappedByPassword: String,
+        val wrappedByRecovery: String,
+        val recoveryAuthToken: String,
+    )
+
+    fun generateMasterKey(): String {
+        val raw = ByteArray(32).also(secureRandom::nextBytes)
+        return Base64.encodeToString(raw, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+    }
+
+    fun generateRecoveryKey(): String {
+        val bytes = ByteArray(40).also(secureRandom::nextBytes)
+        val chars = CharArray(bytes.size) { i ->
+            RECOVERY_ALPHABET[(bytes[i].toInt() and 0xFF) % RECOVERY_ALPHABET.length]
+        }
+        return (0 until chars.size step 5).joinToString("-", prefix = "ZZRK-") { start ->
+            String(chars, start, 5)
+        }
+    }
+
+    fun normalizeRecoveryKey(raw: String): String {
+        val cleaned = raw.trim().uppercase().replace(Regex("[^A-Z0-9]"), "")
+        val body = if (cleaned.startsWith("ZZRK")) cleaned.removePrefix("ZZRK") else cleaned
+        require(body.length >= 32) { "恢复私钥格式不正确（应为 ZZRK- 开头完整私钥）" }
+        return "ZZRK-$body"
+    }
+
+    private fun sha256Hex(text: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(StandardCharsets.UTF_8))
+        return digest.joinToString("") { b -> "%02x".format(b) }
+    }
+
+    private fun derivePasswordWrapSecret(password: String): String =
+        sha256Hex("zz-local-pass-kek-v1:$password")
+
+    fun deriveRecoverySecrets(recoveryKey: String): Pair<String, String> {
+        val norm = normalizeRecoveryKey(recoveryKey)
+        val wrapSecret = sha256Hex("zz-rec-wrap-v1:$norm")
+        val authToken = sha256Hex("zz-rec-auth-v1:$norm")
+        return wrapSecret to authToken
+    }
+
+    fun wrapMasterKeyWithPassword(masterKey: String, password: String): String {
+        val payload = JSONObject().put("v", 1).put("k", masterKey).toString()
+        return encrypt(payload, derivePasswordWrapSecret(password))
+    }
+
+    fun unwrapMasterKeyWithPassword(wrappedByPassword: String, password: String): String {
+        return runCatching {
+            val plain = decrypt(wrappedByPassword, derivePasswordWrapSecret(password))
+            JSONObject(plain).getString("k").takeIf { it.isNotBlank() } ?: error("Empty key")
+        }.getOrElse {
+            throw IllegalStateException("无法用登录密码解封本地主密钥")
+        }
+    }
+
+    fun unwrapMasterKeyWithRecoveryKey(wrappedByRecovery: String, recoveryKey: String): String {
+        val (wrapSecret, _) = deriveRecoverySecrets(recoveryKey)
+        return runCatching {
+            val plain = decrypt(wrappedByRecovery, wrapSecret)
+            JSONObject(plain).getString("k").takeIf { it.isNotBlank() } ?: error("Empty key")
+        }.getOrElse {
+            throw IllegalStateException("恢复私钥解密失败，请核对是否完整输入")
+        }
+    }
+
+    fun createAccountKeyBundle(password: String): GeneratedKeyBundle {
+        val masterKey = generateMasterKey()
+        val recoveryKey = generateRecoveryKey()
+        val (wrapSecret, authToken) = deriveRecoverySecrets(recoveryKey)
+        val wrappedByPassword = wrapMasterKeyWithPassword(masterKey, password)
+        val wrappedByRecovery = encrypt(JSONObject().put("v", 1).put("k", masterKey).toString(), wrapSecret)
+        return GeneratedKeyBundle(
+            masterKey = masterKey,
+            recoveryKey = recoveryKey,
+            wrappedByPassword = wrappedByPassword,
+            wrappedByRecovery = wrappedByRecovery,
+            recoveryAuthToken = authToken,
+        )
+    }
+
     private companion object {
+        const val RECOVERY_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
         const val PREFIX = "cx2:"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
         const val KEY_ALGORITHM = "AES"

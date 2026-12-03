@@ -26,9 +26,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -46,6 +48,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,6 +57,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -997,20 +1003,58 @@ fun AiBrainConsolePage(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun CloudSyncSettingsPage(
     uiState: ChaoxiUiState,
     onBack: () -> Unit,
     onSaveConfig: (String, String, String, String) -> Unit,
     onTestConnection: (String) -> Unit,
+    onFetchBootstrap: (String) -> Unit,
+    onLoginAccount: (String, String, String) -> Unit,
+    onSubmit2fa: (String, String) -> Unit,
+    onRegisterAccount: (String, String, String, String, Boolean) -> Unit,
+    onRecoverPassword: (String, String, String, String) -> Unit,
+    onLogoutAccount: () -> Unit,
+    onDismissRecoveryKey: () -> Unit,
+    onNotify: (String) -> Unit,
     onPushSync: (String, String, String, String) -> Unit,
     onPullSync: (String, String, String, String) -> Unit,
 ) {
     val settings = uiState.book.settings
+    val clipboard = LocalClipboardManager.current
+    var syncMode by remember(uiState.cloudSessionToken) {
+        mutableStateOf(if (uiState.cloudSessionToken.isNotBlank() || uiState.cloudSyncToken.isBlank()) "account" else "token")
+    }
+    var accountAction by remember { mutableStateOf("login") }
     var serverUrl by remember(settings.cloudServerUrl) { mutableStateOf(settings.cloudServerUrl) }
     var vaultId by remember(settings.cloudVaultId) { mutableStateOf(settings.cloudVaultId.ifBlank { "my-ledger" }) }
     var syncToken by remember(uiState.cloudSyncToken) { mutableStateOf(uiState.cloudSyncToken) }
     var e2eePass by remember(uiState.cloudPassphrase) { mutableStateOf(uiState.cloudPassphrase) }
+    var useCustomOverridePass by remember { mutableStateOf(false) }
+
+    // Account login/register/recover inputs
+    var username by remember(uiState.cloudUsername) { mutableStateOf(uiState.cloudUsername) }
+    var displayName by remember { mutableStateOf("") }
+    var loginPassword by remember { mutableStateOf("") }
+    var twoFactorCode by remember { mutableStateOf("") }
+    var recoveryKeyInput by remember { mutableStateOf("") }
+    var recoveryNewPassword by remember { mutableStateOf("") }
+
+    LaunchedEffect(serverUrl) {
+        val trimmed = serverUrl.trim()
+        if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+            onFetchBootstrap(trimmed)
+        }
+    }
+
+    LaunchedEffect(uiState.cloudInitialized) {
+        if (uiState.cloudInitialized == false) {
+            accountAction = "setup-admin"
+        } else if (uiState.cloudInitialized == true && accountAction == "setup-admin") {
+            accountAction = "login"
+        }
+    }
 
     val timeLabel = remember(settings.cloudLastSyncedAtMillis) {
         if (settings.cloudLastSyncedAtMillis <= 0L) "" else {
@@ -1029,16 +1073,16 @@ fun CloudSyncSettingsPage(
         item {
             ChaoxiCard(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)) {
                 Text(
-                    tr("端到端零知识加密架构", "Zero-Knowledge End-to-End Encryption", "ゼロ知識エンドツーエンド暗号化"),
+                    tr("零知识主密钥信封 & 私钥恢复", "Zero-Knowledge Master Key & Recovery", "ゼロ知識マスターキー暗号化"),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
                     tr(
-                        "账本在手机本地先使用 PBKDF2-SHA256 + AES-256-GCM 加密为 cx2 密文再上传；网页前端同样只在浏览器本地解密，云服务器看不到任何金额、商户或明细。",
-                        "Encrypted locally with PBKDF2-SHA256 + AES-256-GCM before upload. The server and Web frontend only exchange ciphertext.",
-                        "端末内で AES-256-GCM 暗号化してから送信します。サーバーは平文データに一切アクセスできません。",
+                        "注册/登录后在手机本地自动生成主密钥并封装；平时直接登录即可自动解封同步，忘记登录密码时全网仅可通过注册恢复私钥（ZZRK-...）重置。",
+                        "Login unwraps your local Master Key automatically. Only your offline Recovery Private Key can reset a forgotten password.",
+                        "ログインでローカル暗号キーを自動復号。パスワード忘れ時はオフライン復旧秘密鍵でのみ再設定可能です。",
                     ),
                     style = MaterialTheme.typography.bodySmall,
                 )
@@ -1061,83 +1105,407 @@ fun CloudSyncSettingsPage(
             }
         }
 
+        if (!uiState.cloudNewRecoveryKey.isNullOrBlank()) {
+            item {
+                ChaoxiCard(containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Default.Key, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                            Text(
+                                tr("请立即保存你的唯一恢复私钥", "Save Your Recovery Private Key", "復旧秘密鍵を今すぐ保管してください"),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        Text(
+                            tr(
+                                "服务端不保存此私钥，忘记密码且丢失私钥将无人能找回账本：",
+                                "The server never stores this key. If lost alongside your password, data cannot be recovered:",
+                                "サーバーはこの鍵を保存しません。パスワードと併せて紛失すると復元不能です:",
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                uiState.cloudNewRecoveryKey,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(10.dp),
+                            )
+                        }
+                        val copiedMsg = tr("已复制恢复私钥", "Recovery key copied", "コピーしました")
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(uiState.cloudNewRecoveryKey))
+                                    onNotify(copiedMsg)
+                                },
+                                modifier = Modifier.weight(1f),
+                                shape = CircleShape,
+                            ) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(tr("复制私钥", "Copy", "コピー"))
+                            }
+                            Button(
+                                onClick = onDismissRecoveryKey,
+                                modifier = Modifier.weight(1f),
+                                shape = CircleShape,
+                            ) {
+                                Text(tr("我已妥善保存", "Saved", "保管完了"))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = syncMode == "account",
+                    onClick = { syncMode = "account" },
+                    label = { Text(tr("账号模式（推荐）", "Account (Recommended)", "アカウントモード")) },
+                )
+                FilterChip(
+                    selected = syncMode == "token",
+                    onClick = { syncMode = "token" },
+                    label = { Text(tr("令牌直连（旧模式）", "Sync Token", "トークン直結")) },
+                )
+            }
+        }
+
         item {
             ChaoxiCard {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = serverUrl,
-                        onValueChange = { serverUrl = it },
-                        label = { Text(tr("云端服务器地址", "Server URL", "サーバー URL")) },
-                        placeholder = { Text("https://ledger.example.com") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = vaultId,
-                        onValueChange = { vaultId = it },
-                        label = { Text(tr("账本 ID (Vault ID)", "Vault ID", "台帳 ID")) },
-                        placeholder = { Text("my-ledger") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = syncToken,
-                        onValueChange = { syncToken = it },
-                        label = { Text(tr("访问令牌 (Sync Token，至少 4 位)", "Sync Access Token (4+ chars)", "アクセストークン")) },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = e2eePass,
-                        onValueChange = { e2eePass = it },
-                        label = { Text(tr("端到端加密口令（留空则沿用当前保险库口令）", "E2EE Passphrase (optional, defaults to vault passphrase)", "暗号化パスコード（空欄でボールト口令を使用）")) },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            onClick = { onSaveConfig(serverUrl, vaultId, syncToken, e2eePass) },
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = serverUrl,
+                            onValueChange = { serverUrl = it },
+                            label = { Text(tr("云端服务器地址", "Server URL", "サーバー URL")) },
+                            placeholder = { Text("https://your-domain.com") },
+                            singleLine = true,
                             modifier = Modifier.weight(1f),
-                            shape = CircleShape,
-                        ) {
-                            Text(tr("保存配置", "Save", "保存"))
-                        }
+                        )
                         FilledTonalButton(
                             onClick = { onTestConnection(serverUrl) },
                             enabled = !uiState.isCloudSyncing && serverUrl.isNotBlank(),
-                            modifier = Modifier.weight(1f),
                             shape = CircleShape,
                         ) {
-                            Text(tr("测试连接", "Test", "接続テスト"))
+                            Text(tr("测速", "Test", "テスト"))
                         }
                     }
 
-                    Button(
-                        onClick = { onPushSync(serverUrl, vaultId, syncToken, e2eePass) },
-                        enabled = !uiState.isCloudSyncing && serverUrl.isNotBlank() && syncToken.length >= 4,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = CircleShape,
-                    ) {
-                        if (uiState.isCloudSyncing) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                            Spacer(Modifier.width(8.dp))
+                    if (syncMode == "account") {
+                        if (uiState.cloudSessionToken.isBlank()) {
+                            // Not logged in: show Login / Register(or Setup Admin) / Recover tabs
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (uiState.cloudInitialized == false) {
+                                    FilterChip(
+                                        selected = accountAction == "setup-admin",
+                                        onClick = { accountAction = "setup-admin" },
+                                        label = { Text("初始化管理员") },
+                                    )
+                                } else {
+                                    FilterChip(
+                                        selected = accountAction == "login",
+                                        onClick = { accountAction = "login" },
+                                        label = { Text("账号登录") },
+                                    )
+                                    if (uiState.cloudAllowRegistration) {
+                                        FilterChip(
+                                            selected = accountAction == "register",
+                                            onClick = { accountAction = "register" },
+                                            label = { Text("注册账号") },
+                                        )
+                                    }
+                                    FilterChip(
+                                        selected = accountAction == "recover",
+                                        onClick = { accountAction = "recover" },
+                                        label = { Text("忘记密码(私钥恢复)") },
+                                    )
+                                }
+                            }
+
+                            if (!uiState.cloudPending2faTicket.isNullOrBlank()) {
+                                OutlinedTextField(
+                                    value = twoFactorCode,
+                                    onValueChange = { twoFactorCode = it },
+                                    label = { Text("2FA 6位动态码 或 备用恢复码") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Button(
+                                    onClick = { onSubmit2fa(serverUrl, twoFactorCode) },
+                                    enabled = !uiState.isCloudSyncing && serverUrl.isNotBlank() && twoFactorCode.isNotBlank(),
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = CircleShape,
+                                ) {
+                                    Text("提交 2FA 验证并解封")
+                                }
+                            } else if (accountAction == "recover") {
+                                OutlinedTextField(
+                                    value = username,
+                                    onValueChange = { username = it },
+                                    label = { Text("用户名") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                OutlinedTextField(
+                                    value = recoveryKeyInput,
+                                    onValueChange = { recoveryKeyInput = it },
+                                    label = { Text("注册时保存的恢复私钥 (ZZRK-...)") },
+                                    placeholder = { Text("ZZRK-XXXXX-XXXXX-...") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                OutlinedTextField(
+                                    value = recoveryNewPassword,
+                                    onValueChange = { recoveryNewPassword = it },
+                                    label = { Text("设置新登录密码 (至少 6 位)") },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Button(
+                                    onClick = {
+                                        onRecoverPassword(serverUrl, username, recoveryKeyInput, recoveryNewPassword)
+                                    },
+                                    enabled = !uiState.isCloudSyncing && serverUrl.isNotBlank() && username.isNotBlank() && recoveryKeyInput.isNotBlank() && recoveryNewPassword.length >= 6,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = CircleShape,
+                                ) {
+                                    Text("用恢复私钥验证并重置密码")
+                                }
+                            } else {
+                                OutlinedTextField(
+                                    value = username,
+                                    onValueChange = { username = it },
+                                    label = { Text("用户名") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                if (accountAction == "register" || accountAction == "setup-admin") {
+                                    OutlinedTextField(
+                                        value = displayName,
+                                        onValueChange = { displayName = it },
+                                        label = { Text("显示昵称（可选）") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                OutlinedTextField(
+                                    value = loginPassword,
+                                    onValueChange = { loginPassword = it },
+                                    label = { Text("登录密码 (至少 6 位)") },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Button(
+                                    onClick = {
+                                        if (accountAction == "login") {
+                                            onLoginAccount(serverUrl, username, loginPassword)
+                                        } else {
+                                            onRegisterAccount(
+                                                serverUrl,
+                                                username,
+                                                displayName,
+                                                loginPassword,
+                                                accountAction == "setup-admin",
+                                            )
+                                        }
+                                    },
+                                    enabled = !uiState.isCloudSyncing && serverUrl.isNotBlank() && username.isNotBlank() && loginPassword.length >= 6,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = CircleShape,
+                                ) {
+                                    if (uiState.isCloudSyncing) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                        Spacer(Modifier.width(8.dp))
+                                    }
+                                    Text(
+                                        when (accountAction) {
+                                            "setup-admin" -> "初始化管理员并生成恢复私钥"
+                                            "register" -> "注册账号并生成恢复私钥"
+                                            else -> "登录并自动解封主密钥"
+                                        }
+                                    )
+                                }
+                            }
                         } else {
-                            Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                        }
-                        Text(tr("加密推送并双向合并同步", "Push & Merge E2EE Sync", "暗号化アップロード & 双方向同期"))
-                    }
+                            // Logged in cleanly: show user card + vault selector + 1-tap sync
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            "${if (uiState.cloudRole == "admin") "👑 管理员" else "👤 用户"}：${uiState.cloudDisplayName.ifBlank { uiState.cloudUsername }} (@${uiState.cloudUsername})",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                        Text(
+                                            if (uiState.cloudHasKeyBundle && uiState.cloudPassphrase.isNotBlank()) {
+                                                "主密钥已本地自动解封 · 无需再输额外口令"
+                                            } else {
+                                                "已连接账号会话"
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
+                                    TextButton(onClick = onLogoutAccount) {
+                                        Text("退出", color = MaterialTheme.colorScheme.error)
+                                    }
+                                }
+                            }
 
-                    OutlinedButton(
-                        onClick = { onPullSync(serverUrl, vaultId, syncToken, e2eePass) },
-                        enabled = !uiState.isCloudSyncing && serverUrl.isNotBlank() && syncToken.length >= 4,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = CircleShape,
-                    ) {
-                        Text(tr("从云端拉取并合并到手机", "Pull & Merge from Cloud", "クラウドから取得してマージ"))
+                            OutlinedTextField(
+                                value = vaultId,
+                                onValueChange = { vaultId = it },
+                                label = { Text(tr("同步账本 ID (Vault ID)", "Vault ID", "台帳 ID")) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+
+                            if (uiState.cloudVaultList.isNotEmpty()) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    uiState.cloudVaultList.forEach { vid ->
+                                        FilterChip(
+                                            selected = vid == vaultId,
+                                            onClick = { vaultId = vid },
+                                            label = { Text(vid) },
+                                        )
+                                    }
+                                }
+                            }
+
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    "改用自定义/旧版账本独立口令",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Switch(checked = useCustomOverridePass, onCheckedChange = { useCustomOverridePass = it })
+                            }
+                            if (useCustomOverridePass) {
+                                OutlinedTextField(
+                                    value = e2eePass,
+                                    onValueChange = { e2eePass = it },
+                                    label = { Text("自定义账本独立加密口令") },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+
+                            val syncPassArg = if (useCustomOverridePass) e2eePass else ""
+                            Button(
+                                onClick = { onPushSync(serverUrl, vaultId, "", syncPassArg) },
+                                enabled = !uiState.isCloudSyncing && serverUrl.isNotBlank() && vaultId.trim().length >= 3,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = CircleShape,
+                            ) {
+                                if (uiState.isCloudSyncing) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    Spacer(Modifier.width(8.dp))
+                                } else {
+                                    Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                }
+                                Text(tr("加密推送并双向合并同步", "Push & Merge E2EE Sync", "暗号化アップロード & 双方向同期"))
+                            }
+
+                            OutlinedButton(
+                                onClick = { onPullSync(serverUrl, vaultId, "", syncPassArg) },
+                                enabled = !uiState.isCloudSyncing && serverUrl.isNotBlank() && vaultId.trim().length >= 3,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = CircleShape,
+                            ) {
+                                Text(tr("从云端拉取并合并到手机", "Pull & Merge from Cloud", "クラウドから取得してマージ"))
+                            }
+                        }
+                    } else {
+                        // Classic Sync Token Mode
+                        OutlinedTextField(
+                            value = vaultId,
+                            onValueChange = { vaultId = it },
+                            label = { Text(tr("账本 ID (Vault ID)", "Vault ID", "台帳 ID")) },
+                            placeholder = { Text("my-ledger") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = syncToken,
+                            onValueChange = { syncToken = it },
+                            label = { Text(tr("访问令牌 (Sync Token，至少 4 位)", "Sync Access Token (4+ chars)", "アクセストークン")) },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = e2eePass,
+                            onValueChange = { e2eePass = it },
+                            label = { Text(tr("端到端加密口令（留空则沿用当前保险库口令）", "E2EE Passphrase (optional, defaults to vault passphrase)", "暗号化パスコード（空欄でボールト口令を使用）")) },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = { onSaveConfig(serverUrl, vaultId, syncToken, e2eePass) },
+                                modifier = Modifier.weight(1f),
+                                shape = CircleShape,
+                            ) {
+                                Text(tr("保存配置", "Save", "保存"))
+                            }
+                            FilledTonalButton(
+                                onClick = { onTestConnection(serverUrl) },
+                                enabled = !uiState.isCloudSyncing && serverUrl.isNotBlank(),
+                                modifier = Modifier.weight(1f),
+                                shape = CircleShape,
+                            ) {
+                                Text(tr("测试连接", "Test", "接続テスト"))
+                            }
+                        }
+
+                        Button(
+                            onClick = { onPushSync(serverUrl, vaultId, syncToken, e2eePass) },
+                            enabled = !uiState.isCloudSyncing && serverUrl.isNotBlank() && syncToken.length >= 4,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = CircleShape,
+                        ) {
+                            if (uiState.isCloudSyncing) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(8.dp))
+                            } else {
+                                Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            Text(tr("加密推送并双向合并同步", "Push & Merge E2EE Sync", "暗号化アップロード & 双方向同期"))
+                        }
+
+                        OutlinedButton(
+                            onClick = { onPullSync(serverUrl, vaultId, syncToken, e2eePass) },
+                            enabled = !uiState.isCloudSyncing && serverUrl.isNotBlank() && syncToken.length >= 4,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = CircleShape,
+                        ) {
+                            Text(tr("从云端拉取并合并到手机", "Pull & Merge from Cloud", "クラウドから取得してマージ"))
+                        }
                     }
                 }
             }

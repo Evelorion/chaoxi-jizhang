@@ -217,6 +217,13 @@ private fun ChaoxiRootApp(
                                     onNotifyBanner = viewModel::showBanner,
                                     onSaveCloudConfig = viewModel::saveCloudConfig,
                                     onTestCloudConnection = viewModel::testCloudConnection,
+                                    onFetchCloudBootstrap = viewModel::fetchCloudBootstrap,
+                                    onCloudLogin = viewModel::loginCloudAccount,
+                                    onCloudSubmit2fa = viewModel::submitCloud2fa,
+                                    onCloudRegister = viewModel::registerCloudAccount,
+                                    onCloudRecoverPassword = viewModel::recoverCloudPassword,
+                                    onCloudLogout = viewModel::logoutCloudAccount,
+                                    onDismissCloudRecoveryKey = viewModel::dismissCloudRecoveryKey,
                                     onSyncCloudPush = viewModel::syncCloudPushOrMerge,
                                     onSyncCloudPull = viewModel::syncCloudPullAndMerge,
                                     onLockNow = {

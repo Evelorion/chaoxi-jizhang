@@ -105,6 +105,16 @@ data class ChaoxiUiState(
     val isCloudSyncing: Boolean = false,
     val cloudSyncToken: String = "",
     val cloudPassphrase: String = "",
+    val cloudSessionToken: String = "",
+    val cloudUsername: String = "",
+    val cloudDisplayName: String = "",
+    val cloudRole: String = "",
+    val cloudHasKeyBundle: Boolean = false,
+    val cloudInitialized: Boolean? = null,
+    val cloudAllowRegistration: Boolean = true,
+    val cloudVaultList: List<String> = emptyList(),
+    val cloudPending2faTicket: String? = null,
+    val cloudNewRecoveryKey: String? = null,
     val cloudStatusText: String = "",
     val brainTelemetry: BrainTelemetry = BrainTelemetry(),
     val stagedBrainCount: Int = 0,
@@ -119,6 +129,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
     val locationEngine = LocationEngine(application)
 
     private var sessionPassphrase: String? = null
+    private var pendingCloud2faPassword: String = ""
     private var bannerJob: Job? = null
     private var lockGraceJob: Job? = null
     private var capturePollingJob: Job? = null
@@ -131,6 +142,11 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
             biometricSaved = storage.hasSavedBiometricPassphrase(),
             cloudSyncToken = storage.getCloudSyncToken(),
             cloudPassphrase = storage.getCloudPassphrase(),
+            cloudSessionToken = storage.getCloudSessionToken(),
+            cloudUsername = storage.getCloudUsername(),
+            cloudDisplayName = storage.getCloudDisplayName(),
+            cloudRole = storage.getCloudRole(),
+            cloudHasKeyBundle = storage.getCloudHasKeyBundle(),
         )
     )
     val uiState: StateFlow<ChaoxiUiState> = _uiState.asStateFlow()
@@ -1208,8 +1224,14 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(isCloudSyncing = true, cloudStatusText = "正在测试连接…") }
             cloudSync.testHealth(serverUrl)
                 .onSuccess { proto ->
+                    val boot = cloudSync.fetchBootstrap(serverUrl).getOrNull()
                     _uiState.update {
-                        it.copy(isCloudSyncing = false, cloudStatusText = "连接正常（协议：$proto）")
+                        it.copy(
+                            isCloudSyncing = false,
+                            cloudInitialized = boot?.initialized ?: it.cloudInitialized,
+                            cloudAllowRegistration = boot?.allowSelfRegistration ?: it.cloudAllowRegistration,
+                            cloudStatusText = "连接正常（协议：$proto）",
+                        )
                     }
                     showBanner("云端服务器连接成功")
                 }
@@ -1222,15 +1244,195 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun fetchCloudBootstrap(serverUrl: String) {
+        if (serverUrl.isBlank()) return
+        viewModelScope.launch {
+            cloudSync.fetchBootstrap(serverUrl).onSuccess { boot ->
+                _uiState.update {
+                    it.copy(
+                        cloudInitialized = boot.initialized,
+                        cloudAllowRegistration = boot.allowSelfRegistration,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun applyCloudAuthSuccess(serverUrl: String, auth: com.aline.jier.jier.data.CloudAccountAuthOutcome) {
+        pendingCloud2faPassword = ""
+        val effectiveMasterKey = auth.masterKey.ifBlank { _uiState.value.cloudPassphrase }
+        storage.saveCloudAccountSession(
+            sessionToken = auth.sessionToken,
+            username = auth.username,
+            displayName = auth.displayName,
+            role = auth.role,
+            hasKeyBundle = auth.hasKeyBundle,
+            masterKey = effectiveMasterKey,
+        )
+        val chosenVault = _uiState.value.book.settings.cloudVaultId.takeIf { it.isNotBlank() }
+            ?: auth.defaultVaultId.ifBlank { auth.vaultIds.firstOrNull().orEmpty() }
+        updateSettings {
+            it.copy(
+                cloudServerUrl = serverUrl.trim().trimEnd('/'),
+                cloudVaultId = chosenVault,
+            )
+        }
+        _uiState.update {
+            it.copy(
+                isCloudSyncing = false,
+                cloudSessionToken = auth.sessionToken,
+                cloudUsername = auth.username,
+                cloudDisplayName = auth.displayName,
+                cloudRole = auth.role,
+                cloudHasKeyBundle = auth.hasKeyBundle,
+                cloudVaultList = auth.vaultIds,
+                cloudPassphrase = effectiveMasterKey,
+                cloudInitialized = true,
+                cloudPending2faTicket = null,
+                cloudNewRecoveryKey = auth.recoveryKeyJustCreated ?: it.cloudNewRecoveryKey,
+                cloudStatusText = if (auth.masterKey.isNotBlank()) {
+                    "已登录并自动解封端到端主密钥（${auth.displayName.ifBlank { auth.username }}）"
+                } else {
+                    "账号已登录（${auth.username}），可输入独立账本口令或沿用本机主口令"
+                },
+            )
+        }
+    }
+
+    fun loginCloudAccount(serverUrl: String, username: String, password: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCloudSyncing = true, cloudStatusText = "正在登录并本地解封主密钥…") }
+            cloudSync.loginAccount(serverUrl, username, password)
+                .onSuccess { res ->
+                    if (res.requires2fa && !res.pending2faTicket.isNullOrBlank()) {
+                        pendingCloud2faPassword = password
+                        _uiState.update {
+                            it.copy(
+                                isCloudSyncing = false,
+                                cloudPending2faTicket = res.pending2faTicket,
+                                cloudStatusText = "密码已验证！请输入 2FA 验证器 6 位动态码或恢复码",
+                            )
+                        }
+                    } else {
+                        applyCloudAuthSuccess(serverUrl, res)
+                        showBanner("云端账号登录成功")
+                    }
+                }
+                .onFailure { err ->
+                    pendingCloud2faPassword = ""
+                    _uiState.update {
+                        it.copy(isCloudSyncing = false, cloudStatusText = "登录失败：${err.message}")
+                    }
+                    showBanner("登录失败：${err.message}", isError = true)
+                }
+        }
+    }
+
+    fun submitCloud2fa(serverUrl: String, code: String) {
+        val ticket = _uiState.value.cloudPending2faTicket ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCloudSyncing = true, cloudStatusText = "正在校验 2FA 并解封主密钥…") }
+            cloudSync.verify2faLogin(serverUrl, ticket, code, pendingCloud2faPassword)
+                .onSuccess { res ->
+                    applyCloudAuthSuccess(serverUrl, res)
+                    showBanner("2FA 验证通过并已解封主密钥")
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(isCloudSyncing = false, cloudStatusText = "2FA 验证失败：${err.message}")
+                    }
+                    showBanner("2FA 验证失败：${err.message}", isError = true)
+                }
+        }
+    }
+
+    fun registerCloudAccount(
+        serverUrl: String,
+        username: String,
+        displayName: String,
+        password: String,
+        isSetupAdmin: Boolean,
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCloudSyncing = true, cloudStatusText = "正在本地生成主密钥与恢复私钥并注册…") }
+            cloudSync.registerOrSetupAdmin(serverUrl, username, displayName, password, isSetupAdmin)
+                .onSuccess { res ->
+                    applyCloudAuthSuccess(serverUrl, res)
+                    showBanner("注册成功！请立即保存生成的恢复私钥")
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(isCloudSyncing = false, cloudStatusText = "注册失败：${err.message}")
+                    }
+                    showBanner("注册失败：${err.message}", isError = true)
+                }
+        }
+    }
+
+    fun recoverCloudPassword(serverUrl: String, username: String, recoveryKey: String, newPassword: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCloudSyncing = true, cloudStatusText = "正在用恢复私钥校验并重封主密钥…") }
+            cloudSync.recoverPasswordWithPrivateKey(serverUrl, username, recoveryKey, newPassword)
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            isCloudSyncing = false,
+                            cloudStatusText = "密码已通过恢复私钥重置成功！请使用新密码登录",
+                        )
+                    }
+                    showBanner("密码已重置，请用新密码登录")
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(isCloudSyncing = false, cloudStatusText = "恢复失败：${err.message}")
+                    }
+                    showBanner("恢复失败：${err.message}", isError = true)
+                }
+        }
+    }
+
+    fun logoutCloudAccount() {
+        val url = _uiState.value.book.settings.cloudServerUrl
+        val token = _uiState.value.cloudSessionToken
+        storage.clearCloudAccountSession()
+        pendingCloud2faPassword = ""
+        _uiState.update {
+            it.copy(
+                cloudSessionToken = "",
+                cloudUsername = "",
+                cloudDisplayName = "",
+                cloudRole = "",
+                cloudHasKeyBundle = false,
+                cloudVaultList = emptyList(),
+                cloudPassphrase = "",
+                cloudPending2faTicket = null,
+                cloudNewRecoveryKey = null,
+                cloudStatusText = "已退出云端账号并清除本机缓存主密钥",
+            )
+        }
+        viewModelScope.launch {
+            if (url.isNotBlank() && token.isNotBlank()) {
+                cloudSync.logoutSession(url, token)
+            }
+        }
+    }
+
+    fun dismissCloudRecoveryKey() {
+        _uiState.update { it.copy(cloudNewRecoveryKey = null) }
+    }
+
     fun syncCloudPushOrMerge(serverUrl: String, vaultId: String, syncToken: String, e2eePassphrase: String) {
-        val effectivePass = e2eePassphrase.ifBlank { sessionPassphrase.orEmpty() }
-        storage.saveCloudCredentials(syncToken.trim(), e2eePassphrase)
+        val state = _uiState.value
+        val bearer = syncToken.trim().ifBlank { state.cloudSessionToken }
+        val effectivePass = e2eePassphrase.ifBlank { state.cloudPassphrase.ifBlank { sessionPassphrase.orEmpty() } }
+        val savedPass = e2eePassphrase.ifBlank { state.cloudPassphrase }
+        storage.saveCloudCredentials(syncToken.trim(), savedPass)
         viewModelScope.launch {
             _uiState.update { it.copy(isCloudSyncing = true, cloudStatusText = "正在本地加密并同步…") }
             cloudSync.pushOrMerge(
                 serverUrl = serverUrl,
                 vaultId = vaultId,
-                syncToken = syncToken,
+                syncToken = bearer,
                 passphrase = effectivePass,
                 localBook = _uiState.value.book,
             ).onSuccess { outcome ->
@@ -1239,7 +1441,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
                     it.copy(
                         isCloudSyncing = false,
                         cloudSyncToken = syncToken.trim(),
-                        cloudPassphrase = e2eePassphrase,
+                        cloudPassphrase = savedPass,
                         cloudStatusText = if (outcome.mergedWithRemote) {
                             "已与云端双向合并并推送至 v${outcome.remoteVersion}"
                         } else {
@@ -1258,14 +1460,17 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun syncCloudPullAndMerge(serverUrl: String, vaultId: String, syncToken: String, e2eePassphrase: String) {
-        val effectivePass = e2eePassphrase.ifBlank { sessionPassphrase.orEmpty() }
-        storage.saveCloudCredentials(syncToken.trim(), e2eePassphrase)
+        val state = _uiState.value
+        val bearer = syncToken.trim().ifBlank { state.cloudSessionToken }
+        val effectivePass = e2eePassphrase.ifBlank { state.cloudPassphrase.ifBlank { sessionPassphrase.orEmpty() } }
+        val savedPass = e2eePassphrase.ifBlank { state.cloudPassphrase }
+        storage.saveCloudCredentials(syncToken.trim(), savedPass)
         viewModelScope.launch {
             _uiState.update { it.copy(isCloudSyncing = true, cloudStatusText = "正在拉取云端密文并合并…") }
             cloudSync.pullAndMerge(
                 serverUrl = serverUrl,
                 vaultId = vaultId,
-                syncToken = syncToken,
+                syncToken = bearer,
                 passphrase = effectivePass,
                 localBook = _uiState.value.book,
             ).onSuccess { outcome ->
@@ -1274,7 +1479,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
                     it.copy(
                         isCloudSyncing = false,
                         cloudSyncToken = syncToken.trim(),
-                        cloudPassphrase = e2eePassphrase,
+                        cloudPassphrase = savedPass,
                         cloudStatusText = "已解密合并云端 v${outcome.remoteVersion}（共 ${outcome.mergedBook.entries.size} 笔）",
                     )
                 }
