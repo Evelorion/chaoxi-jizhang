@@ -131,6 +131,7 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
     try {
       const base = serverUrl.trim() || window.location.origin;
       let sessionData = authedSession;
+      const isFreshAccount = !sessionData && (accountAction === "setup-admin" || accountAction === "register");
 
       if (!sessionData) {
         if (!username.trim() || password.length < 6) {
@@ -144,22 +145,32 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
             displayName: displayName.trim() || undefined,
             password,
           });
+          setBootstrap((prev) =>
+            prev ? { ...prev, initialized: true } : { initialized: true, allowSelfRegistration: true, autoDiscoverNewVaults: true },
+          );
+          setAccountAction("login");
         } else if (accountAction === "register") {
           sessionData = await registerAccount(base, {
             username: username.trim(),
             displayName: displayName.trim() || undefined,
             password,
           });
+          setAccountAction("login");
         } else {
           sessionData = await loginAccount(base, username.trim(), password);
         }
         setAuthedSession(sessionData);
       }
 
-      const chosenVaultId =
-        authedSession && vaultId.trim()
-          ? vaultId.trim()
-          : sessionData.vaults[0]?.vaultId || sessionData.user.defaultVaultId;
+      const defaultId = sessionData.user.defaultVaultId;
+      const hasDefaultOnCloud = sessionData.vaults.some((v) => v.vaultId === defaultId);
+      const chosenVaultId = authedSession && vaultId.trim()
+        ? vaultId.trim()
+        : isFreshAccount
+          ? defaultId
+          : hasDefaultOnCloud
+            ? defaultId
+            : sessionData.vaults[0]?.vaultId || defaultId;
       setVaultId(chosenVaultId);
 
       const existsOnCloud = sessionData.vaults.some((v) => v.vaultId === chosenVaultId);
@@ -172,14 +183,58 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
         user: sessionData.user,
       };
 
-      await enterWorkspaceWithConn(conn, !existsOnCloud);
+      try {
+        await enterWorkspaceWithConn(conn, !existsOnCloud);
+      } catch (decryptErr) {
+        // If auto-claimed legacy vault has a different key and user's default personal vault doesn't exist yet,
+        // automatically initialize defaultVaultId with the user's passphrase instead of blocking entry!
+        if (chosenVaultId !== defaultId && !hasDefaultOnCloud) {
+          setVaultId(defaultId);
+          await enterWorkspaceWithConn({ ...conn, vaultId: defaultId }, true);
+          return;
+        }
+        throw decryptErr;
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "登录或解密失败";
       if (authedSession) {
-        setError(`账号已登录（${authedSession.user.username}），但本地解密失败：${msg}。若换了加密口令或需新建账本，可修改上方账本 ID 或口令重试。`);
+        setError(`账号已登录（${authedSession.user.username}），当前账本「${vaultId}」解密失败：${msg}。你可切换账本、输入对应口令，或直接初始化新账本进入。`);
       } else {
         setError(msg);
       }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleEnterAdminOrFreshWorkspace = async (overrideVaultId?: string) => {
+    if (!authedSession) return;
+    setError("");
+    setBusy(true);
+    try {
+      const base = serverUrl.trim() || window.location.origin;
+      const targetId = overrideVaultId || authedSession.user.defaultVaultId;
+      const exists = authedSession.vaults.some((v) => v.vaultId === targetId);
+      const conn: SyncConnection = {
+        serverUrl: base,
+        vaultId: targetId,
+        syncToken: "",
+        passphrase: passphrase.length >= 4 ? passphrase : `${authedSession.user.username}-local-key`,
+        sessionToken: authedSession.sessionToken,
+        user: authedSession.user,
+      };
+      if (!exists) {
+        await enterWorkspaceWithConn(conn, true);
+      } else {
+        const freshBook = createEmptyBook();
+        freshBook.settings.cloudSyncEnabled = true;
+        freshBook.settings.cloudServerUrl = base;
+        freshBook.settings.cloudVaultId = targetId;
+        freshBook.settings.userName = authedSession.user.displayName;
+        onUnlock(freshBook, conn, null);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "进入失败");
     } finally {
       setBusy(false);
     }
@@ -368,9 +423,11 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
             <div>
               <h2 style={{ margin: 0, fontSize: 20, fontWeight: 800, letterSpacing: "-0.02em" }}>
-                {accountAction === "setup-admin" && mode === "account"
-                  ? "初始化管理员账号"
-                  : t(lang, "登录知账工作台", "Unlock Cloud Vault", "ボールトを解除")}
+                {authedSession
+                  ? "解锁或新建个人账本"
+                  : accountAction === "setup-admin" && mode === "account"
+                    ? "初始化管理员账号"
+                    : t(lang, "登录知账工作台", "Unlock Cloud Vault", "ボールトを解除")}
               </h2>
               <div style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 3 }}>
                 账号认证归服务端 · 加密密钥永远留在本地
@@ -408,7 +465,7 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
 
           {mode === "account" && (
             <form onSubmit={handleAccountSubmit} style={{ display: "flex", flexDirection: "column", gap: 11 }}>
-              {bootstrap && !bootstrap.initialized && (
+              {!authedSession && bootstrap && !bootstrap.initialized && (
                 <div className="badge badge-ok" style={{ padding: "8px 11px", borderRadius: 10, whiteSpace: "normal", justifyContent: "flex-start" }}>
                   <Crown size={14} />
                   当前节点尚未设置管理员，请先创建首个管理员账号（含全套记账与管理权限）。
@@ -497,15 +554,19 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
                     </button>
                   </div>
                   <div className="field">
-                    <label>选择或输入账本 ID（会自动检测名下新库）</label>
+                    <label>选择或新建个人账本（会自动检测名下新库）</label>
                     {authedSession.vaults.length > 0 ? (
                       <select className="select mono" value={vaultId} onChange={(e) => setVaultId(e.target.value)}>
+                        {!authedSession.vaults.some((v) => v.vaultId === authedSession.user.defaultVaultId) && (
+                          <option value={authedSession.user.defaultVaultId}>
+                            新建个人账本：{authedSession.user.defaultVaultId}
+                          </option>
+                        )}
                         {authedSession.vaults.map((v) => (
                           <option key={v.vaultId} value={v.vaultId}>
                             {v.vaultId} (v{v.version} · {v.entryCount} 笔)
                           </option>
                         ))}
-                        <option value={authedSession.user.defaultVaultId}>新建/指定：{authedSession.user.defaultVaultId}</option>
                       </select>
                     ) : (
                       <input className="input mono" value={vaultId} onChange={(e) => setVaultId(e.target.value)} />
@@ -526,18 +587,35 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
               </div>
 
               <button className="btn btn-primary" type="submit" disabled={busy} style={{ padding: "12px 16px", marginTop: 4, width: "100%" }}>
-                {accountAction === "setup-admin" ? <Crown size={16} /> : <Lock size={16} />}
+                {authedSession ? <Lock size={16} /> : accountAction === "setup-admin" ? <Crown size={16} /> : <Lock size={16} />}
                 <span>
                   {busy
                     ? "正在验证并本地派生加密密钥…"
-                    : accountAction === "setup-admin"
-                      ? "初始化管理员并进入工作台"
-                      : accountAction === "register"
-                        ? "注册并初始化云端账本"
-                        : "登录并自动同步解锁"}
+                    : authedSession
+                      ? "解锁所选账本并进入工作台"
+                      : accountAction === "setup-admin"
+                        ? "初始化管理员并进入工作台"
+                        : accountAction === "register"
+                          ? "注册并初始化云端账本"
+                          : "登录并自动同步解锁"}
                 </span>
                 {!busy && <ArrowRight size={15} />}
               </button>
+
+              {authedSession && error && (
+                <button
+                  type="button"
+                  className="btn btn-soft"
+                  disabled={busy}
+                  onClick={() => void handleEnterAdminOrFreshWorkspace()}
+                  style={{ width: "100%", padding: "10px 14px", fontSize: 12.5 }}
+                >
+                  <PlusCircle size={14} />
+                  {authedSession.vaults.some((v) => v.vaultId === authedSession.user.defaultVaultId)
+                    ? "暂不解密旧库，直接以空白工作台进入（可进系统管理）"
+                    : `用当前口令初始化我的账本 (${authedSession.user.defaultVaultId}) 并直接进入`}
+                </button>
+              )}
 
               {isLocalHost && (
                 <button
