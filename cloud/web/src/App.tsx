@@ -62,6 +62,7 @@ import { UnlockView } from "./components/UnlockView";
 import { EntryModal } from "./components/EntryModal";
 import { CommandPalette } from "./components/CommandPalette";
 import { AdminConsole } from "./components/AdminConsole";
+import { SecurityPanel } from "./components/SecurityPanel";
 import { CategoryDonut, SpendAreaChart, BudgetWaveTank, MonthlyHeatmap, type HeatmapDay } from "./components/Charts";
 
 type TabKey = "overview" | "entries" | "plan" | "insights" | "sync" | "admin";
@@ -1272,6 +1273,7 @@ export const App: React.FC = () => {
           )}
 
           {tab === "sync" && (
+            <>
             <div className="grid-2">
               <section className="card" style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", gap: 18 }}>
                 <div>
@@ -1498,6 +1500,14 @@ export const App: React.FC = () => {
                 </div>
               </section>
             </div>
+            {conn?.sessionToken && (
+              <SecurityPanel
+                serverUrl={conn.serverUrl}
+                sessionToken={conn.sessionToken}
+                onNotify={notify}
+              />
+            )}
+            </>
           )}
           {tab === "admin" && isAdmin && conn?.sessionToken && conn.user && (
             <AdminConsole

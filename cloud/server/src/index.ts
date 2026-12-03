@@ -3,6 +3,15 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import {
+  buildOtpAuthUri,
+  generateRecoveryCodes,
+  generateTotpSecret,
+  toBase64Url,
+  verifyTotpCode,
+  verifyWebAuthnAssertion,
+  verifyWebAuthnRegistration,
+} from "./security.js";
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || "0.0.0.0";
@@ -75,8 +84,41 @@ db.exec(`
     target TEXT NOT NULL,
     detail TEXT NOT NULL DEFAULT ''
   );
+  CREATE TABLE IF NOT EXISTS user_totp (
+    user_id TEXT PRIMARY KEY,
+    secret TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    recovery_hashes TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS user_passkeys (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    label TEXT NOT NULL,
+    public_key_spki TEXT NOT NULL,
+    alg INTEGER NOT NULL,
+    sign_count INTEGER NOT NULL DEFAULT 0,
+    transports TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    last_used_at TEXT NOT NULL DEFAULT ''
+  );
+  CREATE TABLE IF NOT EXISTS webauthn_challenges (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL DEFAULT '',
+    challenge TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    rp_id TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS auth_pending_2fa (
+    ticket TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+  );
   CREATE INDEX IF NOT EXISTS idx_snapshots_vault ON vault_snapshots(vault_id, version DESC);
   CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+  CREATE INDEX IF NOT EXISTS idx_passkeys_user ON user_passkeys(user_id);
 `);
 
 function ensureColumn(table: string, col: string, ddl: string): void {
@@ -246,6 +288,80 @@ function sanitizeUser(u: UserRow) {
     maxSnapshots: u.max_snapshots,
     createdAt: u.created_at,
     lastLoginAt: u.last_login_at,
+  };
+}
+
+interface PasskeyRow {
+  id: string;
+  user_id: string;
+  label: string;
+  public_key_spki: string;
+  alg: number;
+  sign_count: number;
+  transports: string;
+  created_at: string;
+  last_used_at: string;
+}
+
+interface TotpRow {
+  user_id: string;
+  secret: string;
+  enabled: number;
+  recovery_hashes: string;
+  updated_at: string;
+}
+
+function resolveRpContext(req: http.IncomingMessage): { origin: string; rpId: string } {
+  const rawOrigin = typeof req.headers.origin === "string" && req.headers.origin.trim()
+    ? req.headers.origin.trim()
+    : `http://${req.headers.host || "localhost"}`;
+  const parsed = new URL(rawOrigin);
+  if (parsed.hostname === "127.0.0.1") {
+    throw new Error("浏览器 WebAuthn Passkey 要求域名访问，请改用 http://localhost:8787 或 https:// 域名");
+  }
+  return { origin: parsed.origin, rpId: parsed.hostname };
+}
+
+function createChallenge(userId: string, kind: "register" | "authenticate", rpId: string, origin: string) {
+  db.prepare("DELETE FROM webauthn_challenges WHERE expires_at < ?").run(new Date().toISOString());
+  const id = crypto.randomBytes(16).toString("hex");
+  const challenge = toBase64Url(crypto.randomBytes(32));
+  const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+  db.prepare(
+    "INSERT INTO webauthn_challenges (id, user_id, challenge, kind, rp_id, origin, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  ).run(id, userId, challenge, kind, rpId, origin, expiresAt);
+  return { id, challenge };
+}
+
+function consumeChallenge(id: string, expectedKind: "register" | "authenticate") {
+  const row = db.prepare("SELECT * FROM webauthn_challenges WHERE id = ? AND kind = ?").get(id, expectedKind) as
+    | { id: string; user_id: string; challenge: string; kind: string; rp_id: string; origin: string; expires_at: string }
+    | undefined;
+  db.prepare("DELETE FROM webauthn_challenges WHERE id = ?").run(id);
+  if (!row || Date.parse(row.expires_at) < Date.now()) {
+    throw new Error("Passkey 验证挑战已过期，请重试");
+  }
+  return row;
+}
+
+function getSecuritySummary(userId: string) {
+  const totp = db.prepare("SELECT enabled, recovery_hashes FROM user_totp WHERE user_id = ?").get(userId) as
+    | { enabled: number; recovery_hashes: string }
+    | undefined;
+  const passkeys = db
+    .prepare("SELECT id, label, alg, created_at, last_used_at FROM user_passkeys WHERE user_id = ? ORDER BY created_at DESC")
+    .all(userId) as Array<{ id: string; label: string; alg: number; created_at: string; last_used_at: string }>;
+  const recoveryCount = totp?.enabled ? (JSON.parse(totp.recovery_hashes || "[]") as string[]).length : 0;
+  return {
+    totpEnabled: Boolean(totp?.enabled),
+    recoveryRemaining: recoveryCount,
+    passkeys: passkeys.map((p) => ({
+      id: p.id,
+      label: p.label,
+      alg: p.alg,
+      createdAt: p.created_at,
+      lastUsedAt: p.last_used_at,
+    })),
   };
 }
 
@@ -534,8 +650,169 @@ export const server = http.createServer(async (req, res) => {
         sendJson(res, 403, { error: "该账号已被管理员停用" });
         return;
       }
+      const totp = db.prepare("SELECT enabled FROM user_totp WHERE user_id = ?").get(user.id) as { enabled: number } | undefined;
+      if (totp?.enabled) {
+        db.prepare("DELETE FROM auth_pending_2fa WHERE expires_at < ?").run(new Date().toISOString());
+        const ticket = "zz2fa_" + crypto.randomBytes(20).toString("hex");
+        const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+        db.prepare("INSERT INTO auth_pending_2fa (ticket, user_id, expires_at) VALUES (?, ?, ?)").run(
+          ticket,
+          user.id,
+          expiresAt,
+        );
+        sendJson(res, 200, {
+          requires2fa: true,
+          pendingTicket: ticket,
+          user: sanitizeUser(user),
+        });
+        return;
+      }
       const sessionToken = issueSession(user.id);
       writeAudit(user.username, "login", user.username, `Role=${user.role}`);
+      sendJson(res, 200, {
+        sessionToken,
+        user: sanitizeUser(user),
+        vaults: listUserVaultsAndAutoClaim(user),
+      });
+      return;
+    }
+
+    if (pathname === "/api/v1/auth/login/2fa" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      const pendingTicket = String(body.pendingTicket || "").trim();
+      const code = String(body.code || "").trim();
+      const pending = db.prepare("SELECT * FROM auth_pending_2fa WHERE ticket = ?").get(pendingTicket) as
+        | { ticket: string; user_id: string; expires_at: string }
+        | undefined;
+      if (!pending || Date.parse(pending.expires_at) < Date.now()) {
+        if (pending) db.prepare("DELETE FROM auth_pending_2fa WHERE ticket = ?").run(pendingTicket);
+        sendJson(res, 401, { error: "2FA 登录验证会话已过期，请重新输入密码" });
+        return;
+      }
+      const user = db.prepare("SELECT * FROM users WHERE id = ?").get(pending.user_id) as UserRow | undefined;
+      const totp = db.prepare("SELECT * FROM user_totp WHERE user_id = ? AND enabled = 1").get(pending.user_id) as TotpRow | undefined;
+      if (!user || user.disabled || !totp) {
+        sendJson(res, 403, { error: "账号或 2FA 状态异常" });
+        return;
+      }
+
+      let verified = verifyTotpCode(totp.secret, code);
+      let usedRecovery = false;
+      if (!verified) {
+        const cleanCode = code.toUpperCase().replace(/\s+/g, "");
+        const candidateHash = sha256Hex(cleanCode);
+        const hashes = JSON.parse(totp.recovery_hashes || "[]") as string[];
+        const idx = hashes.indexOf(candidateHash);
+        if (idx >= 0) {
+          verified = true;
+          usedRecovery = true;
+          hashes.splice(idx, 1);
+          db.prepare("UPDATE user_totp SET recovery_hashes = ?, updated_at = ? WHERE user_id = ?").run(
+            JSON.stringify(hashes),
+            new Date().toISOString(),
+            user.id,
+          );
+        }
+      }
+
+      if (!verified) {
+        sendJson(res, 401, { error: "动态验证码或备用恢复码不正确" });
+        return;
+      }
+      db.prepare("DELETE FROM auth_pending_2fa WHERE ticket = ?").run(pendingTicket);
+      const sessionToken = issueSession(user.id);
+      writeAudit(user.username, "login_2fa", user.username, usedRecovery ? "recovery_code" : "totp");
+      sendJson(res, 200, {
+        sessionToken,
+        user: sanitizeUser(user),
+        vaults: listUserVaultsAndAutoClaim(user),
+      });
+      return;
+    }
+
+    if (pathname === "/api/v1/auth/passkey/options" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      const username = typeof body.username === "string" ? body.username.trim() : "";
+      const { origin, rpId } = resolveRpContext(req);
+      let allowCredentials: Array<{ type: "public-key"; id: string; transports?: string[] }> = [];
+      let scopedUserId = "";
+      if (username) {
+        const u = db.prepare("SELECT id, disabled FROM users WHERE lower(username) = lower(?)").get(username) as
+          | { id: string; disabled: number }
+          | undefined;
+        if (!u || u.disabled) {
+          sendJson(res, 404, { error: "账号不存在或已停用" });
+          return;
+        }
+        const keys = db.prepare("SELECT id, transports FROM user_passkeys WHERE user_id = ?").all(u.id) as Array<{
+          id: string;
+          transports: string;
+        }>;
+        if (keys.length === 0) {
+          sendJson(res, 400, { error: "该账号尚未绑定任何 Passkey，请先用密码登录后在「云端与安全」绑定" });
+          return;
+        }
+        scopedUserId = u.id;
+        allowCredentials = keys.map((k) => ({
+          type: "public-key",
+          id: k.id,
+          transports: JSON.parse(k.transports || "[]") as string[],
+        }));
+      }
+      const ch = createChallenge(scopedUserId, "authenticate", rpId, origin);
+      sendJson(res, 200, {
+        challengeId: ch.id,
+        options: {
+          challenge: ch.challenge,
+          rpId,
+          allowCredentials,
+          userVerification: "preferred",
+          timeout: 60000,
+        },
+      });
+      return;
+    }
+
+    if (pathname === "/api/v1/auth/passkey/verify" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      const challengeId = String(body.challengeId || "");
+      const credential = (body.credential || {}) as {
+        id?: string;
+        response?: { clientDataJSON?: string; authenticatorData?: string; signature?: string };
+      };
+      const ch = consumeChallenge(challengeId, "authenticate");
+      const credId = String(credential.id || "");
+      const pk = db.prepare("SELECT * FROM user_passkeys WHERE id = ?").get(credId) as PasskeyRow | undefined;
+      if (!pk) {
+        sendJson(res, 404, { error: "未在服务器找到此 Passkey 凭证" });
+        return;
+      }
+      if (ch.user_id && pk.user_id !== ch.user_id) {
+        sendJson(res, 403, { error: "Passkey 与所选用户不匹配" });
+        return;
+      }
+      const user = db.prepare("SELECT * FROM users WHERE id = ?").get(pk.user_id) as UserRow | undefined;
+      if (!user || user.disabled) {
+        sendJson(res, 403, { error: "关联账号已停用或不存在" });
+        return;
+      }
+      const { newSignCount } = verifyWebAuthnAssertion({
+        clientDataJSON: String(credential.response?.clientDataJSON || ""),
+        authenticatorData: String(credential.response?.authenticatorData || ""),
+        signature: String(credential.response?.signature || ""),
+        expectedChallenge: ch.challenge,
+        expectedOrigin: ch.origin,
+        expectedRpId: ch.rp_id,
+        storedPublicKeyPem: pk.public_key_spki,
+        storedSignCount: pk.sign_count,
+      });
+      db.prepare("UPDATE user_passkeys SET sign_count = ?, last_used_at = ? WHERE id = ?").run(
+        newSignCount,
+        new Date().toISOString(),
+        pk.id,
+      );
+      const sessionToken = issueSession(user.id);
+      writeAudit(user.username, "login_passkey", user.username, `key=${pk.label}`);
       sendJson(res, 200, {
         sessionToken,
         user: sanitizeUser(user),
@@ -589,6 +866,191 @@ export const server = http.createServer(async (req, res) => {
       const hash = hashSecret(newPassword, salt).toString("hex");
       db.prepare("UPDATE users SET pass_salt = ?, pass_hash = ? WHERE id = ?").run(salt, hash, auth.user.id);
       writeAudit(auth.user.username, "change_password", auth.user.username);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    // ── Personal Security: Passkey (WebAuthn) & 2FA (TOTP) ────────────────
+    if (pathname === "/api/v1/me/security" && req.method === "GET") {
+      const auth = resolveAuth(req);
+      if (auth.kind !== "session") {
+        sendJson(res, 401, { error: "请先登录账号" });
+        return;
+      }
+      sendJson(res, 200, getSecuritySummary(auth.user.id));
+      return;
+    }
+
+    if (pathname === "/api/v1/me/2fa/setup" && req.method === "POST") {
+      const auth = resolveAuth(req);
+      if (auth.kind !== "session") {
+        sendJson(res, 401, { error: "请先登录账号" });
+        return;
+      }
+      const secret = generateTotpSecret();
+      const now = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO user_totp (user_id, secret, enabled, recovery_hashes, updated_at)
+         VALUES (?, ?, 0, '[]', ?)
+         ON CONFLICT(user_id) DO UPDATE SET secret = excluded.secret, enabled = 0, recovery_hashes = '[]', updated_at = excluded.updated_at`,
+      ).run(auth.user.id, secret, now);
+      const otpauthUri = buildOtpAuthUri(auth.user.username, secret);
+      sendJson(res, 200, { secret, otpauthUri });
+      return;
+    }
+
+    if (pathname === "/api/v1/me/2fa/enable" && req.method === "POST") {
+      const auth = resolveAuth(req);
+      if (auth.kind !== "session") {
+        sendJson(res, 401, { error: "请先登录账号" });
+        return;
+      }
+      const body = await readJsonBody(req);
+      const code = String(body.code || "").trim();
+      const row = db.prepare("SELECT * FROM user_totp WHERE user_id = ?").get(auth.user.id) as TotpRow | undefined;
+      if (!row) {
+        sendJson(res, 400, { error: "请先生成 2FA 密钥" });
+        return;
+      }
+      if (!verifyTotpCode(row.secret, code)) {
+        sendJson(res, 400, { error: "6 位动态验证码不正确，请确认验证器时间与输入" });
+        return;
+      }
+      const recoveryCodes = generateRecoveryCodes(8);
+      const recoveryHashes = recoveryCodes.map((c) => sha256Hex(c));
+      db.prepare("UPDATE user_totp SET enabled = 1, recovery_hashes = ?, updated_at = ? WHERE user_id = ?").run(
+        JSON.stringify(recoveryHashes),
+        new Date().toISOString(),
+        auth.user.id,
+      );
+      writeAudit(auth.user.username, "enable_2fa", auth.user.username);
+      sendJson(res, 200, { ok: true, recoveryCodes });
+      return;
+    }
+
+    if (pathname === "/api/v1/me/2fa/disable" && req.method === "POST") {
+      const auth = resolveAuth(req);
+      if (auth.kind !== "session") {
+        sendJson(res, 401, { error: "请先登录账号" });
+        return;
+      }
+      const body = await readJsonBody(req);
+      const password = typeof body.password === "string" ? body.password : "";
+      const code = typeof body.code === "string" ? body.code.trim() : "";
+      const row = db.prepare("SELECT * FROM user_totp WHERE user_id = ?").get(auth.user.id) as TotpRow | undefined;
+      const pwdOk = password.length > 0 && verifyToken(password, auth.user.pass_salt, auth.user.pass_hash);
+      const codeOk = Boolean(row && code.length > 0 && verifyTotpCode(row.secret, code));
+      if (!pwdOk && !codeOk) {
+        sendJson(res, 403, { error: "关闭 2FA 需输入登录密码或当前 6 位动态验证码" });
+        return;
+      }
+      db.prepare("DELETE FROM user_totp WHERE user_id = ?").run(auth.user.id);
+      writeAudit(auth.user.username, "disable_2fa", auth.user.username);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (pathname === "/api/v1/me/passkeys/register/options" && req.method === "POST") {
+      const auth = resolveAuth(req);
+      if (auth.kind !== "session") {
+        sendJson(res, 401, { error: "请先登录账号" });
+        return;
+      }
+      const { origin, rpId } = resolveRpContext(req);
+      const existingKeys = db
+        .prepare("SELECT id, transports FROM user_passkeys WHERE user_id = ?")
+        .all(auth.user.id) as Array<{ id: string; transports: string }>;
+      const ch = createChallenge(auth.user.id, "register", rpId, origin);
+      sendJson(res, 200, {
+        challengeId: ch.id,
+        options: {
+          challenge: ch.challenge,
+          rp: { id: rpId, name: "知账 ZhiZhang" },
+          user: {
+            id: toBase64Url(Buffer.from(auth.user.id, "utf8")),
+            name: auth.user.username,
+            displayName: auth.user.display_name,
+          },
+          pubKeyCredParams: [
+            { type: "public-key", alg: -7 },
+            { type: "public-key", alg: -257 },
+          ],
+          excludeCredentials: existingKeys.map((k) => ({
+            type: "public-key",
+            id: k.id,
+            transports: JSON.parse(k.transports || "[]") as string[],
+          })),
+          authenticatorSelection: {
+            residentKey: "preferred",
+            userVerification: "preferred",
+          },
+          timeout: 60000,
+          attestation: "none",
+        },
+      });
+      return;
+    }
+
+    if (pathname === "/api/v1/me/passkeys/register/verify" && req.method === "POST") {
+      const auth = resolveAuth(req);
+      if (auth.kind !== "session") {
+        sendJson(res, 401, { error: "请先登录账号" });
+        return;
+      }
+      const body = await readJsonBody(req);
+      const challengeId = String(body.challengeId || "");
+      const label = (typeof body.label === "string" && body.label.trim() ? body.label.trim() : "通行密钥 Passkey").slice(0, 48);
+      const credential = (body.credential || {}) as {
+        id?: string;
+        transports?: string[];
+        response?: { clientDataJSON?: string; attestationObject?: string };
+      };
+      const ch = consumeChallenge(challengeId, "register");
+      if (ch.user_id !== auth.user.id) {
+        sendJson(res, 403, { error: "Challenge 与当前用户不匹配" });
+        return;
+      }
+      const verified = verifyWebAuthnRegistration({
+        credentialId: String(credential.id || ""),
+        clientDataJSON: String(credential.response?.clientDataJSON || ""),
+        attestationObject: String(credential.response?.attestationObject || ""),
+        expectedChallenge: ch.challenge,
+        expectedOrigin: ch.origin,
+        expectedRpId: ch.rp_id,
+      });
+      const transportsJson = JSON.stringify(Array.isArray(credential.transports) ? credential.transports : []);
+      const now = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO user_passkeys (id, user_id, label, public_key_spki, alg, sign_count, transports, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        verified.credentialId,
+        auth.user.id,
+        label,
+        verified.publicKeySpkiPem,
+        verified.alg,
+        verified.signCount,
+        transportsJson,
+        now,
+      );
+      writeAudit(auth.user.username, "register_passkey", label, verified.credentialId.slice(0, 12));
+      sendJson(res, 201, {
+        ok: true,
+        passkey: { id: verified.credentialId, label, alg: verified.alg, createdAt: now, lastUsedAt: "" },
+      });
+      return;
+    }
+
+    const deletePasskeyMatch = pathname.match(/^\/api\/v1\/me\/passkeys\/([^/]+)$/);
+    if (deletePasskeyMatch && req.method === "DELETE") {
+      const auth = resolveAuth(req);
+      if (auth.kind !== "session") {
+        sendJson(res, 401, { error: "请先登录账号" });
+        return;
+      }
+      const credId = decodeURIComponent(deletePasskeyMatch[1]);
+      db.prepare("DELETE FROM user_passkeys WHERE id = ? AND user_id = ?").run(credId, auth.user.id);
+      writeAudit(auth.user.username, "delete_passkey", credId.slice(0, 12));
       sendJson(res, 200, { ok: true });
       return;
     }
@@ -711,13 +1173,38 @@ export const server = http.createServer(async (req, res) => {
         const counts = db
           .prepare("SELECT owner_user_id, COUNT(*) as cnt FROM vaults GROUP BY owner_user_id")
           .all() as Array<{ owner_user_id: string; cnt: number }>;
+        const totps = db
+          .prepare("SELECT user_id FROM user_totp WHERE enabled = 1")
+          .all() as Array<{ user_id: string }>;
+        const pkCounts = db
+          .prepare("SELECT user_id, COUNT(*) as cnt FROM user_passkeys GROUP BY user_id")
+          .all() as Array<{ user_id: string; cnt: number }>;
         const countMap = new Map(counts.map((c) => [c.owner_user_id, c.cnt]));
+        const totpSet = new Set(totps.map((t) => t.user_id));
+        const pkMap = new Map(pkCounts.map((p) => [p.user_id, p.cnt]));
         sendJson(res, 200, {
           users: users.map((u) => ({
             ...sanitizeUser(u),
             vaultCount: countMap.get(u.id) || 0,
+            totpEnabled: totpSet.has(u.id),
+            passkeyCount: pkMap.get(u.id) || 0,
           })),
         });
+        return;
+      }
+
+      const adminReset2faMatch = pathname.match(/^\/api\/v1\/admin\/users\/([^/]+)\/reset-2fa$/);
+      if (adminReset2faMatch && req.method === "POST") {
+        const targetId = decodeURIComponent(adminReset2faMatch[1]);
+        const targetUser = db.prepare("SELECT username FROM users WHERE id = ?").get(targetId) as { username: string } | undefined;
+        if (!targetUser) {
+          sendJson(res, 404, { error: "用户不存在" });
+          return;
+        }
+        db.prepare("DELETE FROM user_totp WHERE user_id = ?").run(targetId);
+        db.prepare("DELETE FROM auth_pending_2fa WHERE user_id = ?").run(targetId);
+        writeAudit(auth.user.username, "admin_reset_2fa", targetUser.username);
+        sendJson(res, 200, { ok: true });
         return;
       }
 
@@ -797,6 +1284,10 @@ export const server = http.createServer(async (req, res) => {
             return;
           }
           db.prepare("DELETE FROM sessions WHERE user_id = ?").run(targetId);
+          db.prepare("DELETE FROM user_totp WHERE user_id = ?").run(targetId);
+          db.prepare("DELETE FROM user_passkeys WHERE user_id = ?").run(targetId);
+          db.prepare("DELETE FROM webauthn_challenges WHERE user_id = ?").run(targetId);
+          db.prepare("DELETE FROM auth_pending_2fa WHERE user_id = ?").run(targetId);
           db.prepare("UPDATE vaults SET owner_user_id = '' WHERE owner_user_id = ?").run(targetId);
           db.prepare("DELETE FROM users WHERE id = ?").run(targetId);
           writeAudit(auth.user.username, "admin_delete_user", targetUser.username);

@@ -15,6 +15,36 @@ export interface CloudUser {
   createdAt: string;
   lastLoginAt: string;
   vaultCount?: number;
+  totpEnabled?: boolean;
+  passkeyCount?: number;
+}
+
+export interface PasskeyItem {
+  id: string;
+  label: string;
+  alg: number;
+  createdAt: string;
+  lastUsedAt: string;
+}
+
+export interface SecuritySummary {
+  totpEnabled: boolean;
+  recoveryRemaining: number;
+  passkeys: PasskeyItem[];
+}
+
+export interface AuthSessionPayload {
+  sessionToken: string;
+  user: CloudUser;
+  vaults: CloudVaultMeta[];
+}
+
+export interface LoginResult {
+  requires2fa?: boolean;
+  pendingTicket?: string;
+  sessionToken?: string;
+  user: CloudUser;
+  vaults?: CloudVaultMeta[];
 }
 
 export interface CloudVaultMeta {
@@ -138,11 +168,121 @@ export async function loginAccount(
   serverUrl: string,
   username: string,
   password: string,
-): Promise<{ sessionToken: string; user: CloudUser; vaults: CloudVaultMeta[] }> {
+): Promise<LoginResult> {
   return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/auth/login`, {
     method: "POST",
     body: JSON.stringify({ username, password }),
   });
+}
+
+export async function verify2faLogin(
+  serverUrl: string,
+  pendingTicket: string,
+  code: string,
+): Promise<AuthSessionPayload> {
+  return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/auth/login/2fa`, {
+    method: "POST",
+    body: JSON.stringify({ pendingTicket, code }),
+  });
+}
+
+export async function beginPasskeyLogin(
+  serverUrl: string,
+  username?: string,
+): Promise<{
+  challengeId: string;
+  options: {
+    challenge: string;
+    rpId: string;
+    allowCredentials: Array<{ type: "public-key"; id: string; transports?: string[] }>;
+    userVerification: UserVerificationRequirement;
+    timeout: number;
+  };
+}> {
+  return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/auth/passkey/options`, {
+    method: "POST",
+    body: JSON.stringify({ username: username || "" }),
+  });
+}
+
+export async function finishPasskeyLogin(
+  serverUrl: string,
+  challengeId: string,
+  credential: unknown,
+): Promise<AuthSessionPayload> {
+  return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/auth/passkey/verify`, {
+    method: "POST",
+    body: JSON.stringify({ challengeId, credential }),
+  });
+}
+
+export async function fetchMySecurity(serverUrl: string, sessionToken: string): Promise<SecuritySummary> {
+  return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/me/security`, {}, sessionToken);
+}
+
+export async function setupMy2fa(serverUrl: string, sessionToken: string): Promise<{ secret: string; otpauthUri: string }> {
+  return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/me/2fa/setup`, { method: "POST" }, sessionToken);
+}
+
+export async function enableMy2fa(
+  serverUrl: string,
+  sessionToken: string,
+  code: string,
+): Promise<{ ok: boolean; recoveryCodes: string[] }> {
+  return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/me/2fa/enable`, { method: "POST", body: JSON.stringify({ code }) }, sessionToken);
+}
+
+export async function disableMy2fa(
+  serverUrl: string,
+  sessionToken: string,
+  params: { password?: string; code?: string },
+): Promise<{ ok: boolean }> {
+  return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/me/2fa/disable`, { method: "POST", body: JSON.stringify(params) }, sessionToken);
+}
+
+export async function beginPasskeyRegister(
+  serverUrl: string,
+  sessionToken: string,
+): Promise<{
+  challengeId: string;
+  options: {
+    challenge: string;
+    rp: { id: string; name: string };
+    user: { id: string; name: string; displayName: string };
+    pubKeyCredParams: Array<{ type: "public-key"; alg: number }>;
+    excludeCredentials: Array<{ type: "public-key"; id: string; transports?: string[] }>;
+    authenticatorSelection: AuthenticatorSelectionCriteria;
+    timeout: number;
+    attestation: AttestationConveyancePreference;
+  };
+}> {
+  return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/me/passkeys/register/options`, { method: "POST" }, sessionToken);
+}
+
+export async function finishPasskeyRegister(
+  serverUrl: string,
+  sessionToken: string,
+  challengeId: string,
+  label: string,
+  credential: unknown,
+): Promise<{ ok: boolean; passkey: PasskeyItem }> {
+  return apiJson(
+    `${cleanBaseUrl(serverUrl)}/api/v1/me/passkeys/register/verify`,
+    { method: "POST", body: JSON.stringify({ challengeId, label, credential }) },
+    sessionToken,
+  );
+}
+
+export async function deleteMyPasskey(serverUrl: string, sessionToken: string, id: string): Promise<void> {
+  await apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/me/passkeys/${encodeURIComponent(id)}`, { method: "DELETE" }, sessionToken);
+}
+
+export async function adminResetUser2fa(serverUrl: string, sessionToken: string, userId: string): Promise<void> {
+  await apiJson(
+    `${cleanBaseUrl(serverUrl)}/api/v1/admin/users/${encodeURIComponent(userId)}/reset-2fa`,
+    { method: "POST" },
+    sessionToken,
+  );
 }
 
 export async function registerAccount(
