@@ -116,6 +116,20 @@ db.exec(`
     user_id TEXT NOT NULL,
     expires_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS user_key_bundles (
+    user_id TEXT PRIMARY KEY,
+    wrapped_by_password TEXT NOT NULL,
+    wrapped_by_recovery TEXT NOT NULL,
+    recovery_auth_salt TEXT NOT NULL,
+    recovery_auth_hash TEXT NOT NULL,
+    key_version INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS auth_recovery_tickets (
+    ticket TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+  );
   CREATE INDEX IF NOT EXISTS idx_snapshots_vault ON vault_snapshots(vault_id, version DESC);
   CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
   CREATE INDEX IF NOT EXISTS idx_passkeys_user ON user_passkeys(user_id);
@@ -342,6 +356,7 @@ function writeAudit(actor: string, action: string, target: string, detail = ""):
 }
 
 function sanitizeUser(u: UserRow) {
+  const kb = db.prepare("SELECT 1 FROM user_key_bundles WHERE user_id = ?").get(u.id);
   return {
     id: u.id,
     username: u.username,
@@ -351,9 +366,75 @@ function sanitizeUser(u: UserRow) {
     defaultVaultId: u.default_vault_id,
     maxVaults: u.max_vaults,
     maxSnapshots: u.max_snapshots,
+    hasKeyBundle: Boolean(kb),
     createdAt: u.created_at,
     lastLoginAt: u.last_login_at,
   };
+}
+
+interface KeyBundleRow {
+  user_id: string;
+  wrapped_by_password: string;
+  wrapped_by_recovery: string;
+  recovery_auth_salt: string;
+  recovery_auth_hash: string;
+  key_version: number;
+  updated_at: string;
+}
+
+function getKeyBundleForUser(userId: string) {
+  const row = db
+    .prepare("SELECT wrapped_by_password, key_version, updated_at FROM user_key_bundles WHERE user_id = ?")
+    .get(userId) as { wrapped_by_password: string; key_version: number; updated_at: string } | undefined;
+  if (!row) return null;
+  return {
+    wrappedByPassword: row.wrapped_by_password,
+    keyVersion: row.key_version,
+    updatedAt: row.updated_at,
+  };
+}
+
+function validateKeyBundleInput(raw: unknown): {
+  wrappedByPassword: string;
+  wrappedByRecovery: string;
+  recoveryAuthToken: string;
+} {
+  if (!raw || typeof raw !== "object") {
+    throw new Error("无效的密钥信封参数");
+  }
+  const obj = raw as Record<string, unknown>;
+  const wrappedByPassword = String(obj.wrappedByPassword || "").trim();
+  const wrappedByRecovery = String(obj.wrappedByRecovery || "").trim();
+  const recoveryAuthToken = String(obj.recoveryAuthToken || "").trim();
+  if (!wrappedByPassword.startsWith("cx2:") || !wrappedByRecovery.startsWith("cx2:")) {
+    throw new Error("主密钥信封格式必须为 cx2 密文");
+  }
+  if (recoveryAuthToken.length < 32) {
+    throw new Error("恢复私钥认证摘要长度不足");
+  }
+  return { wrappedByPassword, wrappedByRecovery, recoveryAuthToken };
+}
+
+function saveUserKeyBundle(userId: string, raw: unknown): void {
+  const { wrappedByPassword, wrappedByRecovery, recoveryAuthToken } = validateKeyBundleInput(raw);
+  const existing = db.prepare("SELECT key_version FROM user_key_bundles WHERE user_id = ?").get(userId) as
+    | { key_version: number }
+    | undefined;
+  const nextVersion = existing ? existing.key_version + 1 : 1;
+  const recoveryAuthSalt = crypto.randomBytes(16).toString("hex");
+  const recoveryAuthHash = hashSecret(recoveryAuthToken, recoveryAuthSalt).toString("hex");
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO user_key_bundles (user_id, wrapped_by_password, wrapped_by_recovery, recovery_auth_salt, recovery_auth_hash, key_version, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       wrapped_by_password = excluded.wrapped_by_password,
+       wrapped_by_recovery = excluded.wrapped_by_recovery,
+       recovery_auth_salt = excluded.recovery_auth_salt,
+       recovery_auth_hash = excluded.recovery_auth_hash,
+       key_version = excluded.key_version,
+       updated_at = excluded.updated_at`,
+  ).run(userId, wrappedByPassword, wrappedByRecovery, recoveryAuthSalt, recoveryAuthHash, nextVersion, now);
 }
 
 interface PasskeyRow {
@@ -661,6 +742,7 @@ export const server = http.createServer(async (req, res) => {
         return;
       }
       const body = await readJsonBody(req);
+      if (body.keyBundle !== undefined) validateKeyBundleInput(body.keyBundle);
       const user = createUserRecord({
         username: String(body.username || ""),
         displayName: typeof body.displayName === "string" ? body.displayName : undefined,
@@ -668,12 +750,14 @@ export const server = http.createServer(async (req, res) => {
         role: "admin",
         defaultVaultId: typeof body.defaultVaultId === "string" ? body.defaultVaultId : undefined,
       });
+      if (body.keyBundle !== undefined) saveUserKeyBundle(user.id, body.keyBundle);
       const sessionToken = issueSession(user.id, req);
       writeAudit(user.username, "setup_admin", user.username, "Initialized primary system administrator");
       sendJson(res, 201, {
         sessionToken,
         user: sanitizeUser(user),
         vaults: listUserVaultsAndAutoClaim(user),
+        keyBundle: getKeyBundleForUser(user.id),
       });
       return;
     }
@@ -690,6 +774,7 @@ export const server = http.createServer(async (req, res) => {
       }
       hitRateBucket(ipKey, 15 * 60_000);
       const body = await readJsonBody(req);
+      if (body.keyBundle !== undefined) validateKeyBundleInput(body.keyBundle);
       const user = createUserRecord({
         username: String(body.username || ""),
         displayName: typeof body.displayName === "string" ? body.displayName : undefined,
@@ -697,12 +782,14 @@ export const server = http.createServer(async (req, res) => {
         role: "user",
         defaultVaultId: typeof body.defaultVaultId === "string" ? body.defaultVaultId : undefined,
       });
+      if (body.keyBundle !== undefined) saveUserKeyBundle(user.id, body.keyBundle);
       const sessionToken = issueSession(user.id, req);
       writeAudit(user.username, "register", user.username, "Self-registered standard user");
       sendJson(res, 201, {
         sessionToken,
         user: sanitizeUser(user),
         vaults: listUserVaultsAndAutoClaim(user),
+        keyBundle: getKeyBundleForUser(user.id),
       });
       return;
     }
@@ -763,6 +850,7 @@ export const server = http.createServer(async (req, res) => {
         sessionToken,
         user: sanitizeUser(user),
         vaults: listUserVaultsAndAutoClaim(user),
+        keyBundle: getKeyBundleForUser(user.id),
       });
       return;
     }
@@ -824,6 +912,7 @@ export const server = http.createServer(async (req, res) => {
         sessionToken,
         user: sanitizeUser(user),
         vaults: listUserVaultsAndAutoClaim(user),
+        keyBundle: getKeyBundleForUser(user.id),
       });
       return;
     }
@@ -915,7 +1004,102 @@ export const server = http.createServer(async (req, res) => {
         sessionToken,
         user: sanitizeUser(user),
         vaults: listUserVaultsAndAutoClaim(user),
+        keyBundle: getKeyBundleForUser(user.id),
       });
+      return;
+    }
+
+    if (pathname === "/api/v1/auth/recovery/fetch" && req.method === "POST") {
+      const ipKey = `rec_ip:${getClientIp(req)}`;
+      const ipWait = checkRateBucket(ipKey, 20);
+      if (ipWait > 0) {
+        sendJson(res, 429, { error: `私钥恢复请求过于频繁，请 ${ipWait} 分钟后再试` });
+        return;
+      }
+      const body = await readJsonBody(req);
+      const username = String(body.username || "").trim();
+      const recoveryAuthToken = String(body.recoveryAuthToken || "").trim();
+      const userKey = `rec_user:${username.toLowerCase()}`;
+      const userWait = checkRateBucket(userKey, 5);
+      if (userWait > 0) {
+        sendJson(res, 429, { error: `连续私钥验证失败过多，该账号保护性锁定 ${userWait} 分钟` });
+        return;
+      }
+      const user = db
+        .prepare("SELECT * FROM users WHERE lower(username) = lower(?)")
+        .get(username) as UserRow | undefined;
+      const bundle = user
+        ? (db.prepare("SELECT * FROM user_key_bundles WHERE user_id = ?").get(user.id) as KeyBundleRow | undefined)
+        : undefined;
+      if (
+        !user ||
+        user.disabled ||
+        !bundle ||
+        !recoveryAuthToken ||
+        !verifyToken(recoveryAuthToken, bundle.recovery_auth_salt, bundle.recovery_auth_hash)
+      ) {
+        hitRateBucket(ipKey, 15 * 60_000);
+        hitRateBucket(userKey, 15 * 60_000);
+        sendJson(res, 401, { error: "用户名或恢复私钥不正确（若尚未启用私钥信封，请联系管理员）" });
+        return;
+      }
+      clearRateBucket(userKey);
+      db.prepare("DELETE FROM auth_recovery_tickets WHERE expires_at < ?").run(new Date().toISOString());
+      const ticket = "zzrec_" + crypto.randomBytes(20).toString("hex");
+      const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+      db.prepare("INSERT INTO auth_recovery_tickets (ticket, user_id, expires_at) VALUES (?, ?, ?)").run(
+        ticket,
+        user.id,
+        expiresAt,
+      );
+      sendJson(res, 200, {
+        recoveryTicket: ticket,
+        wrappedByRecovery: bundle.wrapped_by_recovery,
+        keyVersion: bundle.key_version,
+      });
+      return;
+    }
+
+    if (pathname === "/api/v1/auth/recovery/complete" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      const recoveryTicket = String(body.recoveryTicket || "").trim();
+      const newPassword = String(body.newPassword || "");
+      const wrappedByPassword = String(body.wrappedByPassword || "").trim();
+      if (newPassword.length < 6) {
+        sendJson(res, 400, { error: "新登录密码至少需要 6 位" });
+        return;
+      }
+      if (!wrappedByPassword.startsWith("cx2:")) {
+        sendJson(res, 400, { error: "重封后的主密钥信封格式无效" });
+        return;
+      }
+      const row = db.prepare("SELECT * FROM auth_recovery_tickets WHERE ticket = ?").get(recoveryTicket) as
+        | { ticket: string; user_id: string; expires_at: string }
+        | undefined;
+      if (row) db.prepare("DELETE FROM auth_recovery_tickets WHERE ticket = ?").run(recoveryTicket);
+      if (!row || Date.parse(row.expires_at) < Date.now()) {
+        sendJson(res, 401, { error: "恢复凭据已过期，请重新验证恢复私钥" });
+        return;
+      }
+      const user = db.prepare("SELECT * FROM users WHERE id = ?").get(row.user_id) as UserRow | undefined;
+      if (!user || user.disabled) {
+        sendJson(res, 403, { error: "关联账号不存在或已停用" });
+        return;
+      }
+      const salt = crypto.randomBytes(16).toString("hex");
+      const hash = hashSecret(newPassword, salt).toString("hex");
+      const now = new Date().toISOString();
+      db.prepare("UPDATE users SET pass_salt = ?, pass_hash = ? WHERE id = ?").run(salt, hash, user.id);
+      db.prepare("UPDATE user_key_bundles SET wrapped_by_password = ?, updated_at = ? WHERE user_id = ?").run(
+        wrappedByPassword,
+        now,
+        user.id,
+      );
+      db.prepare("DELETE FROM sessions WHERE user_id = ?").run(user.id);
+      clearRateBucket(`login_user:${user.username.toLowerCase()}`);
+      clearRateBucket(`rec_user:${user.username.toLowerCase()}`);
+      writeAudit(user.username, "recovery_reset_password", user.username, "Recovered via private recovery key");
+      sendJson(res, 200, { ok: true, username: user.username });
       return;
     }
 
@@ -938,6 +1122,7 @@ export const server = http.createServer(async (req, res) => {
         user: sanitizeUser(auth.user),
         vaults: listUserVaultsAndAutoClaim(auth.user),
         autoDiscoverNewVaults: settings.autoDiscoverNewVaults,
+        keyBundle: getKeyBundleForUser(auth.user.id),
       });
       return;
     }
@@ -952,6 +1137,7 @@ export const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const oldPassword = String(body.oldPassword || "");
       const newPassword = String(body.newPassword || "");
+      const wrappedByPassword = typeof body.wrappedByPassword === "string" ? body.wrappedByPassword.trim() : "";
       if (!verifyToken(oldPassword, auth.user.pass_salt, auth.user.pass_hash)) {
         sendJson(res, 403, { error: "原登录密码不正确" });
         return;
@@ -960,13 +1146,50 @@ export const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: "新密码至少需要 6 位" });
         return;
       }
+      const existingBundle = getKeyBundleForUser(auth.user.id);
+      if (existingBundle && !wrappedByPassword.startsWith("cx2:")) {
+        sendJson(res, 400, { error: "修改登录密码需同时提供新密码重封后的主密钥信封" });
+        return;
+      }
       const salt = crypto.randomBytes(16).toString("hex");
       const hash = hashSecret(newPassword, salt).toString("hex");
       db.prepare("UPDATE users SET pass_salt = ?, pass_hash = ? WHERE id = ?").run(salt, hash, auth.user.id);
+      if (existingBundle && wrappedByPassword) {
+        db.prepare("UPDATE user_key_bundles SET wrapped_by_password = ?, updated_at = ? WHERE user_id = ?").run(
+          wrappedByPassword,
+          new Date().toISOString(),
+          auth.user.id,
+        );
+      }
       // Revoke all other active device sessions on password change
       db.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?").run(auth.user.id, auth.tokenHash);
       writeAudit(auth.user.username, "change_password", auth.user.username, "Revoked other active sessions");
       sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (pathname === "/api/v1/me/key-bundle" && req.method === "POST") {
+      const auth = resolveAuth(req);
+      if (auth.kind !== "session") {
+        sendJson(res, 401, { error: "请先登录账号" });
+        return;
+      }
+      const body = await readJsonBody(req);
+      const existing = getKeyBundleForUser(auth.user.id);
+      if (existing) {
+        const currentPassword = String(body.currentPassword || "");
+        if (!verifyToken(currentPassword, auth.user.pass_salt, auth.user.pass_hash)) {
+          sendJson(res, 403, { error: "轮换恢复私钥需校验当前登录密码" });
+          return;
+        }
+      }
+      saveUserKeyBundle(auth.user.id, body.keyBundle);
+      writeAudit(auth.user.username, "update_key_bundle", auth.user.username, existing ? "Rotated recovery key" : "Upgraded to key bundle");
+      sendJson(res, 200, {
+        ok: true,
+        user: sanitizeUser(auth.user),
+        keyBundle: getKeyBundleForUser(auth.user.id),
+      });
       return;
     }
 

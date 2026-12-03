@@ -1,13 +1,17 @@
 import React, { useEffect, useState } from "react";
 import {
   ArrowRight,
+  Check,
   Cloud,
+  Copy,
   Crown,
+  Download,
   FileUp,
   Fingerprint,
   KeyRound,
   Lock,
   PlusCircle,
+  RotateCcw,
   ShieldCheck,
   Smartphone,
   Sparkles,
@@ -19,7 +23,9 @@ import { createEmptyBook } from "../types/ledger";
 import {
   beginPasskeyLogin,
   checkServerHealth,
+  completeRecoveryPasswordReset,
   fetchAuthBootstrap,
+  fetchRecoveryKeyBundle,
   finishPasskeyLogin,
   loginAccount,
   pullCloudVault,
@@ -29,12 +35,17 @@ import {
   verify2faLogin,
   type AuthSessionPayload,
   type BootstrapStatus,
-  type CloudUser,
-  type CloudVaultMeta,
   type SyncConnection,
 } from "../lib/syncApi";
 import { getBrowserPasskeyAssertion, isPasskeySupported } from "../lib/webauthn";
-import { parseBackupFileJson } from "../lib/vaultCipher";
+import {
+  createAccountKeyBundle,
+  deriveRecoverySecrets,
+  parseBackupFileJson,
+  unwrapMasterKeyWithPassword,
+  unwrapMasterKeyWithRecoveryKey,
+  wrapMasterKeyWithPassword,
+} from "../lib/vaultCipher";
 import { t, type WebLang } from "../lib/i18n";
 
 interface Props {
@@ -49,23 +60,36 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
     () => localStorage.getItem("zz_server_url") || window.location.origin,
   );
   const [bootstrap, setBootstrap] = useState<BootstrapStatus | null>(null);
-  const [accountAction, setAccountAction] = useState<"login" | "register" | "setup-admin">("login");
+  const [accountAction, setAccountAction] = useState<"login" | "register" | "setup-admin" | "recover">("login");
 
   // Account fields
   const [username, setUsername] = useState(() => localStorage.getItem("zz_username") || "");
   const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
 
-  // Authenticated session awaiting E2EE vault unlock (lets user pick vault or retry passphrase without re-logging in)
-  const [authedSession, setAuthedSession] = useState<{
-    sessionToken: string;
-    user: CloudUser;
-    vaults: CloudVaultMeta[];
+  // Authenticated session awaiting key unwrap / vault unlock
+  const [authedSession, setAuthedSession] = useState<AuthSessionPayload | null>(null);
+  const [unlockSecretInput, setUnlockSecretInput] = useState("");
+  const [useLegacyManualPass, setUseLegacyManualPass] = useState(false);
+
+  // Mandatory recovery private key backup step right after registration/admin setup
+  const [createdRecoveryBackup, setCreatedRecoveryBackup] = useState<{
+    base: string;
+    sessionData: AuthSessionPayload;
+    masterKey: string;
+    recoveryKey: string;
   } | null>(null);
+  const [recoveryConfirmed, setRecoveryConfirmed] = useState(false);
+  const [copiedRecovery, setCopiedRecovery] = useState(false);
+
+  // Forgot-password private-key recovery fields
+  const [recoveryKeyInput, setRecoveryKeyInput] = useState("");
+  const [recoveryNewPassword, setRecoveryNewPassword] = useState("");
+
   const [pending2faTicket, setPending2faTicket] = useState<string | null>(null);
   const [totpCode, setTotpCode] = useState("");
 
-  // Direct token / E2EE passphrase fields
+  // Direct token / E2EE passphrase fields (Token / File tabs & legacy manual fallback)
   const [vaultId, setVaultId] = useState(() => localStorage.getItem("zz_vault_id") || "my-ledger");
   const [syncToken, setSyncToken] = useState("");
   const [passphrase, setPassphrase] = useState(() => sessionStorage.getItem("zz_e2ee_pass") || "");
@@ -125,8 +149,14 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
     }
   };
 
-  const unlockWithAuthedSession = async (base: string, sessionData: AuthSessionPayload, isFreshAccount: boolean) => {
+  const unlockWithAuthedSession = async (
+    base: string,
+    sessionData: AuthSessionPayload,
+    isFreshAccount: boolean,
+    resolvedKey: string,
+  ) => {
     setAuthedSession(sessionData);
+    setPassphrase(resolvedKey);
     const defaultId = sessionData.user.defaultVaultId;
     const hasDefaultOnCloud = sessionData.vaults.some((v) => v.vaultId === defaultId);
     const chosenVaultId = isFreshAccount
@@ -141,7 +171,7 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
       serverUrl: base,
       vaultId: chosenVaultId,
       syncToken: "",
-      passphrase,
+      passphrase: resolvedKey,
       sessionToken: sessionData.sessionToken,
       user: sessionData.user,
     };
@@ -158,6 +188,25 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
     }
   };
 
+  const resolveKeyFromLoginSecret = async (
+    base: string,
+    sessionData: AuthSessionPayload,
+    secretInput: string,
+  ): Promise<string> => {
+    const trimmed = secretInput.trim();
+    if (!trimmed) throw new Error("请输入账号登录密码或恢复私钥");
+    if (useLegacyManualPass || !sessionData.keyBundle?.wrappedByPassword) {
+      if (trimmed.length < 4) throw new Error("手工口令至少需要 4 位");
+      return trimmed;
+    }
+    if (trimmed.toUpperCase().startsWith("ZZRK")) {
+      const { authToken } = await deriveRecoverySecrets(trimmed);
+      const { wrappedByRecovery } = await fetchRecoveryKeyBundle(base, sessionData.user.username, authToken);
+      return unwrapMasterKeyWithRecoveryKey(wrappedByRecovery, trimmed);
+    }
+    return unwrapMasterKeyWithPassword(sessionData.keyBundle.wrappedByPassword, secretInput);
+  };
+
   const handlePasskeySignIn = async () => {
     setError("");
     setStatus("");
@@ -169,19 +218,80 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
       setError("Passkey 需通过 http://localhost:8787 或 HTTPS 域名使用（浏览器不支持 127.0.0.1）");
       return;
     }
-    if (passphrase.length < 4) {
-      setError("请先在下方输入你的本地端到端加密口令（至少 4 位，服务端不管），再点击 Passkey 登录");
-      return;
-    }
     setBusy(true);
     try {
       const base = serverUrl.trim() || window.location.origin;
       const { challengeId, options } = await beginPasskeyLogin(base, username.trim() || undefined);
       const assertion = await getBrowserPasskeyAssertion(options);
       const sessionData = await finishPasskeyLogin(base, challengeId, assertion);
-      await unlockWithAuthedSession(base, sessionData, false);
+      const cachedKey = sessionStorage.getItem("zz_e2ee_pass") || "";
+      if (cachedKey) {
+        try {
+          await unlockWithAuthedSession(base, sessionData, false, cachedKey);
+          return;
+        } catch {
+          sessionStorage.removeItem("zz_e2ee_pass");
+        }
+      }
+      setAuthedSession(sessionData);
+      const defaultId = sessionData.user.defaultVaultId;
+      const hasDefault = sessionData.vaults.some((v) => v.vaultId === defaultId);
+      setVaultId(hasDefault ? defaultId : sessionData.vaults[0]?.vaultId || defaultId);
+      setStatus(
+        sessionData.keyBundle
+          ? "Passkey 身份验证已通过！请输入一次账号密码或恢复私钥，在本地解封你的端到端账本主密钥。"
+          : "Passkey 身份验证已通过！该账号为旧版手动口令模式，请输入你的本地账本加密口令解锁。",
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Passkey 登录失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDownloadRecoveryFile = () => {
+    if (!createdRecoveryBackup) return;
+    const u = createdRecoveryBackup.sessionData.user;
+    const content = [
+      "=== 知账 ZhiZhang · 端到端加密唯一恢复私钥 ===",
+      `账号: ${u.username} (${u.displayName})`,
+      `服务器: ${createdRecoveryBackup.base}`,
+      `创建时间: ${new Date().toISOString()}`,
+      "",
+      `恢复私钥 (Recovery Private Key):`,
+      createdRecoveryBackup.recoveryKey,
+      "",
+      "重要提醒：",
+      "1. 服务端不存储此恢复私钥，也不保存你的明文账本内容。",
+      "2. 平时直接使用登录密码即可自动解封账本；若忘记登录密码，全网只有此私钥可以恢复密码并找回账本。",
+      "3. 如需在手机端知账 App 同步同一个云端账本，可在网页工作台「云端与安全」查看并复制你的数据主密钥作为同步加密口令。",
+    ].join("\n");
+    const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `zhizhang-recovery-key-${u.username}.txt`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+
+  const handleConfirmRecoveryAndEnter = async () => {
+    if (!createdRecoveryBackup) return;
+    if (!recoveryConfirmed) {
+      setError("请先勾选确认你已复制或下载保存好了恢复私钥");
+      return;
+    }
+    setError("");
+    setBusy(true);
+    try {
+      await unlockWithAuthedSession(
+        createdRecoveryBackup.base,
+        createdRecoveryBackup.sessionData,
+        true,
+        createdRecoveryBackup.masterKey,
+      );
+      setCreatedRecoveryBackup(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "初始化账本失败");
     } finally {
       setBusy(false);
     }
@@ -191,12 +301,6 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
     e.preventDefault();
     setError("");
     setStatus("");
-
-    if (passphrase.length < 4) {
-      setError("请输入至少 4 位的端到端加密口令（由你本地保管，服务端不存储也不验证该口令）");
-      return;
-    }
-
     setBusy(true);
     try {
       const base = serverUrl.trim() || window.location.origin;
@@ -210,24 +314,64 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
         const verified = await verify2faLogin(base, pending2faTicket, totpCode.trim());
         setPending2faTicket(null);
         setTotpCode("");
-        await unlockWithAuthedSession(base, verified, false);
+        if (verified.keyBundle?.wrappedByPassword && password) {
+          const masterKey = await unwrapMasterKeyWithPassword(verified.keyBundle.wrappedByPassword, password);
+          setPassword("");
+          await unlockWithAuthedSession(base, verified, false, masterKey);
+        } else {
+          setAuthedSession(verified);
+          setStatus("2FA 验证已通过！请输入你的加密口令以解锁账本。");
+        }
         return;
       }
 
       if (authedSession) {
         const chosenId = vaultId.trim() || authedSession.user.defaultVaultId;
         const exists = authedSession.vaults.some((v) => v.vaultId === chosenId);
+        let keyToUse = passphrase;
+        if (unlockSecretInput.trim()) {
+          keyToUse = await resolveKeyFromLoginSecret(base, authedSession, unlockSecretInput);
+        } else if (!keyToUse) {
+          throw new Error(
+            authedSession.keyBundle && !useLegacyManualPass
+              ? "请输入你的登录密码或恢复私钥（ZZRK-...）以本地解封主密钥"
+              : "请输入该账本的本地端到端加密口令",
+          );
+        }
         await enterWorkspaceWithConn(
           {
             serverUrl: base,
             vaultId: chosenId,
             syncToken: "",
-            passphrase,
+            passphrase: keyToUse,
             sessionToken: authedSession.sessionToken,
             user: authedSession.user,
           },
           !exists,
         );
+        return;
+      }
+
+      if (accountAction === "recover") {
+        if (!username.trim() || !recoveryKeyInput.trim() || recoveryNewPassword.length < 6) {
+          setError("请完整填写用户名、恢复私钥 (ZZRK-...) 与 6+ 位新登录密码");
+          setBusy(false);
+          return;
+        }
+        const { authToken } = await deriveRecoverySecrets(recoveryKeyInput);
+        const { recoveryTicket, wrappedByRecovery } = await fetchRecoveryKeyBundle(base, username.trim(), authToken);
+        const masterKey = await unwrapMasterKeyWithRecoveryKey(wrappedByRecovery, recoveryKeyInput);
+        const newWrappedByPassword = await wrapMasterKeyWithPassword(masterKey, recoveryNewPassword);
+        await completeRecoveryPasswordReset(base, {
+          recoveryTicket,
+          newPassword: recoveryNewPassword,
+          wrappedByPassword: newWrappedByPassword,
+        });
+        setPassword(recoveryNewPassword);
+        setRecoveryKeyInput("");
+        setRecoveryNewPassword("");
+        setAccountAction("login");
+        setStatus("登录密码已通过恢复私钥重置成功，主密钥信封已重新封装！请直接点击登录。");
         return;
       }
 
@@ -238,27 +382,35 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
       }
 
       if (accountAction === "setup-admin") {
+        const { masterKey, recoveryKey, bundle } = await createAccountKeyBundle(password);
         const sessionData = await setupAdminAccount(base, {
           username: username.trim(),
           displayName: displayName.trim() || undefined,
           password,
+          keyBundle: bundle,
         });
         setBootstrap((prev) =>
           prev ? { ...prev, initialized: true } : { initialized: true, allowSelfRegistration: true, autoDiscoverNewVaults: true },
         );
-        setAccountAction("login");
-        await unlockWithAuthedSession(base, sessionData, true);
+        setPassword("");
+        setRecoveryConfirmed(false);
+        setCopiedRecovery(false);
+        setCreatedRecoveryBackup({ base, sessionData, masterKey, recoveryKey });
         return;
       }
 
       if (accountAction === "register") {
+        const { masterKey, recoveryKey, bundle } = await createAccountKeyBundle(password);
         const sessionData = await registerAccount(base, {
           username: username.trim(),
           displayName: displayName.trim() || undefined,
           password,
+          keyBundle: bundle,
         });
-        setAccountAction("login");
-        await unlockWithAuthedSession(base, sessionData, true);
+        setPassword("");
+        setRecoveryConfirmed(false);
+        setCopiedRecovery(false);
+        setCreatedRecoveryBackup({ base, sessionData, masterKey, recoveryKey });
         return;
       }
 
@@ -271,15 +423,28 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
       }
 
       if (!loginRes.sessionToken) throw new Error("服务端未签发会话令牌");
-      await unlockWithAuthedSession(
-        base,
-        { sessionToken: loginRes.sessionToken, user: loginRes.user, vaults: loginRes.vaults || [] },
-        false,
-      );
+      const sessionPayload: AuthSessionPayload = {
+        sessionToken: loginRes.sessionToken,
+        user: loginRes.user,
+        vaults: loginRes.vaults || [],
+        keyBundle: loginRes.keyBundle,
+      };
+      if (loginRes.keyBundle?.wrappedByPassword && !useLegacyManualPass) {
+        const masterKey = await unwrapMasterKeyWithPassword(loginRes.keyBundle.wrappedByPassword, password);
+        setPassword("");
+        await unlockWithAuthedSession(base, sessionPayload, false, masterKey);
+        return;
+      }
+
+      setAuthedSession(sessionPayload);
+      const defaultId = sessionPayload.user.defaultVaultId;
+      const hasDefault = sessionPayload.vaults.some((v) => v.vaultId === defaultId);
+      setVaultId(hasDefault ? defaultId : sessionPayload.vaults[0]?.vaultId || defaultId);
+      setStatus("账号登录成功！该账号尚未启用主密钥信封（或你选择了手动口令），请输入账本端到端加密口令解锁。");
     } catch (err) {
       const msg = err instanceof Error ? err.message : "登录或解密失败";
       if (authedSession) {
-        setError(`账号已登录（${authedSession.user.username}），当前账本「${vaultId}」解密失败：${msg}。你可切换账本、输入对应口令，或直接初始化新账本进入。`);
+        setError(`账号已登录（${authedSession.user.username}），当前账本「${vaultId}」解锁失败：${msg}`);
       } else {
         setError(msg);
       }
@@ -296,11 +461,12 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
       const base = serverUrl.trim() || window.location.origin;
       const targetId = overrideVaultId || authedSession.user.defaultVaultId;
       const exists = authedSession.vaults.some((v) => v.vaultId === targetId);
+      const effectiveKey = passphrase.length >= 4 ? passphrase : `${authedSession.user.username}-local-key`;
       const conn: SyncConnection = {
         serverUrl: base,
         vaultId: targetId,
         syncToken: "",
-        passphrase: passphrase.length >= 4 ? passphrase : `${authedSession.user.username}-local-key`,
+        passphrase: effectiveKey,
         sessionToken: authedSession.sessionToken,
         user: authedSession.user,
       };
@@ -504,14 +670,20 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
             <div>
               <h2 style={{ margin: 0, fontSize: 20, fontWeight: 800, letterSpacing: "-0.02em" }}>
-                {authedSession
-                  ? "解锁或新建个人账本"
-                  : accountAction === "setup-admin" && mode === "account"
-                    ? "初始化管理员账号"
-                    : t(lang, "登录知账工作台", "Unlock Cloud Vault", "ボールトを解除")}
+                {createdRecoveryBackup
+                  ? "备份你的唯一恢复私钥"
+                  : authedSession
+                    ? "解封并进入个人账本"
+                    : accountAction === "recover"
+                      ? "通过恢复私钥重置密码"
+                      : accountAction === "setup-admin" && mode === "account"
+                        ? "初始化管理员账号"
+                        : t(lang, "登录知账工作台", "Unlock Cloud Vault", "ボールトを解除")}
               </h2>
               <div style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 3 }}>
-                账号认证归服务端 · 加密密钥永远留在本地
+                {createdRecoveryBackup
+                  ? "私钥仅展示这一次 · 服务端从不保存明文密钥"
+                  : "账号密码自动解封主密钥 · 忘记密码只能用私钥恢复"}
               </div>
             </div>
             <div className="seg-control">
@@ -544,22 +716,101 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
             </button>
           </div>
 
-          {mode === "account" && (
+          {mode === "account" && createdRecoveryBackup && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div
+                style={{
+                  padding: "13px 14px",
+                  borderRadius: 14,
+                  background: "var(--surface-2)",
+                  border: "1px solid var(--primary)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 10,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: 13.5, color: "var(--primary)" }}>
+                  <KeyRound size={16} />
+                  你的端到端恢复私钥（Recovery Private Key）已生成
+                </div>
+                <div style={{ fontSize: 12.5, lineHeight: 1.55, color: "var(--text)" }}>
+                  平时直接用<strong>登录密码</strong>即可自动解封账本。但服务端和管理员都无法解开你的密文；若日后忘记密码，<strong>全网只有下方这把恢复私钥能重置密码并找回账本</strong>：
+                </div>
+                <div
+                  className="mono"
+                  style={{
+                    padding: "10px 12px",
+                    borderRadius: 10,
+                    background: "var(--bg)",
+                    border: "1px dashed var(--primary)",
+                    fontSize: 13,
+                    fontWeight: 700,
+                    letterSpacing: "0.03em",
+                    wordBreak: "break-all",
+                    userSelect: "all",
+                  }}
+                >
+                  {createdRecoveryBackup.recoveryKey}
+                </div>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ flex: 1 }}
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(createdRecoveryBackup.recoveryKey);
+                      setCopiedRecovery(true);
+                    }}
+                  >
+                    {copiedRecovery ? <Check size={14} color="var(--primary)" /> : <Copy size={14} />}
+                    {copiedRecovery ? "已复制到剪贴板" : "复制恢复私钥"}
+                  </button>
+                  <button type="button" className="btn btn-soft" style={{ flex: 1 }} onClick={handleDownloadRecoveryFile}>
+                    <Download size={14} /> 下载私钥备份 (.txt)
+                  </button>
+                </div>
+              </div>
+
+              <label style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 12.5, color: "var(--text)", cursor: "pointer", lineHeight: 1.45 }}>
+                <input
+                  type="checkbox"
+                  checked={recoveryConfirmed}
+                  onChange={(e) => setRecoveryConfirmed(e.target.checked)}
+                  style={{ marginTop: 3 }}
+                />
+                <span>我已妥善保存好此恢复私钥（如果同时忘记登录密码且丢失此私钥，将永久无法恢复数据）。</span>
+              </label>
+
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy}
+                onClick={() => void handleConfirmRecoveryAndEnter()}
+                style={{ padding: "12px 16px", width: "100%" }}
+              >
+                <ShieldCheck size={16} />
+                <span>{busy ? "正在创建加密账本…" : "已安全备份，进入知账工作台"}</span>
+                {!busy && <ArrowRight size={15} />}
+              </button>
+            </div>
+          )}
+
+          {mode === "account" && !createdRecoveryBackup && (
             <form onSubmit={handleAccountSubmit} style={{ display: "flex", flexDirection: "column", gap: 11 }}>
-              {!authedSession && bootstrap && !bootstrap.initialized && (
+              {!authedSession && bootstrap && !bootstrap.initialized && accountAction !== "recover" && (
                 <div className="badge badge-ok" style={{ padding: "8px 11px", borderRadius: 10, whiteSpace: "normal", justifyContent: "flex-start" }}>
                   <Crown size={14} />
-                  当前节点尚未设置管理员，请先创建首个管理员账号（含全套记账与管理权限）。
+                  当前节点尚未设置管理员，请先创建首个管理员账号（注册后将自动生成唯一恢复私钥）。
                 </div>
               )}
 
-              {bootstrap?.initialized && !authedSession && (
+              {bootstrap?.initialized && !authedSession && !pending2faTicket && (
                 <div style={{ display: "flex", gap: 8 }}>
                   <button
                     type="button"
                     className={`btn ${accountAction === "login" ? "btn-primary" : ""}`}
                     style={{ flex: 1 }}
-                    onClick={() => setAccountAction("login")}
+                    onClick={() => { setAccountAction("login"); setError(""); setStatus(""); }}
                   >
                     登录账号（管理员/普通）
                   </button>
@@ -568,9 +819,9 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
                       type="button"
                       className={`btn ${accountAction === "register" ? "btn-primary" : ""}`}
                       style={{ flex: 1 }}
-                      onClick={() => setAccountAction("register")}
+                      onClick={() => { setAccountAction("register"); setError(""); setStatus(""); }}
                     >
-                      <UserPlus size={14} /> 注册普通账号
+                      <UserPlus size={14} /> 注册账号
                     </button>
                   )}
                 </div>
@@ -584,7 +835,48 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
                 </div>
               </div>
 
-              {!authedSession && !pending2faTicket ? (
+              {!authedSession && !pending2faTicket && accountAction === "recover" ? (
+                <div style={{ padding: "12px", borderRadius: 12, background: "var(--surface-2)", border: "1px solid var(--border)", display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <strong style={{ fontSize: 13, display: "flex", alignItems: "center", gap: 6 }}>
+                      <RotateCcw size={14} color="var(--primary)" /> 私钥恢复并重设登录密码
+                    </strong>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: "3px 8px", fontSize: 11.5 }}
+                      onClick={() => { setAccountAction("login"); setError(""); setStatus(""); }}
+                    >
+                      返回登录
+                    </button>
+                  </div>
+                  <div className="field">
+                    <label>用户名</label>
+                    <input className="input" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="输入你的用户名" />
+                  </div>
+                  <div className="field">
+                    <label>注册时保存的恢复私钥 (ZZRK-...)</label>
+                    <input
+                      className="input mono"
+                      autoComplete="off"
+                      value={recoveryKeyInput}
+                      onChange={(e) => setRecoveryKeyInput(e.target.value)}
+                      placeholder="ZZRK-XXXXX-XXXXX-XXXXX-..."
+                    />
+                  </div>
+                  <div className="field">
+                    <label>设置新登录密码 (6+位)</label>
+                    <input
+                      className="input"
+                      type="password"
+                      autoComplete="new-password"
+                      value={recoveryNewPassword}
+                      onChange={(e) => setRecoveryNewPassword(e.target.value)}
+                      placeholder="至少 6 位新密码"
+                    />
+                  </div>
+                </div>
+              ) : !authedSession && !pending2faTicket ? (
                 <>
                   <div className="grid-2" style={{ gap: 10 }}>
                     <div className="field">
@@ -608,15 +900,20 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
                     </div>
                   </div>
                   {(accountAction === "register" || accountAction === "setup-admin") && (
-                    <div className="field">
-                      <label>显示昵称（可选）</label>
-                      <input
-                        className="input"
-                        value={displayName}
-                        onChange={(e) => setDisplayName(e.target.value)}
-                        placeholder={accountAction === "setup-admin" ? "系统管理员" : "如：小陈"}
-                      />
-                    </div>
+                    <>
+                      <div className="field">
+                        <label>显示昵称（可选）</label>
+                        <input
+                          className="input"
+                          value={displayName}
+                          onChange={(e) => setDisplayName(e.target.value)}
+                          placeholder={accountAction === "setup-admin" ? "系统管理员" : "如：小陈"}
+                        />
+                      </div>
+                      <div style={{ fontSize: 12, color: "var(--muted)", lineHeight: 1.5, padding: "2px 2px" }}>
+                        注册后将在浏览器本地自动生成<strong>主加密密钥</strong>与<strong>唯一恢复私钥</strong>，无需额外设置第二套加密口令。
+                      </div>
+                    </>
                   )}
                 </>
               ) : pending2faTicket ? (
@@ -644,8 +941,8 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
                   </div>
                 </div>
               ) : authedSession ? (
-                <div style={{ padding: "10px 12px", borderRadius: 12, background: "var(--surface-2)", border: "1px solid var(--border)" }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                <div style={{ padding: "10px 12px", borderRadius: 12, background: "var(--surface-2)", border: "1px solid var(--border)", display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <span style={{ fontSize: 13, fontWeight: 700 }}>
                       {authedSession.user.role === "admin" ? "👑 管理员" : "👤 普通用户"}：{authedSession.user.displayName} (@{authedSession.user.username})
                     </span>
@@ -653,7 +950,7 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
                       type="button"
                       className="btn"
                       style={{ padding: "3px 8px", fontSize: 11.5 }}
-                      onClick={() => setAuthedSession(null)}
+                      onClick={() => { setAuthedSession(null); setUnlockSecretInput(""); setUseLegacyManualPass(false); }}
                     >
                       切换账号
                     </button>
@@ -677,50 +974,85 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
                       <input className="input mono" value={vaultId} onChange={(e) => setVaultId(e.target.value)} />
                     )}
                   </div>
+                  <div className="field">
+                    <label>
+                      {authedSession.keyBundle && !useLegacyManualPass
+                        ? "输入账号登录密码或恢复私钥 (ZZRK-...) 本地解封主密钥"
+                        : "输入该账本的本地端到端加密口令"}
+                    </label>
+                    <input
+                      className="input"
+                      type="password"
+                      autoComplete="off"
+                      value={unlockSecretInput}
+                      onChange={(e) => setUnlockSecretInput(e.target.value)}
+                      placeholder={authedSession.keyBundle && !useLegacyManualPass ? "登录密码 或 ZZRK-..." : "输入本地加密口令"}
+                    />
+                  </div>
+                  {authedSession.keyBundle && (
+                    <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--muted)", cursor: "pointer" }}>
+                      <input
+                        type="checkbox"
+                        checked={useLegacyManualPass}
+                        onChange={(e) => setUseLegacyManualPass(e.target.checked)}
+                      />
+                      <span>打开手机端独立口令加密的旧账本（不走账号主密钥信封）</span>
+                    </label>
+                  )}
                 </div>
               ) : null}
 
-              <div className="field">
-                <label>本地端到端加密口令（服务端不管/不保存，仅本机加解密）</label>
-                <input
-                  className="input"
-                  type="password"
-                  autoComplete="off"
-                  value={passphrase}
-                  onChange={(e) => setPassphrase(e.target.value)}
-                  placeholder="输入你的本地 E2EE 解密口令（新账本则自动用此口令加密创建）"
-                />
-              </div>
-
               <button className="btn btn-primary" type="submit" disabled={busy} style={{ padding: "12px 16px", marginTop: 4, width: "100%" }}>
-                {authedSession ? <Lock size={16} /> : accountAction === "setup-admin" ? <Crown size={16} /> : <Lock size={16} />}
+                {accountAction === "recover" ? (
+                  <RotateCcw size={16} />
+                ) : authedSession ? (
+                  <Lock size={16} />
+                ) : accountAction === "setup-admin" ? (
+                  <Crown size={16} />
+                ) : (
+                  <Lock size={16} />
+                )}
                 <span>
                   {busy
-                    ? "正在验证并本地派生加密密钥…"
+                    ? "正在处理与本地加解密…"
                     : pending2faTicket
-                      ? "提交 2FA 验证并解锁账本"
+                      ? "提交 2FA 验证并解封账本"
                       : authedSession
-                        ? "解锁所选账本并进入工作台"
-                        : accountAction === "setup-admin"
-                          ? "初始化管理员并进入工作台"
-                          : accountAction === "register"
-                            ? "注册并初始化云端账本"
-                            : "登录并自动同步解锁"}
+                        ? "本地解封所选账本并进入"
+                        : accountAction === "recover"
+                          ? "用恢复私钥验证并重设密码"
+                          : accountAction === "setup-admin"
+                            ? "初始化管理员并生成恢复私钥"
+                            : accountAction === "register"
+                              ? "注册账号并生成恢复私钥"
+                              : "登录并自动解封进入"}
                 </span>
                 {!busy && <ArrowRight size={15} />}
               </button>
 
               {bootstrap?.initialized && !authedSession && !pending2faTicket && accountAction === "login" && (
-                <button
-                  type="button"
-                  className="btn btn-soft"
-                  disabled={busy}
-                  onClick={() => void handlePasskeySignIn()}
-                  style={{ width: "100%", padding: "10px 14px" }}
-                >
-                  <Fingerprint size={16} color="var(--primary)" />
-                  使用 Passkey 通行密钥无密登录（免 2FA）
-                </button>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-soft"
+                    disabled={busy}
+                    onClick={() => void handlePasskeySignIn()}
+                    style={{ width: "100%", padding: "10px 14px" }}
+                  >
+                    <Fingerprint size={16} color="var(--primary)" />
+                    使用 Passkey 通行密钥免 2FA 登录
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={busy}
+                    onClick={() => { setAccountAction("recover"); setError(""); setStatus(""); }}
+                    style={{ width: "100%", padding: "8px 12px", fontSize: 12.5 }}
+                  >
+                    <KeyRound size={14} color="var(--primary)" />
+                    忘记登录密码？只能通过恢复私钥重置
+                  </button>
+                </div>
               )}
 
               {authedSession && error && (
@@ -734,7 +1066,7 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
                   <PlusCircle size={14} />
                   {authedSession.vaults.some((v) => v.vaultId === authedSession.user.defaultVaultId)
                     ? "暂不解密旧库，直接以空白工作台进入（可进系统管理）"
-                    : `用当前口令初始化我的账本 (${authedSession.user.defaultVaultId}) 并直接进入`}
+                    : `初始化我的账本 (${authedSession.user.defaultVaultId}) 并直接进入`}
                 </button>
               )}
 
