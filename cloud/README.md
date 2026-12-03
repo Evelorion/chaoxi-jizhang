@@ -8,20 +8,43 @@
 
 ---
 
-## 一键上云部署 (Docker Compose)
+## 账号体系与安全特性
 
-在云服务器根目录拉取仓库后执行：
+- **多角色账号体系**：支持初始化首位管理员账号、普通用户账号注册与管理后台（账本配额、快照上限、账号启停、安全审计日志），同时严格保证管理员与服务端无法解密任何用户的账本密文。
+- **Passkey 与 TOTP 2FA**：支持绑定多枚 WebAuthn Passkey（ES256 / RS256）与 RFC 6238 动态口令（附 8 组一次性 SHA-256 恢复码）。
+- **纵深安全防护**：
+  - 统一注入 `CSP`、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`Permissions-Policy` 与 HTTPS 下的 `HSTS`。
+  - 滑动窗口限流与连续失败冷却（HTTP `429`）：覆盖 IP 认证/注册、账号密码、2FA 验证与 Sync Token 爆破尝试。
+  - 活跃设备会话列表查看、单设备/批量下线，修改密码后自动吊销其他设备会话，以及前端可配置空闲自动锁屏（清除 `sessionStorage` 缓存口令）。
+
+---
+
+## 一键上云部署 (Docker Compose 或 Node + Caddy)
+
+方式一：Docker Compose：
 
 ```bash
 docker compose up -d --build
 ```
 
+方式二：Linux + Node.js 22 + systemd + Caddy（推荐生产环境）：
+
+```bash
+# 1. 构建前后端
+cd cloud/web && npm ci && npm run build
+cd ../server && npm ci && npm run build
+
+# 2. 使用 systemd 仅监听 127.0.0.1:8787（配合 Caddy 提供 HTTPS 与 X-Forwarded-Proto/IP）
+HOST=127.0.0.1 PORT=8787 DATA_DIR=/var/lib/zhizhang WEB_DIST_DIR=/opt/zhizhang/cloud/web/dist node dist/index.js
+```
+
 服务默认监听 `8787` 端口：
 - 健康检查：`GET http://your-server:8787/api/v1/health`
+- 节点引导状态：`GET http://your-server:8787/api/v1/auth/bootstrap`
 - Web 工作台：`https://your-domain/`
 
 > [!IMPORTANT]
-> **必须配置 HTTPS（Nginx / Caddy / Cloudflare Tunnel）**：浏览器的 `window.crypto.subtle`（WebCrypto）仅在 `https://` 或 `http://localhost` 环境下可用；公网通过 IP `http://` 打开 Web 端时浏览器会禁用本地加解密 API。
+> **必须配置 HTTPS（Caddy / Nginx / Cloudflare）**：浏览器的 `window.crypto.subtle`（WebCrypto）和 **WebAuthn Passkey** 仅在 `https://` 或 `http://localhost` 环境下可用；公网通过 IP `http://` 打开 Web 端时浏览器会禁用本地加解密 API 与 Passkey。
 
 ### Caddy 极简 HTTPS 反向代理示例
 

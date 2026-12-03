@@ -5,6 +5,32 @@
 
 ---
 
+## [v3.8.0] — 2026-12-03
+
+### 云端工作台与安全架构升级
+- **管理员与普通用户多角色体系 + 自动同步发现（PR #16, #17）**：
+  - 新增首节点初始化管理员（`setup-admin`）、普通用户注册/禁用/删除、用户配额（最大账本数 / 快照数）及操作审计日志；管理员享有全部记账与多库切换能力。
+  - 支持将手机端上传的新账本自动关联并发现至当前账户（加密口令仍仅保存在本地，零知识隔离）。
+- **Passkey 无密码登录与 TOTP 双因素认证（PR #18）**：
+  - 新增符合 WebAuthn 标准的硬件/系统级 **Passkey（ES256 / RS256）** 注册与登录。
+  - 新增 **RFC 6238 TOTP 2FA** 绑定与 8 组一次性 SHA-256 恢复码校验。
+- **纵深安全加固与会话治理（PR #19）**：
+  - 服务端统一注入 `Content-Security-Policy`、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`Permissions-Policy` 与 HTTPS 下的 `Strict-Transport-Security`。
+  - 新增登录、注册、2FA 与 Sync Token 滑动窗口防爆破冷却（HTTP `429` + 审计日志）。
+  - 新增「已登录设备与活跃会话」列表、单设备/一键踢出其他设备接口，并在修改密码时自动吊销其他设备会话。
+  - Web 前端新增端到端加密口令 `autoComplete="off"` 与可配置空闲自动锁屏（默认 15 分钟），锁屏/退出时立即清除内存账本与 `sessionStorage` 口令。
+
+---
+
+## [v3.7.1] — 2026-12-03
+
+### Android 修复与体验优化
+- **修复「问 AI」输入框被输入法/底栏异常抬升重叠问题（PR #15）**：优化 `AskAiScreen` 底部栏与 `imePadding` / `navigationBarsPadding` 协调计算。
+- **修复导出加密备份闪退（PR #14）**：修复 Android SAF 文档选择器写入与异常兜底，确保 `.chaoxibak` 稳定导出。
+- **AI 推理提速与青瓷 UI 精修（PR #12, #13）**：新增确定性本地规则快速直达路径并统一全端视觉细节。
+
+---
+
 ## [v3.5.0] — 2026-12-02
 
 ### 核心特性与修复

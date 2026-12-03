@@ -2,9 +2,9 @@
   <img src="branding/zhizhang_icon_master.png" width="96" alt="知账图标" />
 </p>
 
-# 知账 (ZhiZhang · 原潮汐账本) · v3.5 Kotlin 原生版
+# 知账 (ZhiZhang · 原潮汐账本) · v3.8 全端安全版
 
-> 一款隐私优先的 Android 本地 AI 智能个人记账应用，全面基于 **纯 Kotlin + Jetpack Compose（Material 3 Expressive）+ 本地 llama.cpp JNI 引擎**构建，完整覆盖自动通知抓取、跨通知电商/支付关联联想、自定义分类、自动联网实时汇率、多维洞察与消费地图，所有账本数据均采用 **PBKDF2-SHA256 + AES-256-GCM** 本地加密存储，不上传任何云端服务器。
+> 一款隐私优先的智能个人记账系统：**Android 原生客户端（Kotlin + Jetpack Compose + 本地 llama.cpp JNI）** 与 **端到端加密 Web 云端工作台（Node.js 22 + SQLite + React + WebCrypto）** 协同运行。所有账本数据仅在手机或浏览器本地以 **PBKDF2-SHA256 + AES-256-GCM (`cx2:`)** 加密后同步，云端与管理员均无法读取明文账本内容。
 
 ## 实机效果截图（v3.5）
 
@@ -30,6 +30,10 @@
 - **创意总览顶部与全局丝滑动画**：极光多色渐变主卡搭配浮动光斑与动态 `Canvas` 潮汐波形、金额数字平滑滚动动画、Tab 方向性滑动渐变切换、叠加层弹性进出及 `ChaoxiCard` 弹簧高度形变，支持 Material You 动态取色、AMOLED 纯黑与「摇一摇隐藏金额」。
 
 - **多语言国际化**：内置 **简体中文 / English / 日本語** 三语界面与桌面名称适配（支持设置页即时切换或跟随系统语言）。
+- **端到端加密云同步与 Web 工作台（`cloud/`）**：
+  - 支持 **管理员 / 普通用户** 多账号体系、管理控制台配额与审计日志，且严格保持「账号认证归服务端、数据加密密钥永远留在本地」的零知识隔离。
+  - 支持新绑定账本自动发现同步，以及通过 **WebAuthn Passkey（ES256 / RS256）**、**RFC 6238 TOTP 动态口令（2FA）+ 一次性恢复码** 登录保护。
+  - 内置 HTTP 安全响应头 / CSP、登录与 Sync Token 防爆破冷却锁定、活跃设备会话管理与踢出、修改密码自动吊销旧会话及空闲自动锁屏清除本地口令缓存；详见 [云端服务文档](cloud/README.md)。
 - **本地构建与签名打包**：
 
 ```powershell
