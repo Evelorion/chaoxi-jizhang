@@ -56,7 +56,7 @@ import {
   type CloudVaultMeta,
   type SyncConnection,
 } from "./lib/syncApi";
-import { buildEncryptedBackupEnvelope } from "./lib/vaultCipher";
+import { buildEncryptedBackupEnvelope, wrapMasterKeyWithPassword } from "./lib/vaultCipher";
 import { categoryLabel, t, type WebLang } from "./lib/i18n";
 import { UnlockView } from "./components/UnlockView";
 import { EntryModal } from "./components/EntryModal";
@@ -1480,13 +1480,21 @@ export const App: React.FC = () => {
                           className="btn"
                           onClick={() => {
                             if (!conn.sessionToken || newLoginPwd.length < 6) return;
-                            void changeOwnPassword(conn.serverUrl, conn.sessionToken, oldLoginPwd, newLoginPwd)
-                              .then(() => {
-                                setOldLoginPwd("");
-                                setNewLoginPwd("");
-                                notify("登录密码已修改（本地加密口令保持不变）");
-                              })
-                              .catch((err) => notify(err instanceof Error ? err.message : "修改失败", true));
+                            void (async () => {
+                              const wrappedByPassword = conn.user?.hasKeyBundle
+                                ? await wrapMasterKeyWithPassword(conn.passphrase, newLoginPwd)
+                                : undefined;
+                              await changeOwnPassword(
+                                conn.serverUrl,
+                                conn.sessionToken!,
+                                oldLoginPwd,
+                                newLoginPwd,
+                                wrappedByPassword,
+                              );
+                              setOldLoginPwd("");
+                              setNewLoginPwd("");
+                              notify("登录密码已修改，主密钥信封已同步重封（其他设备已下线）");
+                            })().catch((err) => notify(err instanceof Error ? err.message : "修改失败", true));
                           }}
                         >
                           修改登录密码
@@ -1550,6 +1558,9 @@ export const App: React.FC = () => {
               <SecurityPanel
                 serverUrl={conn.serverUrl}
                 sessionToken={conn.sessionToken}
+                user={conn.user}
+                masterKey={conn.passphrase}
+                onUserUpdated={(u) => setConn((prev) => (prev ? { ...prev, user: u } : prev))}
                 onNotify={notify}
               />
             )}

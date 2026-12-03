@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import QRCode from "qrcode";
-import { Copy, Fingerprint, KeyRound, Laptop, LogOut, Plus, ShieldCheck, ShieldOff, Trash2 } from "lucide-react";
+import { Copy, Eye, EyeOff, Fingerprint, KeyRound, Laptop, LogOut, Plus, RotateCcw, ShieldCheck, ShieldOff, Trash2 } from "lucide-react";
 import {
   beginPasskeyRegister,
   deleteMyPasskey,
@@ -12,25 +12,39 @@ import {
   revokeOtherSessions,
   revokeSingleSession,
   setupMy2fa,
+  updateMyKeyBundle,
+  type CloudUser,
   type SecuritySummary,
   type SessionItem,
 } from "../lib/syncApi";
+import { wrapExistingMasterKeyBundle } from "../lib/vaultCipher";
 import { createBrowserPasskey, isPasskeySupported } from "../lib/webauthn";
 
 interface SecurityPanelProps {
   serverUrl: string;
   sessionToken: string;
+  user?: CloudUser;
+  masterKey: string;
+  onUserUpdated?: (user: CloudUser) => void;
   onNotify: (msg: string, err?: boolean) => void;
 }
 
 export const SecurityPanel: React.FC<SecurityPanelProps> = ({
   serverUrl,
   sessionToken,
+  user,
+  masterKey,
+  onUserUpdated,
   onNotify,
 }) => {
   const [sec, setSec] = useState<SecuritySummary | null>(null);
   const [sessions, setSessions] = useState<SessionItem[]>([]);
   const [busy, setBusy] = useState(false);
+
+  // Recovery key / master key management
+  const [rotatePassword, setRotatePassword] = useState("");
+  const [freshRecoveryKey, setFreshRecoveryKey] = useState<string | null>(null);
+  const [showMasterKey, setShowMasterKey] = useState(false);
 
   // Passkey state
   const [pkLabel, setPkLabel] = useState(() =>
@@ -323,6 +337,112 @@ export const SecurityPanel: React.FC<SecurityPanelProps> = ({
                 <button type="button" className="btn" onClick={() => setDisablePrompt(false)}>取消</button>
               </form>
             )}
+          </div>
+        )}
+      </section>
+
+      <section className="card" style={{ gridColumn: "1 / -1" }}>
+        <div className="card-head">
+          <h3 className="card-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <KeyRound size={18} color="var(--primary)" />
+            端到端主密钥与恢复私钥
+          </h3>
+          <span className={`badge ${user?.hasKeyBundle ? "badge-ok" : "badge-warn"}`}>
+            {user?.hasKeyBundle ? "已启用私钥恢复信封" : "旧版手动口令模式"}
+          </span>
+        </div>
+        <p style={{ fontSize: 12.5, color: "var(--muted)", margin: "0 0 12px", lineHeight: 1.55 }}>
+          {user?.hasKeyBundle
+            ? "平时使用登录密码即可在本地自动解封数据主密钥；若忘记登录密码，全网（含管理员）只有注册时生成的「恢复私钥 (ZZRK-...)」能重置密码并找回账本。"
+            : "该账号为旧版手动加密口令模式。输入当前登录密码即可一键升级：保留现有账本加解密口令并生成唯一恢复私钥。"}
+        </p>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (rotatePassword.length < 6) {
+              onNotify("请输入当前登录密码（至少 6 位）", true);
+              return;
+            }
+            setBusy(true);
+            void (async () => {
+              const resBundle = await wrapExistingMasterKeyBundle(masterKey, rotatePassword);
+              const apiRes = await updateMyKeyBundle(serverUrl, sessionToken, {
+                currentPassword: rotatePassword,
+                keyBundle: resBundle.bundle,
+              });
+              setFreshRecoveryKey(resBundle.recoveryKey);
+              setRotatePassword("");
+              onUserUpdated?.(apiRes.user);
+              onNotify(user?.hasKeyBundle ? "已轮换生成新的恢复私钥，旧恢复私钥已作废" : "已升级为私钥恢复信封模式");
+            })()
+              .catch((err) => onNotify(err instanceof Error ? err.message : "操作失败", true))
+              .finally(() => setBusy(false));
+          }}
+          style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}
+        >
+          <input
+            className="input"
+            type="password"
+            autoComplete="current-password"
+            value={rotatePassword}
+            onChange={(e) => setRotatePassword(e.target.value)}
+            placeholder="输入当前登录密码确认"
+            style={{ flex: 1, minWidth: 190 }}
+          />
+          <button type="submit" className="btn btn-soft" disabled={busy}>
+            <RotateCcw size={14} />
+            {user?.hasKeyBundle ? "轮换生成新恢复私钥" : "升级并生成恢复私钥"}
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setShowMasterKey((v) => !v)}
+          >
+            {showMasterKey ? <EyeOff size={14} /> : <Eye size={14} />}
+            {showMasterKey ? "隐藏数据主密钥" : "查看手机互通主密钥"}
+          </button>
+        </form>
+
+        {freshRecoveryKey && (
+          <div style={{ marginTop: 12, padding: 12, borderRadius: 12, background: "var(--warn-soft)", border: "1px solid var(--warn)" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+              <strong style={{ fontSize: 13 }}>新恢复私钥（请立即保存，关闭后不再完整展示）</strong>
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: "4px 9px", fontSize: 11.5 }}
+                onClick={() => {
+                  void navigator.clipboard?.writeText(freshRecoveryKey);
+                  onNotify("已复制新恢复私钥");
+                }}
+              >
+                <Copy size={12} /> 复制
+              </button>
+            </div>
+            <code className="mono" style={{ fontSize: 12.5, fontWeight: 700, wordBreak: "break-all" }}>
+              {freshRecoveryKey}
+            </code>
+          </div>
+        )}
+
+        {showMasterKey && (
+          <div style={{ marginTop: 10, padding: 10, borderRadius: 10, background: "var(--surface-2)", border: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <div style={{ fontSize: 12, color: "var(--muted)" }}>
+              手机端「知账 App」云同步口令：
+              <code className="mono" style={{ marginLeft: 8, color: "var(--text)", wordBreak: "break-all" }}>{masterKey}</code>
+            </div>
+            <button
+              type="button"
+              className="btn"
+              style={{ padding: "4px 9px", fontSize: 11.5 }}
+              onClick={() => {
+                void navigator.clipboard?.writeText(masterKey);
+                onNotify("已复制本地数据主密钥");
+              }}
+            >
+              <Copy size={12} /> 复制主密钥
+            </button>
           </div>
         )}
       </section>

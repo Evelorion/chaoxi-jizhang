@@ -3,6 +3,18 @@ import { decryptCx2ToBook, encryptBookToCx2, normalizeBook } from "./vaultCipher
 
 export type UserRole = "admin" | "user";
 
+export interface KeyBundleSummary {
+  wrappedByPassword: string;
+  keyVersion: number;
+  updatedAt: string;
+}
+
+export interface KeyBundleUpload {
+  wrappedByPassword: string;
+  wrappedByRecovery: string;
+  recoveryAuthToken: string;
+}
+
 export interface CloudUser {
   id: string;
   username: string;
@@ -12,6 +24,7 @@ export interface CloudUser {
   defaultVaultId: string;
   maxVaults: number;
   maxSnapshots: number;
+  hasKeyBundle?: boolean;
   createdAt: string;
   lastLoginAt: string;
   vaultCount?: number;
@@ -46,6 +59,7 @@ export interface AuthSessionPayload {
   sessionToken: string;
   user: CloudUser;
   vaults: CloudVaultMeta[];
+  keyBundle?: KeyBundleSummary | null;
 }
 
 export interface LoginResult {
@@ -54,6 +68,7 @@ export interface LoginResult {
   sessionToken?: string;
   user: CloudUser;
   vaults?: CloudVaultMeta[];
+  keyBundle?: KeyBundleSummary | null;
 }
 
 export interface CloudVaultMeta {
@@ -165,8 +180,14 @@ export async function fetchAuthBootstrap(serverUrl: string): Promise<BootstrapSt
 
 export async function setupAdminAccount(
   serverUrl: string,
-  params: { username: string; displayName?: string; password: string; defaultVaultId?: string },
-): Promise<{ sessionToken: string; user: CloudUser; vaults: CloudVaultMeta[] }> {
+  params: {
+    username: string;
+    displayName?: string;
+    password: string;
+    defaultVaultId?: string;
+    keyBundle?: KeyBundleUpload;
+  },
+): Promise<AuthSessionPayload> {
   return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/auth/setup-admin`, {
     method: "POST",
     body: JSON.stringify(params),
@@ -308,18 +329,51 @@ export async function revokeSingleSession(serverUrl: string, sessionToken: strin
 
 export async function registerAccount(
   serverUrl: string,
-  params: { username: string; displayName?: string; password: string },
-): Promise<{ sessionToken: string; user: CloudUser; vaults: CloudVaultMeta[] }> {
+  params: { username: string; displayName?: string; password: string; keyBundle?: KeyBundleUpload },
+): Promise<AuthSessionPayload> {
   return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/auth/register`, {
     method: "POST",
     body: JSON.stringify(params),
   });
 }
 
+export async function fetchRecoveryKeyBundle(
+  serverUrl: string,
+  username: string,
+  recoveryAuthToken: string,
+): Promise<{ recoveryTicket: string; wrappedByRecovery: string; keyVersion: number }> {
+  return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/auth/recovery/fetch`, {
+    method: "POST",
+    body: JSON.stringify({ username, recoveryAuthToken }),
+  });
+}
+
+export async function completeRecoveryPasswordReset(
+  serverUrl: string,
+  params: { recoveryTicket: string; newPassword: string; wrappedByPassword: string },
+): Promise<{ ok: boolean; username: string }> {
+  return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/auth/recovery/complete`, {
+    method: "POST",
+    body: JSON.stringify(params),
+  });
+}
+
+export async function updateMyKeyBundle(
+  serverUrl: string,
+  sessionToken: string,
+  params: { currentPassword?: string; keyBundle: KeyBundleUpload },
+): Promise<{ ok: boolean; user: CloudUser; keyBundle: KeyBundleSummary | null }> {
+  return apiJson(
+    `${cleanBaseUrl(serverUrl)}/api/v1/me/key-bundle`,
+    { method: "POST", body: JSON.stringify(params) },
+    sessionToken,
+  );
+}
+
 export async function fetchMyProfile(
   serverUrl: string,
   sessionToken: string,
-): Promise<{ user: CloudUser; vaults: CloudVaultMeta[]; autoDiscoverNewVaults: boolean }> {
+): Promise<{ user: CloudUser; vaults: CloudVaultMeta[]; autoDiscoverNewVaults: boolean; keyBundle?: KeyBundleSummary | null }> {
   return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/auth/me`, {}, sessionToken);
 }
 
@@ -358,10 +412,11 @@ export async function changeOwnPassword(
   sessionToken: string,
   oldPassword: string,
   newPassword: string,
+  wrappedByPassword?: string,
 ): Promise<{ ok: boolean }> {
   return apiJson(
     `${cleanBaseUrl(serverUrl)}/api/v1/me/password`,
-    { method: "POST", body: JSON.stringify({ oldPassword, newPassword }) },
+    { method: "POST", body: JSON.stringify({ oldPassword, newPassword, wrappedByPassword }) },
     sessionToken,
   );
 }
