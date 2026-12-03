@@ -130,6 +130,8 @@ function ensureColumn(table: string, col: string, ddl: string): void {
 
 ensureColumn("vaults", "owner_user_id", "owner_user_id TEXT NOT NULL DEFAULT ''");
 ensureColumn("vaults", "cipher_bytes", "cipher_bytes INTEGER NOT NULL DEFAULT 0");
+ensureColumn("sessions", "user_agent", "user_agent TEXT NOT NULL DEFAULT ''");
+ensureColumn("sessions", "ip", "ip TEXT NOT NULL DEFAULT ''");
 db.exec("CREATE INDEX IF NOT EXISTS idx_vaults_owner ON vaults(owner_user_id);");
 
 const defaultSettings: Array<[string, string]> = [
@@ -184,19 +186,82 @@ const MIME_TYPES: Record<string, string> = {
   ".woff2": "font/woff2",
 };
 
+const SECURITY_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com data:",
+  "img-src 'self' data:",
+  "connect-src 'self' https: http://localhost:* http://127.0.0.1:*",
+  "object-src 'none'",
+  "frame-ancestors 'none'",
+  "base-uri 'self'",
+].join("; ");
+
+function applySecurityHeaders(res: http.ServerResponse, req?: http.IncomingMessage): void {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  res.setHeader("Content-Security-Policy", SECURITY_CSP);
+  if (req && req.headers["x-forwarded-proto"] === "https") {
+    res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  }
+}
+
 function setCorsHeaders(res: http.ServerResponse): void {
   res.setHeader("Access-Control-Allow-Origin", ALLOWED_ORIGIN);
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
 }
 
-function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+function sendJson(res: http.ServerResponse, status: number, body: unknown, req?: http.IncomingMessage): void {
   setCorsHeaders(res);
+  applySecurityHeaders(res, req);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
   });
   res.end(JSON.stringify(body));
+}
+
+const failureBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function getClientIp(req: http.IncomingMessage): string {
+  const fwd = req.headers["x-forwarded-for"];
+  if (typeof fwd === "string" && fwd.trim()) {
+    return fwd.split(",")[0].trim().slice(0, 64);
+  }
+  return (req.socket.remoteAddress || "unknown").slice(0, 64);
+}
+
+function getClientUa(req: http.IncomingMessage): string {
+  return String(req.headers["user-agent"] || "").slice(0, 140);
+}
+
+function checkRateBucket(key: string, maxAttempts: number): number {
+  const rec = failureBuckets.get(key);
+  if (!rec) return 0;
+  if (Date.now() > rec.resetAt) {
+    failureBuckets.delete(key);
+    return 0;
+  }
+  return rec.count >= maxAttempts ? Math.max(1, Math.ceil((rec.resetAt - Date.now()) / 60_000)) : 0;
+}
+
+function hitRateBucket(key: string, windowMs = 15 * 60_000): number {
+  const now = Date.now();
+  const cur = failureBuckets.get(key);
+  if (!cur || now > cur.resetAt) {
+    failureBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    return 1;
+  }
+  cur.count += 1;
+  return cur.count;
+}
+
+function clearRateBucket(key: string): void {
+  failureBuckets.delete(key);
 }
 
 function hashSecret(secret: string, saltHex: string): Buffer {
@@ -393,16 +458,15 @@ function formatVaultResponse(row: VaultRow) {
   };
 }
 
-function issueSession(userId: string): string {
+function issueSession(userId: string, req?: http.IncomingMessage): string {
   const token = SESSION_PREFIX + crypto.randomBytes(24).toString("hex");
   const now = new Date();
   const expiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
-  db.prepare("INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)").run(
-    sha256Hex(token),
-    userId,
-    expiresAt,
-    now.toISOString(),
-  );
+  const ua = req ? getClientUa(req) : "";
+  const ip = req ? getClientIp(req) : "";
+  db.prepare(
+    "INSERT INTO sessions (token_hash, user_id, expires_at, created_at, user_agent, ip) VALUES (?, ?, ?, ?, ?, ?)",
+  ).run(sha256Hex(token), userId, expiresAt, now.toISOString(), ua, ip);
   db.prepare("UPDATE users SET last_login_at = ? WHERE id = ?").run(now.toISOString(), userId);
   return token;
 }
@@ -502,13 +566,13 @@ function canSessionAccessVault(user: UserRow, vault: VaultRow): boolean {
   return false;
 }
 
-function serveStatic(reqPath: string, res: http.ServerResponse): void {
+function serveStatic(reqPath: string, res: http.ServerResponse, req?: http.IncomingMessage): void {
   if (!fs.existsSync(STATIC_DIR)) {
     sendJson(res, 200, {
       ok: true,
       service: "zhizhang-cloud-sync",
       message: "API running. Build cloud/web to serve Web UI here.",
-    });
+    }, req);
     return;
   }
 
@@ -518,11 +582,13 @@ function serveStatic(reqPath: string, res: http.ServerResponse): void {
     target = path.join(STATIC_DIR, "index.html");
   }
   if (!fs.existsSync(target)) {
+    applySecurityHeaders(res, req);
     res.writeHead(404);
     res.end("Not Found");
     return;
   }
   const ext = path.extname(target).toLowerCase();
+  applySecurityHeaders(res, req);
   res.writeHead(200, { "Content-Type": MIME_TYPES[ext] || "application/octet-stream" });
   fs.createReadStream(target).pipe(res);
 }
@@ -602,7 +668,7 @@ export const server = http.createServer(async (req, res) => {
         role: "admin",
         defaultVaultId: typeof body.defaultVaultId === "string" ? body.defaultVaultId : undefined,
       });
-      const sessionToken = issueSession(user.id);
+      const sessionToken = issueSession(user.id, req);
       writeAudit(user.username, "setup_admin", user.username, "Initialized primary system administrator");
       sendJson(res, 201, {
         sessionToken,
@@ -617,6 +683,12 @@ export const server = http.createServer(async (req, res) => {
         sendJson(res, 403, { error: "管理员已关闭自助注册，请联系管理员开通账号" });
         return;
       }
+      const ipKey = `reg_ip:${getClientIp(req)}`;
+      if (checkRateBucket(ipKey, 15) > 0) {
+        sendJson(res, 429, { error: "注册操作过于频繁，请稍后再试" });
+        return;
+      }
+      hitRateBucket(ipKey, 15 * 60_000);
       const body = await readJsonBody(req);
       const user = createUserRecord({
         username: String(body.username || ""),
@@ -625,7 +697,7 @@ export const server = http.createServer(async (req, res) => {
         role: "user",
         defaultVaultId: typeof body.defaultVaultId === "string" ? body.defaultVaultId : undefined,
       });
-      const sessionToken = issueSession(user.id);
+      const sessionToken = issueSession(user.id, req);
       writeAudit(user.username, "register", user.username, "Self-registered standard user");
       sendJson(res, 201, {
         sessionToken,
@@ -636,13 +708,30 @@ export const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === "/api/v1/auth/login" && req.method === "POST") {
+      const ipKey = `auth_ip:${getClientIp(req)}`;
+      const ipWait = checkRateBucket(ipKey, 30);
+      if (ipWait > 0) {
+        sendJson(res, 429, { error: `请求过于频繁，请 ${ipWait} 分钟后再试` });
+        return;
+      }
       const body = await readJsonBody(req);
       const username = String(body.username || "").trim();
       const password = String(body.password || "");
+      const userKey = `login_user:${username.toLowerCase()}`;
+      const userWait = checkRateBucket(userKey, 5);
+      if (userWait > 0) {
+        sendJson(res, 429, { error: `连续失败次数过多，该账号保护性锁定 ${userWait} 分钟` });
+        return;
+      }
       const user = db
         .prepare("SELECT * FROM users WHERE lower(username) = lower(?)")
         .get(username) as UserRow | undefined;
       if (!user || !verifyToken(password, user.pass_salt, user.pass_hash)) {
+        hitRateBucket(ipKey, 15 * 60_000);
+        const failCount = hitRateBucket(userKey, 15 * 60_000);
+        if (failCount >= 5) {
+          writeAudit(username || "unknown", "account_lockout_cooldown", username, "5 failed password attempts");
+        }
         sendJson(res, 401, { error: "用户名或登录密码错误" });
         return;
       }
@@ -650,6 +739,7 @@ export const server = http.createServer(async (req, res) => {
         sendJson(res, 403, { error: "该账号已被管理员停用" });
         return;
       }
+      clearRateBucket(userKey);
       const totp = db.prepare("SELECT enabled FROM user_totp WHERE user_id = ?").get(user.id) as { enabled: number } | undefined;
       if (totp?.enabled) {
         db.prepare("DELETE FROM auth_pending_2fa WHERE expires_at < ?").run(new Date().toISOString());
@@ -667,7 +757,7 @@ export const server = http.createServer(async (req, res) => {
         });
         return;
       }
-      const sessionToken = issueSession(user.id);
+      const sessionToken = issueSession(user.id, req);
       writeAudit(user.username, "login", user.username, `Role=${user.role}`);
       sendJson(res, 200, {
         sessionToken,
@@ -681,6 +771,12 @@ export const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const pendingTicket = String(body.pendingTicket || "").trim();
       const code = String(body.code || "").trim();
+      const tfaKey = `tfa_ticket:${pendingTicket}`;
+      if (checkRateBucket(tfaKey, 5) > 0) {
+        db.prepare("DELETE FROM auth_pending_2fa WHERE ticket = ?").run(pendingTicket);
+        sendJson(res, 429, { error: "动态验证码连续错误过多，请重新输入账号密码" });
+        return;
+      }
       const pending = db.prepare("SELECT * FROM auth_pending_2fa WHERE ticket = ?").get(pendingTicket) as
         | { ticket: string; user_id: string; expires_at: string }
         | undefined;
@@ -716,11 +812,13 @@ export const server = http.createServer(async (req, res) => {
       }
 
       if (!verified) {
+        hitRateBucket(tfaKey, 5 * 60_000);
         sendJson(res, 401, { error: "动态验证码或备用恢复码不正确" });
         return;
       }
+      clearRateBucket(tfaKey);
       db.prepare("DELETE FROM auth_pending_2fa WHERE ticket = ?").run(pendingTicket);
-      const sessionToken = issueSession(user.id);
+      const sessionToken = issueSession(user.id, req);
       writeAudit(user.username, "login_2fa", user.username, usedRecovery ? "recovery_code" : "totp");
       sendJson(res, 200, {
         sessionToken,
@@ -811,7 +909,7 @@ export const server = http.createServer(async (req, res) => {
         new Date().toISOString(),
         pk.id,
       );
-      const sessionToken = issueSession(user.id);
+      const sessionToken = issueSession(user.id, req);
       writeAudit(user.username, "login_passkey", user.username, `key=${pk.label}`);
       sendJson(res, 200, {
         sessionToken,
@@ -865,7 +963,69 @@ export const server = http.createServer(async (req, res) => {
       const salt = crypto.randomBytes(16).toString("hex");
       const hash = hashSecret(newPassword, salt).toString("hex");
       db.prepare("UPDATE users SET pass_salt = ?, pass_hash = ? WHERE id = ?").run(salt, hash, auth.user.id);
-      writeAudit(auth.user.username, "change_password", auth.user.username);
+      // Revoke all other active device sessions on password change
+      db.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?").run(auth.user.id, auth.tokenHash);
+      writeAudit(auth.user.username, "change_password", auth.user.username, "Revoked other active sessions");
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    // ── Active Sessions Inspection & Revocation ──────────────────────────
+    if (pathname === "/api/v1/me/sessions" && req.method === "GET") {
+      const auth = resolveAuth(req);
+      if (auth.kind !== "session") {
+        sendJson(res, 401, { error: "请先登录账号" });
+        return;
+      }
+      db.prepare("DELETE FROM sessions WHERE expires_at < ?").run(new Date().toISOString());
+      const rows = db
+        .prepare("SELECT token_hash, created_at, expires_at, user_agent, ip FROM sessions WHERE user_id = ? ORDER BY created_at DESC")
+        .all(auth.user.id) as Array<{
+        token_hash: string;
+        created_at: string;
+        expires_at: string;
+        user_agent: string;
+        ip: string;
+      }>;
+      sendJson(res, 200, {
+        sessions: rows.map((r) => ({
+          id: r.token_hash.slice(0, 12),
+          userAgent: r.user_agent,
+          ip: r.ip,
+          createdAt: r.created_at,
+          expiresAt: r.expires_at,
+          isCurrent: r.token_hash === auth.tokenHash,
+        })),
+      });
+      return;
+    }
+
+    if (pathname === "/api/v1/me/sessions/revoke-others" && req.method === "POST") {
+      const auth = resolveAuth(req);
+      if (auth.kind !== "session") {
+        sendJson(res, 401, { error: "请先登录账号" });
+        return;
+      }
+      db.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?").run(auth.user.id, auth.tokenHash);
+      writeAudit(auth.user.username, "revoke_other_sessions", auth.user.username);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    const delSessionMatch = pathname.match(/^\/api\/v1\/me\/sessions\/([a-f0-9]{12})$/);
+    if (delSessionMatch && req.method === "DELETE") {
+      const auth = resolveAuth(req);
+      if (auth.kind !== "session") {
+        sendJson(res, 401, { error: "请先登录账号" });
+        return;
+      }
+      const prefix = delSessionMatch[1];
+      db.prepare("DELETE FROM sessions WHERE user_id = ? AND substr(token_hash, 1, 12) = ? AND token_hash != ?").run(
+        auth.user.id,
+        prefix,
+        auth.tokenHash,
+      );
+      writeAudit(auth.user.username, "revoke_session", prefix);
       sendJson(res, 200, { ok: true });
       return;
     }
@@ -1457,6 +1617,12 @@ export const server = http.createServer(async (req, res) => {
         return;
       }
 
+      const syncRateKey = `sync_fail:${vaultId}:${getClientIp(req)}`;
+      if (auth.kind === "sync_token" && checkRateBucket(syncRateKey, 10) > 0) {
+        sendJson(res, 429, { error: "Sync Token 连续校验失败过多，请 15 分钟后再试" });
+        return;
+      }
+
       const existing = stmtGetVault.get(vaultId) as VaultRow | undefined;
 
       if (req.method === "GET") {
@@ -1469,9 +1635,11 @@ export const server = http.createServer(async (req, res) => {
             ? canSessionAccessVault(auth.user, existing)
             : verifyToken(auth.token, existing.auth_salt, existing.auth_hash);
         if (!authorized) {
+          if (auth.kind === "sync_token") hitRateBucket(syncRateKey, 15 * 60_000);
           sendJson(res, 403, { error: "Invalid sync access token" });
           return;
         }
+        clearRateBucket(syncRateKey);
         sendJson(res, 200, formatVaultResponse(existing));
         return;
       }
@@ -1634,7 +1802,7 @@ export const server = http.createServer(async (req, res) => {
       return;
     }
 
-    serveStatic(pathname, res);
+    serveStatic(pathname, res, req);
   } catch (err) {
     const message = err instanceof Error ? err.message : "Internal server error";
     const status = message === "Payload too large" ? 413 : message === "Invalid JSON body" ? 400 : 500;

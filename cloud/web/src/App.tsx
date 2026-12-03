@@ -131,6 +131,10 @@ export const App: React.FC = () => {
 
   const [syncBusy, setSyncBusy] = useState(false);
   const [autoSyncEnabled, setAutoSyncEnabled] = useState(true);
+  const [autoLockMinutes, setAutoLockMinutes] = useState<number>(() => {
+    const saved = Number(localStorage.getItem("zz_auto_lock_min"));
+    return Number.isFinite(saved) && saved >= 0 ? saved : 15;
+  });
   const [myVaults, setMyVaults] = useState<CloudVaultMeta[]>([]);
   const [generatedSyncToken, setGeneratedSyncToken] = useState<string | null>(null);
   const [bindVaultId, setBindVaultId] = useState("");
@@ -155,6 +159,34 @@ export const App: React.FC = () => {
   useEffect(() => {
     localStorage.setItem("zz_lang", lang);
   }, [lang]);
+
+  useEffect(() => {
+    localStorage.setItem("zz_auto_lock_min", String(autoLockMinutes));
+  }, [autoLockMinutes]);
+
+  // Client idle auto-lock: wipe decrypted book & session passphrase from browser memory on inactivity
+  useEffect(() => {
+    if (!book || autoLockMinutes <= 0) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const arm = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        sessionStorage.removeItem("zz_e2ee_pass");
+        setBook(null);
+        setConn(null);
+        setCloudVersion(null);
+        setTab("overview");
+        setToast({ msg: `超过 ${autoLockMinutes} 分钟未操作，已自动锁定并清除本地密钥缓存` });
+      }, autoLockMinutes * 60_000);
+    };
+    arm();
+    const events = ["pointerdown", "keydown", "scroll"];
+    for (const ev of events) window.addEventListener(ev, arm, { passive: true });
+    return () => {
+      if (timer) clearTimeout(timer);
+      for (const ev of events) window.removeEventListener(ev, arm);
+    };
+  }, [book, autoLockMinutes]);
 
   const notify = (msg: string, err = false) => {
     setToast({ msg, err });
@@ -553,6 +585,7 @@ export const App: React.FC = () => {
             <button
               className="btn"
               onClick={() => {
+                sessionStorage.removeItem("zz_e2ee_pass");
                 if (conn?.sessionToken) {
                   void logoutAccount(conn.serverUrl, conn.sessionToken);
                   localStorage.removeItem("zz_session_token");
@@ -1329,6 +1362,19 @@ export const App: React.FC = () => {
                           onChange={(e) => setAutoSyncEnabled(e.target.checked)}
                         />
                         <span>有新版本/变更时自动同步</span>
+                      </label>
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
+                        <span style={{ color: "var(--muted)" }}>闲置锁定:</span>
+                        <select
+                          className="inline-cat-pill"
+                          value={autoLockMinutes}
+                          onChange={(e) => setAutoLockMinutes(Number(e.target.value))}
+                        >
+                          <option value={5}>5 分钟</option>
+                          <option value={15}>15 分钟</option>
+                          <option value={30}>30 分钟</option>
+                          <option value={0}>关闭</option>
+                        </select>
                       </label>
                     </div>
                   )}

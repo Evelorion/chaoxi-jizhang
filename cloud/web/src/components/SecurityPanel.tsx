@@ -1,15 +1,19 @@
 import React, { useCallback, useEffect, useState } from "react";
 import QRCode from "qrcode";
-import { Copy, Fingerprint, KeyRound, Plus, ShieldCheck, ShieldOff, Trash2 } from "lucide-react";
+import { Copy, Fingerprint, KeyRound, Laptop, LogOut, Plus, ShieldCheck, ShieldOff, Trash2 } from "lucide-react";
 import {
   beginPasskeyRegister,
   deleteMyPasskey,
   disableMy2fa,
   enableMy2fa,
   fetchMySecurity,
+  fetchMySessions,
   finishPasskeyRegister,
+  revokeOtherSessions,
+  revokeSingleSession,
   setupMy2fa,
   type SecuritySummary,
+  type SessionItem,
 } from "../lib/syncApi";
 import { createBrowserPasskey, isPasskeySupported } from "../lib/webauthn";
 
@@ -25,6 +29,7 @@ export const SecurityPanel: React.FC<SecurityPanelProps> = ({
   onNotify,
 }) => {
   const [sec, setSec] = useState<SecuritySummary | null>(null);
+  const [sessions, setSessions] = useState<SessionItem[]>([]);
   const [busy, setBusy] = useState(false);
 
   // Passkey state
@@ -46,8 +51,12 @@ export const SecurityPanel: React.FC<SecurityPanelProps> = ({
 
   const reload = useCallback(async () => {
     try {
-      const summary = await fetchMySecurity(serverUrl, sessionToken);
+      const [summary, sessRes] = await Promise.all([
+        fetchMySecurity(serverUrl, sessionToken),
+        fetchMySessions(serverUrl, sessionToken),
+      ]);
       setSec(summary);
+      setSessions(sessRes.sessions);
     } catch {
       // Ignore if session expired
     }
@@ -316,6 +325,64 @@ export const SecurityPanel: React.FC<SecurityPanelProps> = ({
             )}
           </div>
         )}
+      </section>
+
+      <section className="card" style={{ gridColumn: "1 / -1" }}>
+        <div className="card-head">
+          <h3 className="card-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <Laptop size={18} color="var(--primary)" />
+            已登录设备与活跃会话 ({sessions.length})
+          </h3>
+          {sessions.length > 1 && (
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => {
+                if (!window.confirm("确认下线除当前设备以外的全部登录会话？")) return;
+                void revokeOtherSessions(serverUrl, sessionToken).then(() => {
+                  onNotify("已下线其他全部设备会话");
+                  return reload();
+                });
+              }}
+            >
+              <LogOut size={14} /> 踢出其他全部设备
+            </button>
+          )}
+        </div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {sessions.map((s) => (
+            <div key={s.id} className="ledger-row" style={{ cursor: "default" }}>
+              <div style={{ minWidth: 0 }}>
+                <div className="ledger-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {s.userAgent || "未知浏览器客户端"}
+                  </span>
+                  {s.isCurrent && <span className="badge badge-ok">当前设备</span>}
+                </div>
+                <div className="ledger-meta">
+                  <span className="mono">IP: {s.ip || "-"}</span>
+                  <span className="mono">· 登录 {s.createdAt.slice(0, 16).replace("T", " ")}</span>
+                  <span className="mono">· 有效至 {s.expiresAt.slice(0, 10)}</span>
+                </div>
+              </div>
+              {!s.isCurrent && (
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  style={{ padding: "5px 9px", fontSize: 12 }}
+                  onClick={() => {
+                    void revokeSingleSession(serverUrl, sessionToken, s.id).then(() => {
+                      onNotify("已强制下线该设备");
+                      return reload();
+                    });
+                  }}
+                >
+                  下线
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
       </section>
     </div>
   );

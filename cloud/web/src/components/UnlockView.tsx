@@ -685,6 +685,7 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
                 <input
                   className="input"
                   type="password"
+                  autoComplete="off"
                   value={passphrase}
                   onChange={(e) => setPassphrase(e.target.value)}
                   placeholder="输入你的本地 E2EE 解密口令（新账本则自动用此口令加密创建）"
