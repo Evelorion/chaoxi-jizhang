@@ -254,8 +254,9 @@ class LocalAiEngine(private val context: Context) {
 
     fun smallestInstalledModel(settings: VaultSettings): LocalAiModel {
         val selected = LocalAiModel.byId(settings.localAiModelId)
-        if (isInstalled(selected)) return selected
-        return installedModels().sortedByDescending { it.isQwen35 }.firstOrNull() ?: selected
+        return installedModels()
+            .minWithOrNull(compareBy<LocalAiModel> { it.byteSize }.thenByDescending { it.isQwen35 })
+            ?: selected
     }
 
     fun selectedModel(settings: VaultSettings): LocalAiModel = LocalAiModel.byId(settings.localAiModelId)
@@ -376,6 +377,43 @@ class LocalAiEngine(private val context: Context) {
             return decodeThreads to batchThreads
         }
 
+        // Fallback 1: sysfs cpu_capacity (often readable even when cpufreq max_freq is SELinux-restricted)
+        val capacities = runCatching {
+            (0 until cores).mapNotNull { idx ->
+                val f = File("/sys/devices/system/cpu/cpu$idx/cpu_capacity")
+                if (f.canRead()) f.readText().trim().toLongOrNull() else null
+            }
+        }.getOrDefault(emptyList())
+
+        if (capacities.size >= 4) {
+            val topCap = capacities.maxOrNull() ?: 0L
+            val perfCores = capacities.count { it >= (topCap * 65L) / 100L }
+            val decodeThreads = perfCores.coerceIn(2, 4).toLong()
+            val batchThreads = max(perfCores, cores - 2).coerceIn(4, 6).toLong()
+            return decodeThreads to batchThreads
+        }
+
+        // Fallback 2: /proc/cpuinfo CPU part (exclude ARM efficiency cores A55/A510/A520)
+        val perfByPart = runCatching {
+            val file = File("/proc/cpuinfo")
+            if (!file.canRead()) {
+                0
+            } else {
+                val littleParts = setOf("0xd05", "0xd46", "0xd80")
+                file.readLines()
+                    .asSequence()
+                    .filter { it.startsWith("CPU part", ignoreCase = true) }
+                    .mapNotNull { it.substringAfter(':', "").trim().lowercase().takeIf(String::isNotBlank) }
+                    .count { it !in littleParts }
+            }
+        }.getOrDefault(0)
+
+        if (perfByPart in 2..cores) {
+            val decodeThreads = perfByPart.coerceIn(2, 4).toLong()
+            val batchThreads = max(perfByPart, cores - 2).coerceIn(4, 6).toLong()
+            return decodeThreads to batchThreads
+        }
+
         val decodeThreads = if (cores <= 4) max(2, cores - 1).toLong() else min(4, cores - 2).toLong()
         val batchThreads = if (cores <= 4) max(2, cores).toLong() else min(6, max(4, cores - 2)).toLong()
         return decodeThreads to batchThreads
@@ -403,7 +441,7 @@ class LocalAiEngine(private val context: Context) {
         model: LocalAiModel,
         systemPrompt: String,
         userPrompt: String,
-        maxTokens: Int = 220,
+        maxTokens: Int = 150,
         temperature: Double = 0.2,
         noThink: Boolean = true,
     ): Flow<String> {
@@ -432,11 +470,12 @@ class LocalAiEngine(private val context: Context) {
                         NativeInferenceRuntime.loadedModelPath = null
                     }
                     val (decodeThreads, batchThreads) = cpuThreadProfile
+                    val ctxSize = if (model.byteSize >= 1_800_000_000L) 1024L else 1536L
                     LlamaJniBridge.nativeLoadModel(
                         path = path,
                         nThreads = decodeThreads,
                         nThreadsBatch = batchThreads,
-                        ctxSize = 2048L,
+                        ctxSize = ctxSize,
                         nGpuLayers = 0L,
                         progressCallback = {},
                     )
@@ -529,6 +568,10 @@ class LocalAiEngine(private val context: Context) {
                 inferenceOk = true
             }
         }
+        val perfSummary = if (inferenceOk) LlamaJniBridge.lastPerfSummary() else ""
+        val notice = listOf(LlamaJniBridge.deviceNotice(), perfSummary)
+            .filter { it.isNotBlank() }
+            .joinToString(" · ")
         SelfCheckReport(
             cpuLabel = LlamaJniBridge.cpuAbiLabel(),
             nativeLibLoaded = libOk,
@@ -536,7 +579,7 @@ class LocalAiEngine(private val context: Context) {
             modelName = model.title,
             inferenceOk = inferenceOk,
             sampleReply = sample,
-            notice = LlamaJniBridge.deviceNotice(),
+            notice = notice,
         )
     }
 
