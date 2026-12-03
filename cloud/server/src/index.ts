@@ -1955,7 +1955,7 @@ export const server = http.createServer(async (req, res) => {
           return;
         }
 
-        if (!forceOverwrite && expectedVersion !== null && expectedVersion !== existing.version) {
+        if (!forceOverwrite && expectedVersion !== existing.version) {
           sendJson(res, 409, {
             error: "Cloud vault has a newer version",
             latest: formatVaultResponse(existing),

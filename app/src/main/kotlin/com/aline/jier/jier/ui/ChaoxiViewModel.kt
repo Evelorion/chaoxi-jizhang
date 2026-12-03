@@ -134,6 +134,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
     private var lockGraceJob: Job? = null
     private var capturePollingJob: Job? = null
     private var downloadPollJob: Job? = null
+    private var cloudAutoSyncJob: Job? = null
 
     private val _uiState = MutableStateFlow(
         ChaoxiUiState(
@@ -244,6 +245,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 syncAutoCaptureNow(silent = true)
                 refreshLiveExchangeRates(force = false, silent = true)
+                triggerSilentCloudSyncIfConfigured()
             }.onFailure {
                 showBanner("创建账本失败：${it.message}", isError = true)
             }
@@ -272,6 +274,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
                     refreshModelStatuses()
                     syncAutoCaptureNow(silent = true)
                     refreshLiveExchangeRates(force = false, silent = true)
+                    triggerSilentCloudSyncIfConfigured()
                 }
                 .onFailure {
                     showBanner("口令错误或密文损坏，请重试", isError = true)
@@ -325,6 +328,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
         if (_uiState.value.authState == VaultAuthState.Unlocked) {
             refreshModelStatuses()
             syncAutoCaptureNow(silent = true)
+            triggerSilentCloudSyncIfConfigured()
         }
     }
 
@@ -372,7 +376,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
 
     // ── Book Mutation Helper ───────────────────────────────────────────────
 
-    private fun updateBook(transform: (LedgerBook) -> LedgerBook) {
+    private fun updateBook(triggerAutoSync: Boolean = true, transform: (LedgerBook) -> LedgerBook) {
         val pass = sessionPassphrase ?: return
         val updated = transform(_uiState.value.book)
         AppCategories.syncCustomCategories(updated.settings.customCategories)
@@ -387,6 +391,89 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             runCatching { storage.saveBook(updated, pass) }
                 .onFailure { showBanner("保存失败：${it.message}", isError = true) }
+        }
+        if (triggerAutoSync) {
+            scheduleCloudAutoSync()
+        }
+    }
+
+    private fun scheduleCloudAutoSync() {
+        val state = _uiState.value
+        val s = state.book.settings
+        val bearer = state.cloudSessionToken.ifBlank { state.cloudSyncToken }
+        val pass = state.cloudPassphrase.ifBlank { sessionPassphrase.orEmpty() }
+        if (s.cloudServerUrl.isBlank() || s.cloudVaultId.isBlank() || bearer.length < 4 || pass.length < 4) return
+        if (state.authState != VaultAuthState.Unlocked) return
+
+        cloudAutoSyncJob?.cancel()
+        cloudAutoSyncJob = viewModelScope.launch {
+            delay(1_500L)
+            runAutoCloudSync(
+                serverUrl = s.cloudServerUrl,
+                vaultId = s.cloudVaultId,
+                bearer = bearer,
+                passphrase = pass,
+                announce = false,
+            )
+        }
+    }
+
+    private fun triggerSilentCloudSyncIfConfigured() {
+        val state = _uiState.value
+        val s = state.book.settings
+        val bearer = state.cloudSessionToken.ifBlank { state.cloudSyncToken }
+        val pass = state.cloudPassphrase.ifBlank { sessionPassphrase.orEmpty() }
+        if (s.cloudServerUrl.isBlank() || s.cloudVaultId.isBlank() || bearer.length < 4 || pass.length < 4) return
+        if (state.isCloudSyncing) return
+        viewModelScope.launch {
+            runAutoCloudSync(
+                serverUrl = s.cloudServerUrl,
+                vaultId = s.cloudVaultId,
+                bearer = bearer,
+                passphrase = pass,
+                announce = false,
+            )
+        }
+    }
+
+    private suspend fun runAutoCloudSync(
+        serverUrl: String,
+        vaultId: String,
+        bearer: String,
+        passphrase: String,
+        announce: Boolean,
+    ) {
+        if (serverUrl.isBlank() || vaultId.length < 3 || bearer.length < 4 || passphrase.length < 4) return
+        _uiState.update { it.copy(isCloudSyncing = true, cloudStatusText = "正在自动同步本地账本至云端…") }
+        cloudSync.pushOrMerge(
+            serverUrl = serverUrl,
+            vaultId = vaultId,
+            syncToken = bearer,
+            passphrase = passphrase,
+            localBook = _uiState.value.book,
+        ).onSuccess { outcome ->
+            updateBook(triggerAutoSync = false) { outcome.mergedBook }
+            _uiState.update {
+                it.copy(
+                    isCloudSyncing = false,
+                    cloudVaultList = if (vaultId in it.cloudVaultList) it.cloudVaultList else (listOf(vaultId) + it.cloudVaultList),
+                    cloudStatusText = if (outcome.mergedWithRemote) {
+                        "已自动双向合并同步至云端 v${outcome.remoteVersion}（共 ${outcome.mergedBook.entries.size} 笔）"
+                    } else {
+                        "已自动加密上传至云端 v${outcome.remoteVersion}（共 ${outcome.mergedBook.entries.size} 笔）"
+                    },
+                )
+            }
+            if (announce) {
+                showBanner("已自动同步全部账本数据至云端（v${outcome.remoteVersion}）")
+            }
+        }.onFailure { err ->
+            _uiState.update {
+                it.copy(isCloudSyncing = false, cloudStatusText = "自动同步未完成：${err.message}")
+            }
+            if (announce) {
+                showBanner("自动同步未完成：${err.message}", isError = true)
+            }
         }
     }
 
@@ -1269,12 +1356,20 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
             hasKeyBundle = auth.hasKeyBundle,
             masterKey = effectiveMasterKey,
         )
-        val chosenVault = _uiState.value.book.settings.cloudVaultId.takeIf { it.isNotBlank() }
-            ?: auth.defaultVaultId.ifBlank { auth.vaultIds.firstOrNull().orEmpty() }
-        updateSettings {
-            it.copy(
-                cloudServerUrl = serverUrl.trim().trimEnd('/'),
-                cloudVaultId = chosenVault,
+        val currentVault = _uiState.value.book.settings.cloudVaultId.trim()
+        val chosenVault = if (currentVault.isNotBlank() && currentVault != "my-ledger" && (auth.vaultIds.isEmpty() || currentVault in auth.vaultIds)) {
+            currentVault
+        } else {
+            auth.defaultVaultId.ifBlank { auth.vaultIds.firstOrNull().orEmpty() }
+        }
+        val cleanUrl = serverUrl.trim().trimEnd('/')
+        updateBook(triggerAutoSync = false) { prev ->
+            prev.copy(
+                settings = prev.settings.copy(
+                    cloudSyncEnabled = true,
+                    cloudServerUrl = cleanUrl,
+                    cloudVaultId = chosenVault,
+                )
             )
         }
         _uiState.update {
@@ -1296,6 +1391,17 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
                     "账号已登录（${auth.username}），可输入独立账本口令或沿用本机主口令"
                 },
             )
+        }
+        if (chosenVault.isNotBlank() && effectiveMasterKey.isNotBlank()) {
+            viewModelScope.launch {
+                runAutoCloudSync(
+                    serverUrl = cleanUrl,
+                    vaultId = chosenVault,
+                    bearer = auth.sessionToken,
+                    passphrase = effectiveMasterKey,
+                    announce = true,
+                )
+            }
         }
     }
 
@@ -1436,7 +1542,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
                 passphrase = effectivePass,
                 localBook = _uiState.value.book,
             ).onSuccess { outcome ->
-                updateBook { outcome.mergedBook }
+                updateBook(triggerAutoSync = false) { outcome.mergedBook }
                 _uiState.update {
                     it.copy(
                         isCloudSyncing = false,
@@ -1474,7 +1580,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
                 passphrase = effectivePass,
                 localBook = _uiState.value.book,
             ).onSuccess { outcome ->
-                updateBook { outcome.mergedBook }
+                updateBook(triggerAutoSync = false) { outcome.mergedBook }
                 _uiState.update {
                     it.copy(
                         isCloudSyncing = false,
