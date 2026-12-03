@@ -52,7 +52,8 @@ import { buildEncryptedBackupEnvelope } from "./lib/vaultCipher";
 import { categoryLabel, t, type WebLang } from "./lib/i18n";
 import { UnlockView } from "./components/UnlockView";
 import { EntryModal } from "./components/EntryModal";
-import { CategoryDonut, SpendAreaChart, BudgetWaveTank } from "./components/Charts";
+import { CommandPalette } from "./components/CommandPalette";
+import { CategoryDonut, SpendAreaChart, BudgetWaveTank, MonthlyHeatmap, type HeatmapDay } from "./components/Charts";
 
 type TabKey = "overview" | "entries" | "plan" | "insights" | "sync";
 
@@ -102,6 +103,21 @@ export const App: React.FC = () => {
   const [search, setSearch] = useState("");
   const [typeFilter, setTypeFilter] = useState<"all" | EntryType>("all");
   const [catFilter, setCatFilter] = useState("all");
+  const [dayFilter, setDayFilter] = useState<string | null>(null);
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [selectedEntryIds, setSelectedEntryIds] = useState<Set<string>>(() => new Set());
+  const [bulkCategory, setBulkCategory] = useState("food");
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCmdOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const [syncBusy, setSyncBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
@@ -154,15 +170,24 @@ export const App: React.FC = () => {
         subMonthly: 0,
         catTotals: [] as Array<{ cat: ReturnType<typeof categoryById>; total: number }>,
         dailySeries: [] as Array<{ day: string; amt: number }>,
+        heatmapDays: [] as HeatmapDay[],
       };
     }
     let expense = 0;
     let income = 0;
     const catMap = new Map<string, number>();
     const dayMap = new Map<string, number>();
+    const heatMap = new Map<number, { expense: number; count: number }>();
 
     for (const e of monthEntries) {
       const cny = entryAmountInCny(e, book.settings);
+      const dayNum = Number(e.occurredAt.slice(8, 10)) || 0;
+      if (dayNum > 0) {
+        const cur = heatMap.get(dayNum) || { expense: 0, count: 0 };
+        cur.count += 1;
+        if (e.type === "expense") cur.expense += cny;
+        heatMap.set(dayNum, cur);
+      }
       if (e.type === "expense") {
         expense += cny;
         catMap.set(e.categoryId, (catMap.get(e.categoryId) || 0) + cny);
@@ -194,8 +219,15 @@ export const App: React.FC = () => {
       .sort((a, b) => a.day.localeCompare(b.day))
       .slice(-14);
 
-    return { expense, income, net: income - expense, overallLimit, netAssets, subMonthly, catTotals, dailySeries };
-  }, [book, monthEntries]);
+    const heatmapDays: HeatmapDay[] = Array.from(heatMap.entries()).map(([dayNum, info]) => ({
+      date: `${selectedMonth}-${String(dayNum).padStart(2, "0")}`,
+      dayNum,
+      expense: info.expense,
+      count: info.count,
+    }));
+
+    return { expense, income, net: income - expense, overallLimit, netAssets, subMonthly, catTotals, dailySeries, heatmapDays };
+  }, [book, monthEntries, selectedMonth]);
 
   const filteredEntries = useMemo(() => {
     if (!book) return [];
@@ -203,6 +235,7 @@ export const App: React.FC = () => {
     return book.entries
       .filter((e) => {
         if (selectedMonth && monthKeyOf(e.occurredAt) !== selectedMonth) return false;
+        if (dayFilter && e.occurredAt.slice(0, 10) !== dayFilter) return false;
         if (typeFilter !== "all" && e.type !== typeFilter) return false;
         if (catFilter !== "all" && e.categoryId !== catFilter) return false;
         if (q) {
@@ -212,7 +245,7 @@ export const App: React.FC = () => {
         return true;
       })
       .sort((a, b) => (Date.parse(b.occurredAt) || 0) - (Date.parse(a.occurredAt) || 0));
-  }, [book, selectedMonth, typeFilter, catFilter, search]);
+  }, [book, selectedMonth, dayFilter, typeFilter, catFilter, search]);
 
   const groupedEntries = useMemo(() => {
     const groups = new Map<string, LedgerEntry[]>();
@@ -475,6 +508,11 @@ export const App: React.FC = () => {
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <button className="btn" onClick={() => setCmdOpen(true)} title="Ctrl/Cmd + K">
+              <Search size={15} />
+              {t(lang, "快查", "Quick Search", "検索")}
+              <kbd className="kbd-hint">⌘K</kbd>
+            </button>
             <button className="btn" onClick={() => setMasked((m) => !m)}>
               {masked ? <EyeOff size={15} /> : <Eye size={15} />}
               {masked ? t(lang, "隐私遮罩中", "Hidden", "非表示") : t(lang, "金额可见", "Visible", "表示中")}
@@ -681,11 +719,40 @@ export const App: React.FC = () => {
                 <h3 className="card-title">
                   {t(lang, "全部流水明细", "Transactions", "明細一覧")}
                   <span className="badge badge-primary num">{filteredEntries.length} 笔</span>
+                  {dayFilter && (
+                    <button
+                      type="button"
+                      className="badge badge-warn"
+                      style={{ border: 0, cursor: "pointer" }}
+                      onClick={() => setDayFilter(null)}
+                    >
+                      {dayFilter} ×
+                    </button>
+                  )}
                 </h3>
-                <button className="btn" onClick={handleExportCsv}>
-                  <Download size={14} />
-                  {t(lang, "导出 CSV", "Export CSV", "CSV 出力")}
-                </button>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  {filteredEntries.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        if (selectedEntryIds.size === filteredEntries.length) {
+                          setSelectedEntryIds(new Set());
+                        } else {
+                          setSelectedEntryIds(new Set(filteredEntries.map((x) => x.id)));
+                        }
+                      }}
+                    >
+                      {selectedEntryIds.size === filteredEntries.length
+                        ? t(lang, "取消全选", "Unselect All", "全解除")
+                        : t(lang, "全选筛选结果", "Select All", "全選択")}
+                    </button>
+                  )}
+                  <button className="btn" onClick={handleExportCsv}>
+                    <Download size={14} />
+                    {t(lang, "导出 CSV", "Export CSV", "CSV 出力")}
+                  </button>
+                </div>
               </div>
 
               <div className="grid-3" style={{ marginBottom: 18 }}>
@@ -730,9 +797,24 @@ export const App: React.FC = () => {
                         {list.map((e) => {
                           const cat = categoryById(e.categoryId, book.settings);
                           const cnyVal = entryAmountInCny(e, book.settings);
+                          const isChecked = selectedEntryIds.has(e.id);
                           return (
                             <div key={e.id} className="ledger-row" onClick={() => setEditingEntry(e)}>
                               <div className="ledger-left">
+                                <input
+                                  type="checkbox"
+                                  checked={isChecked}
+                                  onClick={(ev) => ev.stopPropagation()}
+                                  onChange={() => {
+                                    setSelectedEntryIds((prev) => {
+                                      const next = new Set(prev);
+                                      if (next.has(e.id)) next.delete(e.id);
+                                      else next.add(e.id);
+                                      return next;
+                                    });
+                                  }}
+                                  style={{ width: 16, height: 16, accentColor: "var(--primary)", cursor: "pointer", flexShrink: 0 }}
+                                />
                                 <div className="cat-icon" style={{ background: `${cat.color}1a`, border: `1px solid ${cat.color}33` }}>
                                   {cat.emoji}
                                 </div>
@@ -740,7 +822,27 @@ export const App: React.FC = () => {
                                   <div className="ledger-title">{e.title || e.merchant || categoryLabel(lang, cat.id, cat.name)}</div>
                                   <div className="ledger-meta">
                                     <span className="mono">{e.occurredAt.slice(11, 16)}</span>
-                                    <span>· {categoryLabel(lang, cat.id, cat.name)}</span>
+                                    <select
+                                      className="inline-cat-pill"
+                                      value={e.categoryId}
+                                      onClick={(ev) => ev.stopPropagation()}
+                                      onChange={(ev) => {
+                                        const nextCat = ev.target.value;
+                                        updateBookState((prev) => ({
+                                          ...prev,
+                                          entries: prev.entries.map((item) =>
+                                            item.id === e.id ? { ...item, categoryId: nextCat } : item,
+                                          ),
+                                        }));
+                                        notify(t(lang, "已行内切换分类", "Category updated", "カテゴリ更新"));
+                                      }}
+                                    >
+                                      {allCategories(book.settings).map((c) => (
+                                        <option key={c.id} value={c.id}>
+                                          {c.emoji} {categoryLabel(lang, c.id, c.name)}
+                                        </option>
+                                      ))}
+                                    </select>
                                     {e.merchant && <span>· {e.merchant}</span>}
                                     {e.sourceLabel && <span className="source-chip">{e.sourceLabel}</span>}
                                   </div>
@@ -768,6 +870,63 @@ export const App: React.FC = () => {
                   </div>
                 )}
               </div>
+
+              {selectedEntryIds.size > 0 && (
+                <div className="bulk-dock">
+                  <strong className="num" style={{ fontSize: 13 }}>
+                    已选择 {selectedEntryIds.size} 笔流水
+                  </strong>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <select
+                      className="select"
+                      style={{ width: "auto", padding: "7px 12px" }}
+                      value={bulkCategory}
+                      onChange={(e) => setBulkCategory(e.target.value)}
+                    >
+                      {allCategories(book.settings).map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.emoji} {categoryLabel(lang, c.id, c.name)}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => {
+                        const count = selectedEntryIds.size;
+                        updateBookState((prev) => ({
+                          ...prev,
+                          entries: prev.entries.map((item) =>
+                            selectedEntryIds.has(item.id) ? { ...item, categoryId: bulkCategory } : item,
+                          ),
+                        }));
+                        setSelectedEntryIds(new Set());
+                        notify(t(lang, `已批量更新 ${count} 笔分类`, `Updated ${count} entries`, `${count}件更新`));
+                      }}
+                    >
+                      批量改分类
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      onClick={() => {
+                        const count = selectedEntryIds.size;
+                        updateBookState((prev) => ({
+                          ...prev,
+                          entries: prev.entries.filter((item) => !selectedEntryIds.has(item.id)),
+                        }));
+                        setSelectedEntryIds(new Set());
+                        notify(t(lang, `已批量删除 ${count} 笔记录`, `Deleted ${count} entries`, `${count}件削除`));
+                      }}
+                    >
+                      <Trash2 size={14} /> 批量删除
+                    </button>
+                    <button type="button" className="btn" onClick={() => setSelectedEntryIds(new Set())}>
+                      取消
+                    </button>
+                  </div>
+                </div>
+              )}
             </section>
           )}
 
@@ -937,78 +1096,96 @@ export const App: React.FC = () => {
           )}
 
           {tab === "insights" && (
-            <div className="grid-2">
-              <section className="card">
+            <>
+              <section className="card" style={{ marginBottom: 18 }}>
                 <div className="card-head">
-                  <h3 className="card-title">{t(lang, "商户支出排行", "Top Merchants", "店舗別ランキング")}</h3>
-                  <span className="badge">Top 8</span>
+                  <h3 className="card-title">{t(lang, "月度消费热力日历", "Spend Heatmap", "月間支出ヒートマップ")}</h3>
+                  <span className="badge badge-primary">{selectedMonth}</span>
                 </div>
-                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  {(() => {
-                    const list = Object.entries(
-                      monthEntries
-                        .filter((e) => e.type === "expense")
-                        .reduce<Record<string, number>>((acc, e) => {
-                          const key = e.merchant || e.title || "其他";
-                          acc[key] = (acc[key] || 0) + entryAmountInCny(e, book.settings);
-                          return acc;
-                        }, {}),
-                    )
-                      .sort((a, b) => b[1] - a[1])
-                      .slice(0, 8);
-                    const topVal = list[0]?.[1] || 1;
-                    return list.map(([m, total], idx) => (
-                      <div key={m} style={{ padding: "10px 12px", borderRadius: 12, background: "var(--surface-2)" }}>
-                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13.5, marginBottom: 6 }}>
-                          <span>
-                            <strong style={{ color: "var(--muted)", marginRight: 8 }}>#{idx + 1}</strong>
-                            {m}
-                          </span>
-                          <strong className="num">{formatMoney(total, "CNY", masked)}</strong>
-                        </div>
-                        <div className="progress-track">
-                          <div className="progress-fill" style={{ width: `${Math.round((total / topVal) * 100)}%`, background: "var(--teal)" }} />
-                        </div>
-                      </div>
-                    ));
-                  })()}
-                </div>
+                <MonthlyHeatmap
+                  selectedMonth={selectedMonth}
+                  days={stats.heatmapDays}
+                  selectedDate={dayFilter}
+                  masked={masked}
+                  onSelectDate={(isoDate) => {
+                    setDayFilter((prev) => (prev === isoDate ? null : isoDate));
+                    setTab("entries");
+                  }}
+                />
               </section>
+              <div className="grid-2">
+                <section className="card">
+                  <div className="card-head">
+                    <h3 className="card-title">{t(lang, "商户支出排行", "Top Merchants", "店舗別ランキング")}</h3>
+                    <span className="badge">Top 8</span>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    {(() => {
+                      const list = Object.entries(
+                        monthEntries
+                          .filter((e) => e.type === "expense")
+                          .reduce<Record<string, number>>((acc, e) => {
+                            const key = e.merchant || e.title || "其他";
+                            acc[key] = (acc[key] || 0) + entryAmountInCny(e, book.settings);
+                            return acc;
+                          }, {}),
+                      )
+                        .sort((a, b) => b[1] - a[1])
+                        .slice(0, 8);
+                      const topVal = list[0]?.[1] || 1;
+                      return list.map(([m, total], idx) => (
+                        <div key={m} style={{ padding: "10px 12px", borderRadius: 12, background: "var(--surface-2)" }}>
+                          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13.5, marginBottom: 6 }}>
+                            <span>
+                              <strong style={{ color: "var(--muted)", marginRight: 8 }}>#{idx + 1}</strong>
+                              {m}
+                            </span>
+                            <strong className="num">{formatMoney(total, "CNY", masked)}</strong>
+                          </div>
+                          <div className="progress-track">
+                            <div className="progress-fill" style={{ width: `${Math.round((total / topVal) * 100)}%`, background: "var(--primary)" }} />
+                          </div>
+                        </div>
+                      ));
+                    })()}
+                  </div>
+                </section>
 
-              <section className="card">
-                <div className="card-head">
-                  <h3 className="card-title">{t(lang, "消费心情与实时汇率", "Moods & FX Rates", "気分・為替レート")}</h3>
-                </div>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 18 }}>
-                  {CURRENCIES.filter((c) => c.code !== "CNY").map((c) => {
-                    const r = book.settings.currencyRates?.[c.code] || book.settings.autoCurrencyRates?.[c.code];
-                    if (!r) return null;
-                    return (
-                      <span key={c.code} className="badge badge-primary num" style={{ padding: "6px 11px" }}>
-                        1 {c.code} ≈ ¥{r.toFixed(4)}
-                      </span>
-                    );
-                  })}
-                </div>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 10 }}>
-                  {MOODS.map((m) => {
-                    const sum = monthEntries
-                      .filter((e) => e.type === "expense" && (e.mood || "none") === m.id)
-                      .reduce((s, e) => s + entryAmountInCny(e, book.settings), 0);
-                    return (
-                      <div key={m.id} style={{ padding: 14, borderRadius: 14, background: "var(--surface-2)", border: "1px solid var(--border)" }}>
-                        <div style={{ fontSize: 13, fontWeight: 600 }}>
-                          {m.emoji} {m.label}
+                <section className="card">
+                  <div className="card-head">
+                    <h3 className="card-title">{t(lang, "消费心情与实时汇率", "Moods & FX Rates", "気分・為替レート")}</h3>
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 18 }}>
+                    {CURRENCIES.filter((c) => c.code !== "CNY").map((c) => {
+                      const r = book.settings.currencyRates?.[c.code] || book.settings.autoCurrencyRates?.[c.code];
+                      if (!r) return null;
+                      return (
+                        <span key={c.code} className="badge badge-primary num" style={{ padding: "6px 11px" }}>
+                          1 {c.code} ≈ ¥{r.toFixed(4)}
+                        </span>
+                      );
+                    })}
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 10 }}>
+                    {MOODS.map((m) => {
+                      const sum = monthEntries
+                        .filter((e) => e.type === "expense" && (e.mood || "none") === m.id)
+                        .reduce((s, e) => s + entryAmountInCny(e, book.settings), 0);
+                      return (
+                        <div key={m.id} style={{ padding: 14, borderRadius: 14, background: "var(--surface-2)", border: "1px solid var(--border)" }}>
+                          <div style={{ fontSize: 13, fontWeight: 600 }}>
+                            {m.emoji} {m.label}
+                          </div>
+                          <div className="num" style={{ fontSize: 17, fontWeight: 800, marginTop: 6 }}>
+                            {formatMoney(sum, "CNY", masked)}
+                          </div>
                         </div>
-                        <div className="num" style={{ fontSize: 17, fontWeight: 800, marginTop: 6 }}>
-                          {formatMoney(sum, "CNY", masked)}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
-            </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              </div>
+            </>
           )}
 
           {tab === "sync" && (
@@ -1148,6 +1325,24 @@ export const App: React.FC = () => {
           onDelete={handleDeleteEntry}
         />
       )}
+
+      <CommandPalette
+        open={cmdOpen}
+        onClose={() => setCmdOpen(false)}
+        book={book}
+        lang={lang}
+        masked={masked}
+        onSelectEntry={(e) => setEditingEntry(e)}
+        onJumpEntriesWithSearch={(q) => {
+          setSearch(q);
+          setDayFilter(null);
+          setTab("entries");
+        }}
+        onNavigateTab={setTab}
+        onNewEntry={() => setEditingEntry("new")}
+        onToggleDark={() => setDark((d) => !d)}
+        onToggleMask={() => setMasked((m) => !m)}
+      />
 
       {toast && <div className={`toast ${toast.err ? "error" : ""}`}>{toast.msg}</div>}
     </div>

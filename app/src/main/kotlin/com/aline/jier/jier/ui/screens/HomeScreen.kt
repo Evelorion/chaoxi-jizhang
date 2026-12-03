@@ -164,17 +164,14 @@ fun HomeScreen(
     ) {
         item {
             val aiPill = if (aiModelReady) {
-                tr("✨ 本地千问自动确认", "✨ Qwen Auto-Confirm", "✨ Qwen 自動確認")
+                tr("✨ 千问守护中", "✨ Qwen Active", "✨ Qwen 保護")
             } else {
-                tr("⚡ 本地规则引擎守护", "⚡ Local Rule Engine", "⚡ ローカルルール保護")
+                tr("⚡ 本地规则引擎", "⚡ Rule Engine", "⚡ ルール保護")
             }
-            val fxPill = if (book.settings.autoCurrencyRates.isNotEmpty()) {
-                tr(" · 实时汇率已同步", " · Live FX Synced", " · 為替レート同期済")
-            } else ""
             val countPill = if (monthEntries.isNotEmpty()) {
                 tr(" · 本月 ${monthEntries.size} 笔", " · ${monthEntries.size} this mo", " · 今月 ${monthEntries.size} 件")
             } else ""
-            val statusLine = "$aiPill$fxPill$countPill"
+            val statusLine = "$aiPill$countPill"
             GreetingHeader(
                 userName = book.settings.userName,
                 pendingCount = pendingBacklog + reviewCount,
@@ -186,7 +183,7 @@ fun HomeScreen(
             )
         }
 
-        // Creative Tidal Aurora Gradient Hero Balance & Budget Card
+        // Editorial Obsidian-Teal Aurora Hero Balance & Budget Card
         item {
             var expanded by rememberSaveable { mutableStateOf(false) }
             val chevronAngle by animateFloatAsState(
@@ -195,9 +192,21 @@ fun HomeScreen(
                 label = "heroChevron",
             )
             val isBudgetOver = heroBudget != null && (heroBudget.limit - heroBudget.spent) < 0.0
-            val heroStart = if (isBudgetOver) Color(0xFFB3261E) else MaterialTheme.colorScheme.primary
-            val heroMid = if (isBudgetOver) Color(0xFF931E18) else MaterialTheme.colorScheme.secondary
-            val heroEnd = if (isBudgetOver) Color(0xFF6B1513) else MaterialTheme.colorScheme.tertiary
+            val heroStart = when {
+                isBudgetOver -> Color(0xFFB4533C)
+                isDark -> Color(0xFF0E4741)
+                else -> Color(0xFF146C63)
+            }
+            val heroMid = when {
+                isBudgetOver -> Color(0xFF933F2D)
+                isDark -> Color(0xFF0B3734)
+                else -> Color(0xFF0F564F)
+            }
+            val heroEnd = when {
+                isBudgetOver -> Color(0xFF6B2B1E)
+                isDark -> Color(0xFF0E2930)
+                else -> Color(0xFF103F43)
+            }
             val heroContent = Color.White
 
             val auroraTransition = rememberInfiniteTransition(label = "heroAurora")
@@ -505,7 +514,7 @@ fun HomeScreen(
             }
         }
 
-        // Unified Clean 4-Action Dock Strip + Slim 2-Tile Insights/Brain Summary Row
+        // Clean 3-Action Dock Strip (deduplicated from bottom Ask AI tab for cleaner first-fold balance)
         item {
             Surface(
                 shape = RoundedCornerShape(20.dp),
@@ -514,20 +523,13 @@ fun HomeScreen(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp, horizontal = 4.dp),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp, horizontal = 6.dp),
                 ) {
                     QuickActionTile(
                         icon = Icons.Default.Mic,
                         label = tr("语音速记", "Voice", "音声入力"),
                         accent = MaterialTheme.colorScheme.primary,
                         onClick = onOpenVoiceAdd,
-                        modifier = Modifier.weight(1f),
-                    )
-                    QuickActionTile(
-                        icon = Icons.Default.AutoAwesome,
-                        label = tr("问 AI", "Ask AI", "AIに聞く"),
-                        accent = Color(0xFF7C3AED),
-                        onClick = onOpenAskAi,
                         modifier = Modifier.weight(1f),
                     )
                     QuickActionTile(
@@ -541,7 +543,7 @@ fun HomeScreen(
                         QuickActionTile(
                             icon = Icons.Default.PendingActions,
                             label = tr("待审 $reviewCount", "Review $reviewCount", "要確認 $reviewCount"),
-                            accent = MaterialTheme.colorScheme.error,
+                            accent = MaterialTheme.colorScheme.secondary,
                             onClick = onOpenNeedsReview,
                             modifier = Modifier.weight(1f),
                         )
@@ -549,7 +551,7 @@ fun HomeScreen(
                         QuickActionTile(
                             icon = Icons.Default.NotificationsActive,
                             label = tr("通知原文", "Inbox", "通知ログ"),
-                            accent = Color(0xFFD97706),
+                            accent = Color(0xFFD97757),
                             onClick = onOpenRawNotifications,
                             modifier = Modifier.weight(1f),
                         )

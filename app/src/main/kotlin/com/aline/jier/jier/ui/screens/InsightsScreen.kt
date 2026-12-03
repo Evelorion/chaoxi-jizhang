@@ -1,9 +1,16 @@
 package com.aline.jier.jier.ui.screens
 
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.input.pointer.pointerInput
+import kotlin.math.roundToInt
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -97,7 +104,8 @@ fun InsightsScreen(
     val masked = LocalMaskAmounts.current
     var period by rememberSaveable { mutableStateOf(InsightsPeriod.THIS_MONTH) }
     var typeFilter by rememberSaveable { mutableStateOf(EntryType.expense) }
-    var showDonutChart by rememberSaveable { mutableStateOf(false) }
+    var showDonutChart by rememberSaveable { mutableStateOf(true) }
+    var selectedSliceIdx by rememberSaveable { mutableStateOf<Int?>(null) }
 
     val today = remember { LocalDate.now() }
     val ym = remember { YearMonth.from(today) }
@@ -280,10 +288,20 @@ fun InsightsScreen(
             } else if (showDonutChart) {
                 val topFive = catBreakdown.take(5)
                 val othersAmt = catBreakdown.drop(5).sumOf { it.second }
+                val othersIds = catBreakdown.drop(5).flatMap { it.third }
                 val chartSlices = buildList {
                     topFive.forEach { add(Color(it.first.colorHex) to it.second.toFloat()) }
                     if (othersAmt > 0.01) {
                         add(MaterialTheme.colorScheme.outlineVariant to othersAmt.toFloat())
+                    }
+                }
+                val activeSlice = selectedSliceIdx?.takeIf { it in chartSlices.indices }
+                val activeCategoryInfo = activeSlice?.let { idx ->
+                    if (idx < topFive.size) {
+                        val (cat, amt, ids) = topFive[idx]
+                        Triple(cat.name, amt, ids)
+                    } else {
+                        Triple("其他分类", othersAmt, othersIds)
                     }
                 }
                 ChaoxiCard(shape = MaterialTheme.shapes.extraLarge, contentPadding = 18.dp) {
@@ -298,26 +316,42 @@ fun InsightsScreen(
                         ) {
                             CategoryDonutChart(
                                 slices = chartSlices,
+                                selectedIdx = activeSlice,
                                 modifier = Modifier.fillMaxSize(),
                             )
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                val centerLabel = activeCategoryInfo?.first ?: typeFilter.label
+                                val centerAmt = activeCategoryInfo?.second ?: totalCny
                                 Text(
-                                    text = typeFilter.label,
+                                    text = centerLabel,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
                                 )
                                 Text(
-                                    text = if (masked) "•••" else if (totalCny >= 1000) "¥${"%.1f".format(totalCny / 1000)}k" else "¥${totalCny.toInt()}",
+                                    text = if (masked) "•••" else if (centerAmt >= 1000) "¥${"%.1f".format(centerAmt / 1000)}k" else "¥${centerAmt.toInt()}",
                                     style = MaterialTheme.typography.titleMedium.tabular(),
                                     fontWeight = FontWeight.Bold,
                                 )
                             }
                         }
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            topFive.forEach { (cat, amt, _) ->
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            topFive.forEachIndexed { idx, (cat, amt, ids) ->
                                 val pct = if (totalCny > 0) (amt / totalCny * 100).toInt() else 0
+                                val isSel = activeSlice == idx
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (isSel) Color(cat.colorHex).copy(alpha = 0.14f) else Color.Transparent)
+                                        .clickable {
+                                            if (isSel && ids.isNotEmpty()) {
+                                                onDrillDownEntries(ids)
+                                            } else {
+                                                selectedSliceIdx = if (isSel) null else idx
+                                            }
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 4.dp),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
@@ -327,19 +361,36 @@ fun InsightsScreen(
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .size(8.dp)
+                                                .size(if (isSel) 10.dp else 8.dp)
                                                 .clip(CircleShape)
                                                 .background(Color(cat.colorHex)),
                                         )
-                                        Text("${cat.emoji} ${cat.name}", style = MaterialTheme.typography.bodySmall)
+                                        Text(
+                                            "${cat.emoji} ${cat.name}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal,
+                                        )
                                     }
                                     Text("$pct%", style = MaterialTheme.typography.bodySmall.tabular(), fontWeight = FontWeight.Bold)
                                 }
                             }
                             if (othersAmt > 0.01) {
+                                val otherIdx = topFive.size
                                 val pct = if (totalCny > 0) (othersAmt / totalCny * 100).toInt() else 0
+                                val isSel = activeSlice == otherIdx
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (isSel) MaterialTheme.colorScheme.surfaceContainerHighest else Color.Transparent)
+                                        .clickable {
+                                            if (isSel && othersIds.isNotEmpty()) {
+                                                onDrillDownEntries(othersIds)
+                                            } else {
+                                                selectedSliceIdx = if (isSel) null else otherIdx
+                                            }
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 4.dp),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
@@ -349,15 +400,21 @@ fun InsightsScreen(
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .size(8.dp)
+                                                .size(if (isSel) 10.dp else 8.dp)
                                                 .clip(CircleShape)
                                                 .background(MaterialTheme.colorScheme.outlineVariant),
                                         )
-                                        Text("其他分类", style = MaterialTheme.typography.bodySmall)
+                                        Text("其他分类", style = MaterialTheme.typography.bodySmall, fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal)
                                     }
                                     Text("$pct%", style = MaterialTheme.typography.bodySmall.tabular(), fontWeight = FontWeight.Bold)
                                 }
                             }
+                            Text(
+                                text = if (activeCategoryInfo != null) "再点一次「${activeCategoryInfo.first}」查看明细" else "点选分类高亮 · 再点下钻明细",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 2.dp),
+                            )
                         }
                     }
                 }
@@ -517,20 +574,73 @@ private fun MonthlyPillBarChart(
     bars: List<Pair<String, Double>>,
     masked: Boolean,
 ) {
+    if (bars.isEmpty()) return
     val maxVal = (bars.maxOfOrNull { it.second } ?: 1.0).coerceAtLeast(1.0)
-    val barColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.42f)
-    val latestColor = MaterialTheme.colorScheme.primary
+    val barColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
+    val activeColor = MaterialTheme.colorScheme.primary
     val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
+    var selectedIdx by remember(bars.size) { mutableStateOf<Int?>(null) }
+    val activeIndex = (selectedIdx ?: bars.lastIndex).coerceIn(0, bars.lastIndex)
+    val activeBar = bars[activeIndex]
 
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    fun pickIndexForOffset(x: Float, widthPx: Int): Int {
+        if (widthPx <= 0 || bars.isEmpty()) return 0
+        val step = widthPx.toFloat() / bars.size.toFloat()
+        return (x / step).toInt().coerceIn(0, bars.lastIndex)
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Live scrubbing inspector pill
         Row(
-            modifier = Modifier.fillMaxWidth().height(124.dp),
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.primaryContainer,
+            ) {
+                Text(
+                    text = "${activeBar.first} · ${Currencies.cny.format(activeBar.second, masked = masked)}",
+                    style = MaterialTheme.typography.labelMedium.tabular(),
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                )
+            }
+            Text(
+                text = tr("滑动或点按柱条查看", "Drag or tap bars", "タップで詳細"),
+                style = MaterialTheme.typography.labelSmall,
+                color = labelColor,
+            )
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(126.dp)
+                .pointerInput(bars.size) {
+                    detectTapGestures { offset ->
+                        selectedIdx = pickIndexForOffset(offset.x, size.width)
+                    }
+                }
+                .pointerInput(bars.size) {
+                    detectHorizontalDragGestures { change, _ ->
+                        change.consume()
+                        selectedIdx = pickIndexForOffset(change.position.x, size.width)
+                    }
+                },
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.Bottom,
         ) {
             bars.forEachIndexed { idx, (_, value) ->
-                val ratio = (value / maxVal).toFloat().coerceIn(0.06f, 1f)
-                val isLast = idx == bars.lastIndex
+                val targetRatio = (value / maxVal).toFloat().coerceIn(0.06f, 1f)
+                val ratio by animateFloatAsState(
+                    targetValue = targetRatio,
+                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                    label = "barHeight_$idx",
+                )
+                val isSelected = idx == activeIndex
                 Column(
                     modifier = Modifier.weight(1f),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -539,14 +649,15 @@ private fun MonthlyPillBarChart(
                     Text(
                         text = if (masked) "••" else if (value >= 1000) "¥${"%.1f".format(value / 1000)}k" else "¥${value.toInt()}",
                         style = MaterialTheme.typography.labelSmall.tabular(),
-                        color = labelColor,
+                        color = if (isSelected) activeColor else labelColor,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
                         maxLines = 1,
                     )
                     Spacer(Modifier.height(4.dp))
                     Canvas(modifier = Modifier.fillMaxWidth().height(92.dp)) {
                         val h = size.height * ratio
                         drawRoundRect(
-                            color = if (isLast) latestColor else barColor,
+                            color = if (isSelected) activeColor else barColor,
                             topLeft = Offset(0f, size.height - h),
                             size = Size(size.width, h),
                             cornerRadius = CornerRadius(14.dp.toPx(), 14.dp.toPx()),
@@ -559,11 +670,13 @@ private fun MonthlyPillBarChart(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            bars.forEach { (label, _) ->
+            bars.forEachIndexed { idx, (label, _) ->
+                val isSelected = idx == activeIndex
                 Text(
                     text = label,
                     style = MaterialTheme.typography.labelSmall,
-                    color = labelColor,
+                    color = if (isSelected) activeColor else labelColor,
+                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
                     textAlign = TextAlign.Center,
                     modifier = Modifier.weight(1f),
                 )
@@ -575,13 +688,14 @@ private fun MonthlyPillBarChart(
 @Composable
 private fun CategoryDonutChart(
     slices: List<Pair<Color, Float>>,
+    selectedIdx: Int? = null,
     modifier: Modifier = Modifier,
 ) {
     val nonZero = slices.filter { it.second > 0f }
     val total = nonZero.sumOf { it.second.toDouble() }.toFloat().coerceAtLeast(1f)
     Canvas(modifier = modifier) {
-        val stroke = 20.dp.toPx()
-        val inset = stroke / 2f + 2.dp.toPx()
+        val baseStroke = 20.dp.toPx()
+        val inset = baseStroke / 2f + 5.dp.toPx()
         val arcSize = Size(
             width = (size.width - inset * 2f).coerceAtLeast(1f),
             height = (size.height - inset * 2f).coerceAtLeast(1f),
@@ -596,23 +710,26 @@ private fun CategoryDonutChart(
                 useCenter = false,
                 topLeft = topLeft,
                 size = arcSize,
-                style = Stroke(width = stroke, cap = StrokeCap.Butt),
+                style = Stroke(width = baseStroke, cap = StrokeCap.Butt),
             )
             return@Canvas
         }
         var start = -90f
         val gapDeg = 2.5f
-        nonZero.forEach { (color, value) ->
+        slices.forEachIndexed { idx, (color, value) ->
+            if (value <= 0f) return@forEachIndexed
             val rawSweep = (value / total) * 360f
             val sweep = (rawSweep - gapDeg).coerceAtLeast(2f)
+            val isSel = selectedIdx == idx
+            val dimmed = selectedIdx != null && !isSel
             drawArc(
-                color = color,
+                color = if (dimmed) color.copy(alpha = 0.28f) else color,
                 startAngle = start,
                 sweepAngle = sweep,
                 useCenter = false,
                 topLeft = topLeft,
                 size = arcSize,
-                style = Stroke(width = stroke, cap = StrokeCap.Butt),
+                style = Stroke(width = if (isSel) baseStroke * 1.24f else baseStroke, cap = StrokeCap.Butt),
             )
             start += rawSweep
         }

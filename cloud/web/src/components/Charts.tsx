@@ -321,3 +321,114 @@ export const BudgetWaveTank: React.FC<{
     </div>
   );
 };
+
+export interface HeatmapDay {
+  date: string; // YYYY-MM-DD
+  dayNum: number;
+  expense: number;
+  count: number;
+}
+
+export const MonthlyHeatmap: React.FC<{
+  selectedMonth: string;
+  days: HeatmapDay[];
+  selectedDate: string | null;
+  onSelectDate: (date: string) => void;
+  masked: boolean;
+}> = ({ selectedMonth, days, selectedDate, onSelectDate, masked }) => {
+  const [hoverDay, setHoverDay] = useState<HeatmapDay | null>(null);
+  const [y, m] = selectedMonth.split("-").map(Number);
+  const year = y || new Date().getFullYear();
+  const month = (m || 1) - 1;
+  const firstWeekday = (new Date(year, month, 1).getDay() + 6) % 7; // Mon = 0 .. Sun = 6
+  const daysInMonth = new Date(year, month + 1, 0).getDate();
+
+  const dayMap = new Map(days.map((d) => [d.dayNum, d]));
+  const maxSpend = Math.max(...days.map((d) => d.expense), 1);
+
+  const cells: Array<HeatmapDay | null> = [];
+  for (let i = 0; i < firstWeekday; i++) cells.push(null);
+  for (let d = 1; d <= daysInMonth; d++) {
+    const iso = `${selectedMonth}-${String(d).padStart(2, "0")}`;
+    cells.push(dayMap.get(d) || { date: iso, dayNum: d, expense: 0, count: 0 });
+  }
+
+  const active = hoverDay || (selectedDate ? days.find((d) => d.date === selectedDate) || null : null);
+
+  const levelColor = (expense: number) => {
+    if (expense <= 0) return "var(--surface-2)";
+    const ratio = expense / maxSpend;
+    if (ratio < 0.25) return "color-mix(in srgb, var(--primary) 20%, var(--surface-2))";
+    if (ratio < 0.55) return "color-mix(in srgb, var(--primary) 46%, var(--surface-2))";
+    if (ratio < 0.8) return "color-mix(in srgb, var(--primary) 75%, var(--surface-2))";
+    return "var(--accent-warm)";
+  };
+
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12, gap: 10 }}>
+        <div style={{ fontSize: 13, color: "var(--muted)" }}>
+          {active ? (
+            <span>
+              <strong className="mono" style={{ color: "var(--text)" }}>{active.date}</strong>
+              {" · "}
+              <strong className="num" style={{ color: "var(--primary)" }}>
+                {formatMoney(active.expense, "CNY", masked)}
+              </strong>
+              {` (${active.count} 笔，点击跳转筛选)`}
+            </span>
+          ) : (
+            "悬停查看单日消费热力 · 点击格子跳至当日流水"
+          )}
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11, color: "var(--muted)" }}>
+          <span>少</span>
+          {[0, 0.2, 0.45, 0.7, 0.95].map((r, i) => (
+            <span
+              key={i}
+              style={{
+                width: 11,
+                height: 11,
+                borderRadius: 3,
+                background: r === 0 ? "var(--surface-2)" : levelColor(r * maxSpend),
+                border: "1px solid var(--border)",
+              }}
+            />
+          ))}
+          <span>多</span>
+        </div>
+      </div>
+
+      <div className="heatmap-weekdays">
+        {["一", "二", "三", "四", "五", "六", "日"].map((w) => (
+          <div key={w}>{w}</div>
+        ))}
+      </div>
+
+      <div className="heatmap-grid">
+        {cells.map((cell, idx) => {
+          if (!cell) return <div key={`pad-${idx}`} />;
+          const isSel = selectedDate === cell.date;
+          const isHigh = cell.expense / maxSpend >= 0.8 && cell.expense > 0;
+          return (
+            <button
+              key={cell.date}
+              type="button"
+              className={`heatmap-cell ${isSel ? "active" : ""}`}
+              style={{
+                background: levelColor(cell.expense),
+                color: isHigh || cell.expense / maxSpend >= 0.55 ? "#fff" : "var(--text)",
+              }}
+              onMouseEnter={() => setHoverDay(cell)}
+              onMouseLeave={() => setHoverDay(null)}
+              onClick={() => onSelectDate(cell.date)}
+              title={`${cell.date}: ${formatMoney(cell.expense, "CNY", masked)} (${cell.count} 笔)`}
+            >
+              <span className="num">{cell.dayNum}</span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+};

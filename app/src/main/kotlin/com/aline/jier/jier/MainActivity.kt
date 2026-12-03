@@ -276,6 +276,8 @@ private fun ChaoxiRootApp(
                                                     showAddSheet = true
                                                 },
                                                 onDeleteEntry = viewModel::deleteEntry,
+                                                onApproveEntry = viewModel::upsertEntry,
+                                                onRestoreEntry = viewModel::upsertEntry,
                                             )
                                             ChaoxiTab.AskAi -> AskAiScreen(
                                                 uiState = uiState,

@@ -1,5 +1,10 @@
 package com.aline.jier.jier.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -24,12 +29,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ReceiptLong
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -38,13 +47,18 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -57,6 +71,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import com.aline.jier.jier.engine.LedgerStatsEngine
 import com.aline.jier.jier.model.AppCategories
 import com.aline.jier.jier.model.Currencies
@@ -80,39 +95,53 @@ import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.util.Locale
 
-private enum class TxFilter(val label: String) {
-    ALL("全部"),
-    EXPENSE("支出"),
-    INCOME("收入"),
-    TRANSFER("转账"),
-    AUTO("自动导入"),
-    REVIEW("待确认"),
-    WECHAT("微信"),
-    ALIPAY("支付宝"),
-    TAOBAO("淘宝"),
-    JD("京东"),
-    PDD("拼多多"),
-    XIANYU("闲鱼"),
-    LOCATION("含位置"),
+private enum class PrimaryTxFilter {
+    ALL,
+    EXPENSE,
+    INCOME,
+    REVIEW,
+}
+
+private enum class SourceTxFilter {
+    ALL,
+    TRANSFER,
+    AUTO,
+    WECHAT,
+    ALIPAY,
+    TAOBAO,
+    JD,
+    PDD,
+    XIANYU,
+    LOCATION,
 }
 
 @Composable
-private fun TxFilter.localizedLabel(): String = when (this) {
-    TxFilter.ALL -> tr("全部", "All", "すべて")
-    TxFilter.EXPENSE -> tr("支出", "Expense", "支出")
-    TxFilter.INCOME -> tr("收入", "Income", "収入")
-    TxFilter.TRANSFER -> tr("转账", "Transfer", "振替")
-    TxFilter.AUTO -> tr("自动导入", "Auto", "自動")
-    TxFilter.REVIEW -> tr("待确认", "Review", "確認")
-    TxFilter.WECHAT -> tr("微信", "WeChat", "WeChat")
-    TxFilter.ALIPAY -> tr("支付宝", "Alipay", "Alipay")
-    TxFilter.TAOBAO -> tr("淘宝", "Taobao", "Taobao")
-    TxFilter.JD -> tr("京东", "JD", "JD")
-    TxFilter.PDD -> tr("拼多多", "PDD", "PDD")
-    TxFilter.XIANYU -> tr("闲鱼", "Xianyu", "Xianyu")
-    TxFilter.LOCATION -> tr("含位置", "Location", "場所あり")
+private fun PrimaryTxFilter.localizedLabel(reviewCount: Int): String = when (this) {
+    PrimaryTxFilter.ALL -> tr("全部", "All", "すべて")
+    PrimaryTxFilter.EXPENSE -> tr("支出", "Expense", "支出")
+    PrimaryTxFilter.INCOME -> tr("收入", "Income", "収入")
+    PrimaryTxFilter.REVIEW -> if (reviewCount > 0) {
+        tr("待审 $reviewCount", "Review $reviewCount", "確認 $reviewCount")
+    } else {
+        tr("待确认", "Review", "確認")
+    }
 }
 
+@Composable
+private fun SourceTxFilter.localizedLabel(): String = when (this) {
+    SourceTxFilter.ALL -> tr("全部来源", "All Sources", "すべて")
+    SourceTxFilter.TRANSFER -> tr("转账", "Transfer", "振替")
+    SourceTxFilter.AUTO -> tr("自动导入", "Auto", "自動")
+    SourceTxFilter.WECHAT -> tr("微信", "WeChat", "WeChat")
+    SourceTxFilter.ALIPAY -> tr("支付宝", "Alipay", "Alipay")
+    SourceTxFilter.TAOBAO -> tr("淘宝", "Taobao", "Taobao")
+    SourceTxFilter.JD -> tr("京东", "JD", "JD")
+    SourceTxFilter.PDD -> tr("拼多多", "PDD", "PDD")
+    SourceTxFilter.XIANYU -> tr("闲鱼", "Xianyu", "Xianyu")
+    SourceTxFilter.LOCATION -> tr("含位置", "Location", "場所あり")
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TransactionsScreen(
     book: LedgerBook,
@@ -120,15 +149,36 @@ fun TransactionsScreen(
     onClearHighlight: () -> Unit,
     onEditEntry: (LedgerEntry) -> Unit,
     onDeleteEntry: (String) -> Unit,
+    onApproveEntry: (LedgerEntry) -> Unit = {},
+    onRestoreEntry: (LedgerEntry) -> Unit = {},
 ) {
     val masked = LocalMaskAmounts.current
     val isDark = isAppInDarkTheme()
     var search by rememberSaveable { mutableStateOf("") }
-    var selectedFilter by rememberSaveable { mutableStateOf(TxFilter.ALL) }
+    var primaryFilter by rememberSaveable { mutableStateOf(PrimaryTxFilter.ALL) }
+    var sourceFilter by rememberSaveable { mutableStateOf(SourceTxFilter.ALL) }
     var selectedPeriodId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showSourceMenu by remember { mutableStateOf(false) }
     var detailEntry by remember { mutableStateOf<LedgerEntry?>(null) }
+    var lastDeletedEntry by remember { mutableStateOf<LedgerEntry?>(null) }
+    var quickApproveMsg by remember { mutableStateOf<String?>(null) }
 
-    val filtered = remember(book.entries, book.periods, search, selectedFilter, selectedPeriodId, highlightedEntryIds) {
+    LaunchedEffect(lastDeletedEntry?.id) {
+        if (lastDeletedEntry != null) {
+            delay(4500)
+            lastDeletedEntry = null
+        }
+    }
+    LaunchedEffect(quickApproveMsg) {
+        if (quickApproveMsg != null) {
+            delay(2200)
+            quickApproveMsg = null
+        }
+    }
+
+    val reviewTotal = remember(book.entries) { book.entries.count { it.needsReview } }
+
+    val filtered = remember(book.entries, book.periods, search, primaryFilter, sourceFilter, selectedPeriodId, highlightedEntryIds) {
         book.entries.filter { entry ->
             if (highlightedEntryIds.isNotEmpty() && entry.id !in highlightedEntryIds) return@filter false
             if (!LedgerStatsEngine.matchesTransactionQuery(entry, search, book.periods)) return@filter false
@@ -139,20 +189,25 @@ fun TransactionsScreen(
                     if (dt.isBefore(parseIsoLocal(p.startAt)) || dt.isAfter(parseIsoLocal(p.endAt))) return@filter false
                 }
             }
-            when (selectedFilter) {
-                TxFilter.ALL -> true
-                TxFilter.EXPENSE -> entry.type == EntryType.expense
-                TxFilter.INCOME -> entry.type == EntryType.income
-                TxFilter.TRANSFER -> entry.type == EntryType.transfer
-                TxFilter.AUTO -> entry.autoCaptured
-                TxFilter.REVIEW -> entry.needsReview
-                TxFilter.WECHAT -> entry.sourceLabel.contains("微信") || entry.channel.name == "wechatPay"
-                TxFilter.ALIPAY -> entry.sourceLabel.contains("支付宝") || entry.channel.name == "alipay"
-                TxFilter.TAOBAO -> entry.sourceLabel.contains("淘宝") || entry.tags.any { it.contains("淘宝") }
-                TxFilter.JD -> entry.sourceLabel.contains("京东") || entry.tags.any { it.contains("京东") }
-                TxFilter.PDD -> entry.sourceLabel.contains("拼多多") || entry.tags.any { it.contains("拼多多") }
-                TxFilter.XIANYU -> entry.sourceLabel.contains("闲鱼") || entry.tags.any { it.contains("闲鱼") }
-                TxFilter.LOCATION -> entry.locationInfo.isNotBlank() || entry.latitude != null
+            val passPrimary = when (primaryFilter) {
+                PrimaryTxFilter.ALL -> true
+                PrimaryTxFilter.EXPENSE -> entry.type == EntryType.expense
+                PrimaryTxFilter.INCOME -> entry.type == EntryType.income
+                PrimaryTxFilter.REVIEW -> entry.needsReview
+            }
+            if (!passPrimary) return@filter false
+
+            when (sourceFilter) {
+                SourceTxFilter.ALL -> true
+                SourceTxFilter.TRANSFER -> entry.type == EntryType.transfer
+                SourceTxFilter.AUTO -> entry.autoCaptured
+                SourceTxFilter.WECHAT -> entry.sourceLabel.contains("微信") || entry.channel.name == "wechatPay"
+                SourceTxFilter.ALIPAY -> entry.sourceLabel.contains("支付宝") || entry.channel.name == "alipay"
+                SourceTxFilter.TAOBAO -> entry.sourceLabel.contains("淘宝") || entry.tags.any { it.contains("淘宝") }
+                SourceTxFilter.JD -> entry.sourceLabel.contains("京东") || entry.tags.any { it.contains("京东") }
+                SourceTxFilter.PDD -> entry.sourceLabel.contains("拼多多") || entry.tags.any { it.contains("拼多多") }
+                SourceTxFilter.XIANYU -> entry.sourceLabel.contains("闲鱼") || entry.tags.any { it.contains("闲鱼") }
+                SourceTxFilter.LOCATION -> entry.locationInfo.isNotBlank() || entry.latitude != null
             }
         }.sortedByDescending { it.occurredAt }
     }
@@ -171,6 +226,7 @@ fun TransactionsScreen(
             .sumOf { Currencies.entryAmountInCny(it, book.settings) ?: 0.0 }
     }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -271,28 +327,95 @@ fun TransactionsScreen(
                     }
                 }
 
-                // Polished Filter Pills Row
+                // Clean 2-level Filter Bar: Primary Segmented Pills + Source/Period Dropdown
                 Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    TxFilter.entries.forEach { f ->
-                        val active = selectedFilter == f
-                        ChaoxiFilterPill(
-                            label = f.localizedLabel(),
-                            selected = active,
-                            onClick = { selectedFilter = f },
-                        )
+                    Row(
+                        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        PrimaryTxFilter.entries.forEach { f ->
+                            ChaoxiFilterPill(
+                                label = f.localizedLabel(reviewTotal),
+                                selected = primaryFilter == f,
+                                onClick = { primaryFilter = f },
+                            )
+                        }
                     }
-                    book.periods.forEach { period ->
-                        val active = selectedPeriodId == period.id
-                        ChaoxiFilterPill(
-                            label = "${tr("集合", "Group", "期間")}:${period.name}",
-                            selected = active,
-                            onClick = {
-                                selectedPeriodId = if (active) null else period.id
-                            },
-                        )
+                    Box {
+                        val activePeriod = selectedPeriodId?.let { id -> book.periods.firstOrNull { it.id == id } }
+                        val hasSubFilter = sourceFilter != SourceTxFilter.ALL || activePeriod != null
+                        Surface(
+                            onClick = { showSourceMenu = true },
+                            shape = CircleShape,
+                            color = if (hasSubFilter) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                            border = BorderStroke(
+                                0.7.dp,
+                                if (hasSubFilter) MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                                else MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (isDark) 0.24f else 0.45f),
+                            ),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(
+                                    Icons.Default.FilterList,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp),
+                                    tint = if (hasSubFilter) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Text(
+                                    text = when {
+                                        activePeriod != null -> activePeriod.name
+                                        sourceFilter != SourceTxFilter.ALL -> sourceFilter.localizedLabel()
+                                        else -> tr("来源", "Source", "経路")
+                                    },
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (hasSubFilter) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = showSourceMenu,
+                            onDismissRequest = { showSourceMenu = false },
+                        ) {
+                            SourceTxFilter.entries.forEach { src ->
+                                DropdownMenuItem(
+                                    text = { Text(src.localizedLabel()) },
+                                    trailingIcon = if (sourceFilter == src && selectedPeriodId == null) {
+                                        { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                    } else null,
+                                    onClick = {
+                                        sourceFilter = src
+                                        selectedPeriodId = null
+                                        showSourceMenu = false
+                                    },
+                                )
+                            }
+                            if (book.periods.isNotEmpty()) {
+                                HorizontalDivider()
+                                book.periods.forEach { period ->
+                                    val pActive = selectedPeriodId == period.id
+                                    DropdownMenuItem(
+                                        text = { Text("${tr("账期", "Period", "期間")} · ${period.name}") },
+                                        trailingIcon = if (pActive) {
+                                            { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                        } else null,
+                                        onClick = {
+                                            selectedPeriodId = if (pActive) null else period.id
+                                            showSourceMenu = false
+                                        },
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -414,7 +537,7 @@ fun TransactionsScreen(
                                 }
                             }
 
-                            // Inner Entries separated by sleek inset dividers
+                            // Inner Entries separated by sleek inset dividers + Swipe Left Delete / Swipe Right Confirm-Edit
                             dayEntries.forEachIndexed { idx, entry ->
                                 if (idx > 0) {
                                     HorizontalDivider(
@@ -423,18 +546,166 @@ fun TransactionsScreen(
                                         modifier = Modifier.padding(start = 70.dp, end = 16.dp),
                                     )
                                 }
-                                CleanTransactionRow(
-                                    entry = entry,
-                                    masked = masked,
-                                    onClick = { detailEntry = entry },
-                                    showDate = false,
-                                )
+                                key(entry.id) {
+                                    val dismissState = rememberSwipeToDismissBoxState(
+                                        confirmValueChange = { target ->
+                                            when (target) {
+                                                SwipeToDismissBoxValue.EndToStart -> {
+                                                    lastDeletedEntry = entry
+                                                    onDeleteEntry(entry.id)
+                                                    true
+                                                }
+                                                SwipeToDismissBoxValue.StartToEnd -> {
+                                                    if (entry.needsReview) {
+                                                        onApproveEntry(entry)
+                                                        quickApproveMsg = "已确认「${entry.title.ifBlank { entry.merchant.ifBlank { "账单" } }}」"
+                                                    } else {
+                                                        onEditEntry(entry)
+                                                    }
+                                                    false
+                                                }
+                                                SwipeToDismissBoxValue.Settled -> false
+                                            }
+                                        },
+                                    )
+                                    SwipeToDismissBox(
+                                        state = dismissState,
+                                        backgroundContent = {
+                                            val dir = dismissState.dismissDirection
+                                            val isDelete = dir == SwipeToDismissBoxValue.EndToStart
+                                            val isStart = dir == SwipeToDismissBoxValue.StartToEnd
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .background(
+                                                        when {
+                                                            isDelete -> MaterialTheme.colorScheme.errorContainer
+                                                            isStart -> MaterialTheme.colorScheme.primaryContainer
+                                                            else -> Color.Transparent
+                                                        }
+                                                    )
+                                                    .padding(horizontal = 20.dp),
+                                                contentAlignment = if (isDelete) Alignment.CenterEnd else Alignment.CenterStart,
+                                            ) {
+                                                if (isDelete) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                    ) {
+                                                        Text(
+                                                            tr("删除", "Delete", "削除"),
+                                                            style = MaterialTheme.typography.labelLarge,
+                                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                                        )
+                                                        Icon(
+                                                            Icons.Default.Delete,
+                                                            contentDescription = null,
+                                                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                                                            modifier = Modifier.size(18.dp),
+                                                        )
+                                                    }
+                                                } else if (isStart) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                    ) {
+                                                        Icon(
+                                                            if (entry.needsReview) Icons.Default.Check else Icons.Default.Edit,
+                                                            contentDescription = null,
+                                                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                            modifier = Modifier.size(18.dp),
+                                                        )
+                                                        Text(
+                                                            if (entry.needsReview) tr("确认无误", "Approve", "確認") else tr("编辑", "Edit", "編集"),
+                                                            style = MaterialTheme.typography.labelLarge,
+                                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    ) {
+                                        Box(modifier = Modifier.background(MaterialTheme.colorScheme.surfaceContainerLow)) {
+                                            CleanTransactionRow(
+                                                entry = entry,
+                                                masked = masked,
+                                                onClick = { detailEntry = entry },
+                                                showDate = false,
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    // Floating Undo Delete / Quick Confirm Pill
+    AnimatedVisibility(
+        visible = lastDeletedEntry != null || quickApproveMsg != null,
+        enter = slideInVertically { it } + fadeIn(),
+        exit = slideOutVertically { it } + fadeOut(),
+        modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .padding(horizontal = 20.dp, vertical = 96.dp),
+    ) {
+        val deleted = lastDeletedEntry
+        if (deleted != null) {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.inverseSurface,
+                contentColor = MaterialTheme.colorScheme.inverseOnSurface,
+                shadowElevation = 6.dp,
+            ) {
+                Row(
+                    modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = tr(
+                            "已删除「${deleted.title.ifBlank { deleted.merchant.ifBlank { "记录" } }}」",
+                            "Deleted entry",
+                            "削除しました",
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    TextButton(
+                        onClick = {
+                            onRestoreEntry(deleted)
+                            lastDeletedEntry = null
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            tr("撤销", "Undo", "元に戻す"),
+                            color = MaterialTheme.colorScheme.inversePrimary,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
+        } else if (quickApproveMsg != null) {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                shadowElevation = 4.dp,
+            ) {
+                Text(
+                    text = quickApproveMsg.orEmpty(),
+                    style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                )
+            }
+        }
+    }
     }
 
     detailEntry?.let { entry ->
