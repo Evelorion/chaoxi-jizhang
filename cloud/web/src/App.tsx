@@ -9,6 +9,7 @@ import {
   CloudDownload,
   CloudUpload,
   Copy,
+  Crown,
   Download,
   Eye,
   EyeOff,
@@ -16,6 +17,7 @@ import {
   KeyRound,
   List,
   Lock,
+  LogOut,
   Moon,
   Plus,
   RefreshCw,
@@ -40,12 +42,18 @@ import {
   type LedgerEntry,
 } from "./types/ledger";
 import {
+  bindVaultToAccount,
+  changeOwnPassword,
+  fetchMyVaults,
   listVaultHistory,
+  logoutAccount,
   mergeLedgerBooks,
   pullCloudVault,
   pushCloudVault,
   restoreVaultSnapshot,
+  rotateVaultSyncToken,
   type CloudSnapshotMeta,
+  type CloudVaultMeta,
   type SyncConnection,
 } from "./lib/syncApi";
 import { buildEncryptedBackupEnvelope } from "./lib/vaultCipher";
@@ -53,9 +61,10 @@ import { categoryLabel, t, type WebLang } from "./lib/i18n";
 import { UnlockView } from "./components/UnlockView";
 import { EntryModal } from "./components/EntryModal";
 import { CommandPalette } from "./components/CommandPalette";
+import { AdminConsole } from "./components/AdminConsole";
 import { CategoryDonut, SpendAreaChart, BudgetWaveTank, MonthlyHeatmap, type HeatmapDay } from "./components/Charts";
 
-type TabKey = "overview" | "entries" | "plan" | "insights" | "sync";
+type TabKey = "overview" | "entries" | "plan" | "insights" | "sync" | "admin";
 
 function monthKeyOf(iso: string): string {
   const d = new Date(iso);
@@ -120,6 +129,13 @@ export const App: React.FC = () => {
   }, []);
 
   const [syncBusy, setSyncBusy] = useState(false);
+  const [autoSyncEnabled, setAutoSyncEnabled] = useState(true);
+  const [myVaults, setMyVaults] = useState<CloudVaultMeta[]>([]);
+  const [generatedSyncToken, setGeneratedSyncToken] = useState<string | null>(null);
+  const [bindVaultId, setBindVaultId] = useState("");
+  const [bindSyncToken, setBindSyncToken] = useState("");
+  const [oldLoginPwd, setOldLoginPwd] = useState("");
+  const [newLoginPwd, setNewLoginPwd] = useState("");
   const [dirty, setDirty] = useState(false);
   const [snapshots, setSnapshots] = useState<CloudSnapshotMeta[]>([]);
   const [toast, setToast] = useState<{ msg: string; err?: boolean } | null>(null);
@@ -278,7 +294,7 @@ export const App: React.FC = () => {
     notify(t(lang, "已删除记录", "Entry deleted", "削除しました"));
   };
 
-  const handleSyncMergeAndPush = async () => {
+  const handleSyncMergeAndPush = async (silent = false) => {
     if (!conn || !book) return;
     setSyncBusy(true);
     try {
@@ -292,24 +308,24 @@ export const App: React.FC = () => {
           setCloudVersion(retry.record.version);
           setLatestChecksum(retry.record.checksumSha256);
           setDirty(false);
-          notify(t(lang, `冲突已自动合并并同步至 v${retry.record.version}`, `Merged & pushed v${retry.record.version}`, `マージ完了 v${retry.record.version}`));
+          if (!silent) notify(t(lang, `冲突已自动合并并同步至 v${retry.record.version}`, `Merged & pushed v${retry.record.version}`, `マージ完了 v${retry.record.version}`));
         }
       } else if (pushRes.record) {
         setCloudVersion(pushRes.record.version);
         setLatestChecksum(pushRes.record.checksumSha256);
         setDirty(false);
-        notify(t(lang, `已加密同步至云端 v${pushRes.record.version}`, `Synced E2EE v${pushRes.record.version}`, `同期完了 v${pushRes.record.version}`));
+        if (!silent) notify(t(lang, `已加密同步至云端 v${pushRes.record.version}`, `Synced E2EE v${pushRes.record.version}`, `同期完了 v${pushRes.record.version}`));
       }
       const hist = await listVaultHistory(conn);
       setSnapshots(hist.snapshots);
     } catch (e) {
-      notify(e instanceof Error ? e.message : "同步失败", true);
+      if (!silent) notify(e instanceof Error ? e.message : "同步失败", true);
     } finally {
       setSyncBusy(false);
     }
   };
 
-  const handlePullLatest = async () => {
+  const handlePullLatest = async (silent = false) => {
     if (!conn) return;
     setSyncBusy(true);
     try {
@@ -320,13 +336,64 @@ export const App: React.FC = () => {
       setDirty(false);
       const hist = await listVaultHistory(conn);
       setSnapshots(hist.snapshots);
-      notify(t(lang, `已拉取解密云端 v${record.version}`, `Pulled v${record.version}`, `v${record.version} 取得完了`));
+      notify(t(lang, `检测到云端新版本，已自动同步 v${record.version}`, `Auto-synced v${record.version}`, `v${record.version} 自動同期完了`));
     } catch (e) {
-      notify(e instanceof Error ? e.message : "拉取失败", true);
+      const msg = e instanceof Error ? e.message : "拉取失败";
+      if (silent) {
+        setAutoSyncEnabled(false);
+        notify(`发现云端新密文，但当前本地口令无法解密（可能更换了新密钥），已暂停自动拉取：${msg}`, true);
+      } else {
+        notify(msg, true);
+      }
     } finally {
       setSyncBusy(false);
     }
   };
+
+  // Auto-push local changes after 1.2s debounce
+  useEffect(() => {
+    if (!conn || !book || !dirty || !autoSyncEnabled || syncBusy) return;
+    const timer = setTimeout(() => {
+      void handleSyncMergeAndPush(true);
+    }, 1200);
+    return () => clearTimeout(timer);
+  }, [conn, book, dirty, autoSyncEnabled, syncBusy]);
+
+  // Auto-discover new versions / new vaults every 10s and on window focus
+  useEffect(() => {
+    if (!conn || !autoSyncEnabled) return;
+    const checkUpdates = async () => {
+      if (syncBusy) return;
+      try {
+        const hist = await listVaultHistory(conn);
+        if (cloudVersion !== null && hist.currentVersion > cloudVersion) {
+          await handlePullLatest(true);
+        }
+        if (conn.sessionToken) {
+          const mv = await fetchMyVaults(conn.serverUrl, conn.sessionToken);
+          setMyVaults((prev) => {
+            if (prev.length > 0 && mv.vaults.length > prev.length) {
+              const prevSet = new Set(prev.map((x) => x.vaultId));
+              const newlyFound = mv.vaults.find((x) => !prevSet.has(x.vaultId));
+              if (newlyFound) {
+                notify(`云端发现新同步账本「${newlyFound.vaultId}」，可在云端与安全页切换`);
+              }
+            }
+            return mv.vaults;
+          });
+        }
+      } catch {
+        // Ignore transient network drops during background polling
+      }
+    };
+    const interval = setInterval(() => void checkUpdates(), 10000);
+    const onFocus = () => void checkUpdates();
+    window.addEventListener("focus", onFocus);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [conn, autoSyncEnabled, syncBusy, cloudVersion]);
 
   const handleRestoreSnapshot = async (version: number) => {
     if (!conn) return;
@@ -404,18 +471,25 @@ export const App: React.FC = () => {
                 if (h.snapshots[0]) setLatestChecksum(h.snapshots[0].checksumSha256);
               })
               .catch(() => {});
+            if (syncConn.sessionToken) {
+              fetchMyVaults(syncConn.serverUrl, syncConn.sessionToken)
+                .then((mv) => setMyVaults(mv.vaults))
+                .catch(() => {});
+            }
           }
         }}
       />
     );
   }
 
+  const isAdmin = conn?.user?.role === "admin";
   const navItems: Array<{ key: TabKey; label: string; icon: React.ReactNode; count?: number }> = [
     { key: "overview", label: t(lang, "资产总览", "Overview", "概要"), icon: <Home size={17} /> },
     { key: "entries", label: t(lang, "账本流水", "Ledger", "明細"), icon: <List size={17} />, count: monthEntries.length },
     { key: "plan", label: t(lang, "预算规划", "Plans", "予算"), icon: <Target size={17} />, count: book.budgets.length },
     { key: "insights", label: t(lang, "多维洞察", "Insights", "分析"), icon: <BarChart3 size={17} /> },
     { key: "sync", label: t(lang, "云端与安全", "Cloud E2EE", "同期"), icon: <Cloud size={17} /> },
+    ...(isAdmin ? [{ key: "admin" as TabKey, label: t(lang, "系统管理", "Admin", "管理"), icon: <Crown size={17} /> }] : []),
   ];
 
   const pageTitle = navItems.find((n) => n.key === tab)?.label || "";
@@ -457,11 +531,15 @@ export const App: React.FC = () => {
 
         <div className="sidebar-vault-box">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 12 }}>
-            <span style={{ color: "var(--muted)", fontWeight: 600 }}>{book.settings.userName || "知账用户"}</span>
-            <span className="badge badge-ok" style={{ padding: "2px 8px" }}>AES-256-GCM</span>
+            <span style={{ color: "var(--muted)", fontWeight: 600 }}>
+              {conn?.user ? `${isAdmin ? "👑 " : ""}${conn.user.displayName}` : (book.settings.userName || "知账用户")}
+            </span>
+            <span className={`badge ${isAdmin ? "badge-primary" : "badge-ok"}`} style={{ padding: "2px 8px" }}>
+              {conn?.user ? (isAdmin ? "管理员" : "普通用户") : "AES-256-GCM"}
+            </span>
           </div>
           {conn && (
-            <button className="btn btn-soft" onClick={handleSyncMergeAndPush} disabled={syncBusy} style={{ width: "100%" }}>
+            <button className="btn btn-soft" onClick={() => void handleSyncMergeAndPush(false)} disabled={syncBusy} style={{ width: "100%" }}>
               <RefreshCw size={14} />
               {dirty ? t(lang, "推送更改*", "Push*", "同期*") : t(lang, "立即双向同步", "Sync Now", "今すぐ同期")}
             </button>
@@ -474,14 +552,19 @@ export const App: React.FC = () => {
             <button
               className="btn"
               onClick={() => {
+                if (conn?.sessionToken) {
+                  void logoutAccount(conn.serverUrl, conn.sessionToken);
+                  localStorage.removeItem("zz_session_token");
+                }
                 setBook(null);
                 setConn(null);
                 setCloudVersion(null);
+                setTab("overview");
               }}
               style={{ padding: "7px 8px" }}
             >
-              <Lock size={14} />
-              锁定
+              {conn?.user ? <LogOut size={14} /> : <Lock size={14} />}
+              {conn?.user ? "登出" : "锁定"}
             </button>
           </div>
         </div>
@@ -1228,25 +1311,139 @@ export const App: React.FC = () => {
                   )}
 
                   {conn && (
-                    <div style={{ display: "flex", gap: 10, marginTop: 14, flexWrap: "wrap" }}>
-                      <button className="btn btn-primary" onClick={handleSyncMergeAndPush} disabled={syncBusy}>
+                    <div style={{ display: "flex", gap: 10, marginTop: 14, flexWrap: "wrap", alignItems: "center" }}>
+                      <button className="btn btn-primary" onClick={() => void handleSyncMergeAndPush(false)} disabled={syncBusy}>
                         <CloudUpload size={15} />
                         {t(lang, "本地加密并推送合并", "Encrypt, Merge & Push", "暗号化して同期")}
                       </button>
-                      <button className="btn btn-soft" onClick={handlePullLatest} disabled={syncBusy}>
+                      <button className="btn btn-soft" onClick={() => void handlePullLatest(false)} disabled={syncBusy}>
                         <CloudDownload size={15} />
                         {t(lang, "从云端拉取最新密文", "Pull Latest Ciphertext", "最新密文を取得")}
                       </button>
-                      <button
-                        className="btn"
-                        onClick={() => {
-                          navigator.clipboard?.writeText(`${conn.serverUrl} | VaultID: ${conn.vaultId}`);
-                          notify("已复制服务器与 Vault ID");
-                        }}
-                      >
-                        <Copy size={14} />
-                        复制手机配置
-                      </button>
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          checked={autoSyncEnabled}
+                          onChange={(e) => setAutoSyncEnabled(e.target.checked)}
+                        />
+                        <span>有新版本/变更时自动同步</span>
+                      </label>
+                    </div>
+                  )}
+
+                  {conn?.sessionToken && (
+                    <div style={{ marginTop: 16, padding: 14, borderRadius: 16, background: "var(--surface-2)", border: "1px solid var(--border)", display: "flex", flexDirection: "column", gap: 12 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                        <strong style={{ fontSize: 13.5 }}>
+                          {isAdmin ? "👑 管理员账号" : "👤 普通用户账号"}：{conn.user?.displayName} (@{conn.user?.username})
+                        </strong>
+                        <button
+                          type="button"
+                          className="btn btn-soft"
+                          style={{ padding: "6px 10px", fontSize: 12 }}
+                          onClick={() => {
+                            if (!conn.sessionToken) return;
+                            void rotateVaultSyncToken(conn.serverUrl, conn.sessionToken, conn.vaultId)
+                              .then((res) => {
+                                setGeneratedSyncToken(res.syncToken);
+                                notify("已生成专属手机 Sync Token");
+                              })
+                              .catch((err) => notify(err instanceof Error ? err.message : "生成失败", true));
+                          }}
+                        >
+                          <KeyRound size={13} /> 生成手机 Sync Token
+                        </button>
+                      </div>
+
+                      {generatedSyncToken && (
+                        <div className="badge badge-ok" style={{ padding: "9px 12px", borderRadius: 10, justifyContent: "space-between", width: "100%" }}>
+                          <span className="mono" style={{ fontSize: 12 }}>手机 Sync Token: {generatedSyncToken}</span>
+                          <button
+                            type="button"
+                            className="btn"
+                            style={{ padding: "3px 8px", fontSize: 11.5 }}
+                            onClick={() => {
+                              navigator.clipboard?.writeText(generatedSyncToken);
+                              notify("已复制 Sync Token");
+                            }}
+                          >
+                            复制
+                          </button>
+                        </div>
+                      )}
+
+                      {myVaults.length > 0 && (
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                          <span style={{ fontSize: 12, color: "var(--muted)" }}>名下账本：</span>
+                          {myVaults.map((v) => (
+                            <button
+                              key={v.vaultId}
+                              type="button"
+                              className={`btn ${v.vaultId === conn.vaultId ? "btn-primary" : ""}`}
+                              style={{ padding: "4px 10px", fontSize: 12 }}
+                              onClick={() => {
+                                if (v.vaultId === conn.vaultId) return;
+                                const nextConn: SyncConnection = { ...conn, vaultId: v.vaultId };
+                                void pullCloudVault(nextConn)
+                                  .then(({ record, book: nextBook }) => {
+                                    setConn(nextConn);
+                                    setBook(nextBook);
+                                    setCloudVersion(record.version);
+                                    setLatestChecksum(record.checksumSha256);
+                                    setDirty(false);
+                                    notify(`已切换到账本「${v.vaultId}」`);
+                                  })
+                                  .catch((err) => notify(`切换账本失败（若该账本使用了独立口令，请重新输入口令）：${err instanceof Error ? err.message : ""}`, true));
+                              }}
+                            >
+                              {v.vaultId} (v{v.version})
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr auto", gap: 8 }}>
+                        <input className="input mono" value={bindVaultId} onChange={(e) => setBindVaultId(e.target.value)} placeholder="认领手机账本 ID" />
+                        <input className="input" type="password" value={bindSyncToken} onChange={(e) => setBindSyncToken(e.target.value)} placeholder="对应 Sync Token" />
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => {
+                            if (!conn.sessionToken || !bindVaultId.trim()) return;
+                            void bindVaultToAccount(conn.serverUrl, conn.sessionToken, bindVaultId.trim(), bindSyncToken.trim())
+                              .then((res) => {
+                                setMyVaults(res.vaults);
+                                setBindVaultId("");
+                                setBindSyncToken("");
+                                notify("已绑定账本到当前账号");
+                              })
+                              .catch((err) => notify(err instanceof Error ? err.message : "绑定失败", true));
+                          }}
+                        >
+                          绑定新库
+                        </button>
+                      </div>
+
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr auto", gap: 8 }}>
+                        <input className="input" type="password" value={oldLoginPwd} onChange={(e) => setOldLoginPwd(e.target.value)} placeholder="原登录密码" />
+                        <input className="input" type="password" value={newLoginPwd} onChange={(e) => setNewLoginPwd(e.target.value)} placeholder="新登录密码 (6+位)" />
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => {
+                            if (!conn.sessionToken || newLoginPwd.length < 6) return;
+                            void changeOwnPassword(conn.serverUrl, conn.sessionToken, oldLoginPwd, newLoginPwd)
+                              .then(() => {
+                                setOldLoginPwd("");
+                                setNewLoginPwd("");
+                                notify("登录密码已修改（本地加密口令保持不变）");
+                              })
+                              .catch((err) => notify(err instanceof Error ? err.message : "修改失败", true));
+                          }}
+                        >
+                          修改登录密码
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -1301,6 +1498,14 @@ export const App: React.FC = () => {
                 </div>
               </section>
             </div>
+          )}
+          {tab === "admin" && isAdmin && conn?.sessionToken && conn.user && (
+            <AdminConsole
+              serverUrl={conn.serverUrl}
+              sessionToken={conn.sessionToken}
+              currentUserId={conn.user.id}
+              onNotify={notify}
+            />
           )}
           </div>
         </main>
