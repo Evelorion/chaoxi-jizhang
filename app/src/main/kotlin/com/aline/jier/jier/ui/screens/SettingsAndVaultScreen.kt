@@ -1,13 +1,17 @@
 package com.aline.jier.jier.ui.screens
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.File
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -137,9 +141,13 @@ fun SettingsAndVaultScreen(
     onDeleteModel: (LocalAiModel) -> Unit,
     onRunSelfCheck: () -> Unit,
     onExportReports: (Uri) -> Unit,
+    onExportReportsToDownloads: () -> Unit = {},
     onExportBackup: (Uri, String) -> Unit,
+    onExportBackupToDownloads: (String) -> Unit = {},
+    onExportBackupForShare: (String, (File) -> Unit) -> Unit = { _, _ -> },
     onImportBackup: (Uri, String?) -> Unit,
     isEncryptedBackupUri: (Uri) -> Boolean,
+    onNotifyBanner: (String, Boolean) -> Unit = { _, _ -> },
     onSaveCloudConfig: (String, String, String, String) -> Unit = { _, _, _, _ -> },
     onTestCloudConnection: (String) -> Unit = {},
     onSyncCloudPush: (String, String, String, String) -> Unit = { _, _, _, _ -> },
@@ -150,8 +158,10 @@ fun SettingsAndVaultScreen(
     var subRoute by remember(initialSubRoute) { mutableStateOf(initialSubRoute) }
     var showChangePassDialog by remember { mutableStateOf(false) }
     var showResetDialog by remember { mutableStateOf(false) }
-    var pendingExportBackupUri by remember { mutableStateOf<Uri?>(null) }
-    var pendingImportBackupUri by remember { mutableStateOf<Uri?>(null) }
+    var showExportBackupDialog by rememberSaveable { mutableStateOf(false) }
+    var exportBackupPassword by rememberSaveable { mutableStateOf("") }
+    var pendingImportBackupUriStr by rememberSaveable { mutableStateOf<String?>(null) }
+    val pendingImportBackupUri = pendingImportBackupUriStr?.let { runCatching { Uri.parse(it) }.getOrNull() }
     val context = LocalContext.current
     val postNotifLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -161,14 +171,22 @@ fun SettingsAndVaultScreen(
         if (uri != null) onExportReports(uri)
     }
     val backupSavePicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/json")
+        ActivityResultContracts.CreateDocument("*/*")
     ) { uri ->
-        if (uri != null) pendingExportBackupUri = uri
+        if (uri != null) {
+            val pwd = exportBackupPassword
+            if (pwd.length >= 4) {
+                onExportBackup(uri, pwd)
+                exportBackupPassword = ""
+            } else {
+                onExportBackupToDownloads(pwd)
+            }
+        }
     }
     val backupOpenPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            if (isEncryptedBackupUri(uri)) {
-                pendingImportBackupUri = uri
+            if (runCatching { isEncryptedBackupUri(uri) }.getOrDefault(true)) {
+                pendingImportBackupUriStr = uri.toString()
             } else {
                 onImportBackup(uri, null)
             }
@@ -599,24 +617,27 @@ fun SettingsAndVaultScreen(
                             title = tr("导出统计与流水报表", "Export CSV & JSON Reports", "CSV・JSON レポート出力"),
                             subtitle = tr("保存 CSV 分类明细与 JSON 账本快照", "Save category CSV & ledger JSON snapshot", "分類別 CSV と台帳 JSON を保存"),
                             position = ListItemPosition.Middle,
-                            onClick = { exportFolderPicker.launch(null) },
+                            onClick = {
+                                runCatching { exportFolderPicker.launch(null) }
+                                    .onFailure { onExportReportsToDownloads() }
+                            },
                         )
                         SettingsNavRow(
                             icon = Icons.Default.Backup,
                             title = tr("导出加密备份文件", "Export Encrypted Backup", "暗号化バックアップ書き出し"),
-                            subtitle = tr("使用独立口令加密 .json 备份以便迁移", "Encrypt .json backup with passphrase for migration", "移行用にパスコード付き暗号化ファイルを出力"),
+                            subtitle = tr("使用独立口令加密 .json 备份（支持直存下载目录/另存为/分享）", "Encrypt .json backup with passphrase (Downloads / Save As / Share)", "パスコード付き暗号化ファイルを出力"),
                             position = ListItemPosition.Middle,
-                            onClick = {
-                                val stamp = java.time.LocalDate.now().toString()
-                                backupSavePicker.launch("zhizhang_backup_$stamp.json")
-                            },
+                            onClick = { showExportBackupDialog = true },
                         )
                         SettingsNavRow(
                             icon = Icons.Default.Restore,
                             title = tr("从备份文件恢复", "Restore from Backup", "バックアップから復元"),
                             subtitle = tr("导入加密备份恢复历史账本", "Import encrypted backup to restore history", "暗号化バックアップからデータを復元"),
                             position = ListItemPosition.Bottom,
-                            onClick = { backupOpenPicker.launch(arrayOf("application/json", "*/*")) },
+                            onClick = {
+                                runCatching { backupOpenPicker.launch(arrayOf("*/*")) }
+                                    .onFailure { onNotifyBanner("当前系统未提供文件选择器，请先将备份放在下载目录或使用云同步恢复", true) }
+                            },
                         )
                     }
                 }
@@ -680,28 +701,93 @@ fun SettingsAndVaultScreen(
         )
     }
 
-    pendingExportBackupUri?.let { uri ->
-        var pwd by remember { mutableStateOf("") }
+    if (showExportBackupDialog) {
         AlertDialog(
-            onDismissRequest = { pendingExportBackupUri = null },
-            title = { Text("设置备份加密口令") },
+            onDismissRequest = { showExportBackupDialog = false },
+            title = { Text("导出加密备份文件") },
             text = {
-                OutlinedTextField(value = pwd, onValueChange = { pwd = it }, label = { Text("至少 4 位备份口令") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = exportBackupPassword,
+                        onValueChange = { exportBackupPassword = it },
+                        label = { Text("设置备份加密口令（至少 4 位）") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                val pwd = exportBackupPassword
+                                if (pwd.length < 4) {
+                                    onNotifyBanner("备份口令至少需要 4 位", true)
+                                    return@OutlinedButton
+                                }
+                                showExportBackupDialog = false
+                                val stamp = java.time.LocalDate.now().toString()
+                                runCatching { backupSavePicker.launch("zhizhang_backup_$stamp.json") }
+                                    .onFailure {
+                                        exportBackupPassword = ""
+                                        onExportBackupToDownloads(pwd)
+                                    }
+                            },
+                        ) {
+                            Text("另存为")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val pwd = exportBackupPassword
+                                if (pwd.length < 4) {
+                                    onNotifyBanner("备份口令至少需要 4 位", true)
+                                    return@OutlinedButton
+                                }
+                                exportBackupPassword = ""
+                                showExportBackupDialog = false
+                                onExportBackupForShare(pwd) { file ->
+                                    runCatching {
+                                        val shareUri = FileProvider.getUriForFile(
+                                            context,
+                                            "${context.packageName}.fileprovider",
+                                            file,
+                                        )
+                                        val intent = Intent(Intent.ACTION_SEND).apply {
+                                            type = "application/json"
+                                            putExtra(Intent.EXTRA_STREAM, shareUri)
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        context.startActivity(Intent.createChooser(intent, "分享加密备份文件"))
+                                    }.onFailure {
+                                        onExportBackupToDownloads(pwd)
+                                    }
+                                }
+                            },
+                        ) {
+                            Text("分享")
+                        }
+                    }
+                }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    onExportBackup(uri, pwd)
-                    pendingExportBackupUri = null
-                }) { Text("导出") }
+                Button(onClick = {
+                    val pwd = exportBackupPassword
+                    if (pwd.length < 4) {
+                        onNotifyBanner("备份口令至少需要 4 位", true)
+                        return@Button
+                    }
+                    exportBackupPassword = ""
+                    showExportBackupDialog = false
+                    onExportBackupToDownloads(pwd)
+                }) { Text("保存到下载目录") }
             },
-            dismissButton = { TextButton(onClick = { pendingExportBackupUri = null }) { Text("取消") } },
+            dismissButton = {
+                TextButton(onClick = { showExportBackupDialog = false }) { Text("取消") }
+            },
         )
     }
 
     pendingImportBackupUri?.let { uri ->
-        var pwd by remember { mutableStateOf("") }
+        var pwd by rememberSaveable(uri.toString()) { mutableStateOf("") }
         AlertDialog(
-            onDismissRequest = { pendingImportBackupUri = null },
+            onDismissRequest = { pendingImportBackupUriStr = null },
             title = { Text("输入备份解密口令") },
             text = {
                 OutlinedTextField(value = pwd, onValueChange = { pwd = it }, label = { Text("备份口令") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
@@ -709,10 +795,10 @@ fun SettingsAndVaultScreen(
             confirmButton = {
                 TextButton(onClick = {
                     onImportBackup(uri, pwd)
-                    pendingImportBackupUri = null
+                    pendingImportBackupUriStr = null
                 }) { Text("解密恢复") }
             },
-            dismissButton = { TextButton(onClick = { pendingImportBackupUri = null }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = { pendingImportBackupUriStr = null }) { Text("取消") } },
         )
     }
 
