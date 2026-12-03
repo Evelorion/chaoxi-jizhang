@@ -3,10 +3,12 @@ import {
   Activity,
   Crown,
   Database,
+  Fingerprint,
   KeyRound,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  ShieldOff,
   Trash2,
   UserCheck,
   UserPlus,
@@ -18,6 +20,7 @@ import {
   adminCreateUser,
   adminDeleteUser,
   adminDeleteVault,
+  adminResetUser2fa,
   adminUpdateSettings,
   adminUpdateUser,
   fetchAdminOverview,
@@ -249,6 +252,12 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                       <span className={`badge ${u.role === "admin" ? "badge-primary" : ""}`}>
                         {u.role === "admin" ? "管理员" : "普通用户"}
                       </span>
+                      {u.totpEnabled && <span className="badge badge-ok">2FA</span>}
+                      {(u.passkeyCount || 0) > 0 && (
+                        <span className="badge badge-primary">
+                          <Fingerprint size={11} /> ×{u.passkeyCount}
+                        </span>
+                      )}
                       {isSelf && <span className="badge badge-ok">当前</span>}
                       {u.disabled && <span className="badge badge-warn">已停用</span>}
                     </div>
@@ -266,6 +275,23 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                       <button type="button" className="btn" style={{ padding: "5px 9px", fontSize: 12 }} onClick={() => void resetUserPassword(u)} title="重置登录密码">
                         <KeyRound size={13} />
                       </button>
+                      {u.totpEnabled && (
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ padding: "5px 9px", fontSize: 12 }}
+                          title="重置该用户 2FA（找回锁定账号）"
+                          onClick={() => {
+                            if (!window.confirm(`确认关闭「${u.username}」的 2FA 两步验证？`)) return;
+                            void adminResetUser2fa(serverUrl, sessionToken, u.id).then(() => {
+                              onNotify(`已重置「${u.username}」的 2FA`);
+                              return reloadAll();
+                            });
+                          }}
+                        >
+                          <ShieldOff size={13} />
+                        </button>
+                      )}
                       <button type="button" className="btn" style={{ padding: "5px 9px", fontSize: 12 }} onClick={() => void toggleUserDisabled(u)} title={u.disabled ? "启用" : "停用"}>
                         {u.disabled ? <UserCheck size={13} /> : <UserX size={13} />}
                       </button>

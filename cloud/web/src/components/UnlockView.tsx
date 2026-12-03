@@ -4,6 +4,7 @@ import {
   Cloud,
   Crown,
   FileUp,
+  Fingerprint,
   KeyRound,
   Lock,
   PlusCircle,
@@ -16,18 +17,23 @@ import {
 import type { LedgerBook } from "../types/ledger";
 import { createEmptyBook } from "../types/ledger";
 import {
+  beginPasskeyLogin,
   checkServerHealth,
   fetchAuthBootstrap,
+  finishPasskeyLogin,
   loginAccount,
   pullCloudVault,
   pushCloudVault,
   registerAccount,
   setupAdminAccount,
+  verify2faLogin,
+  type AuthSessionPayload,
   type BootstrapStatus,
   type CloudUser,
   type CloudVaultMeta,
   type SyncConnection,
 } from "../lib/syncApi";
+import { getBrowserPasskeyAssertion, isPasskeySupported } from "../lib/webauthn";
 import { parseBackupFileJson } from "../lib/vaultCipher";
 import { t, type WebLang } from "../lib/i18n";
 
@@ -56,6 +62,8 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
     user: CloudUser;
     vaults: CloudVaultMeta[];
   } | null>(null);
+  const [pending2faTicket, setPending2faTicket] = useState<string | null>(null);
+  const [totpCode, setTotpCode] = useState("");
 
   // Direct token / E2EE passphrase fields
   const [vaultId, setVaultId] = useState(() => localStorage.getItem("zz_vault_id") || "my-ledger");
@@ -117,6 +125,68 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
     }
   };
 
+  const unlockWithAuthedSession = async (base: string, sessionData: AuthSessionPayload, isFreshAccount: boolean) => {
+    setAuthedSession(sessionData);
+    const defaultId = sessionData.user.defaultVaultId;
+    const hasDefaultOnCloud = sessionData.vaults.some((v) => v.vaultId === defaultId);
+    const chosenVaultId = isFreshAccount
+      ? defaultId
+      : hasDefaultOnCloud
+        ? defaultId
+        : sessionData.vaults[0]?.vaultId || defaultId;
+    setVaultId(chosenVaultId);
+
+    const existsOnCloud = sessionData.vaults.some((v) => v.vaultId === chosenVaultId);
+    const conn: SyncConnection = {
+      serverUrl: base,
+      vaultId: chosenVaultId,
+      syncToken: "",
+      passphrase,
+      sessionToken: sessionData.sessionToken,
+      user: sessionData.user,
+    };
+
+    try {
+      await enterWorkspaceWithConn(conn, !existsOnCloud);
+    } catch (decryptErr) {
+      if (chosenVaultId !== defaultId && !hasDefaultOnCloud) {
+        setVaultId(defaultId);
+        await enterWorkspaceWithConn({ ...conn, vaultId: defaultId }, true);
+        return;
+      }
+      throw decryptErr;
+    }
+  };
+
+  const handlePasskeySignIn = async () => {
+    setError("");
+    setStatus("");
+    if (!isPasskeySupported()) {
+      setError("当前浏览器不支持 WebAuthn Passkey");
+      return;
+    }
+    if (window.location.hostname === "127.0.0.1") {
+      setError("Passkey 需通过 http://localhost:8787 或 HTTPS 域名使用（浏览器不支持 127.0.0.1）");
+      return;
+    }
+    if (passphrase.length < 4) {
+      setError("请先在下方输入你的本地端到端加密口令（至少 4 位，服务端不管），再点击 Passkey 登录");
+      return;
+    }
+    setBusy(true);
+    try {
+      const base = serverUrl.trim() || window.location.origin;
+      const { challengeId, options } = await beginPasskeyLogin(base, username.trim() || undefined);
+      const assertion = await getBrowserPasskeyAssertion(options);
+      const sessionData = await finishPasskeyLogin(base, challengeId, assertion);
+      await unlockWithAuthedSession(base, sessionData, false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Passkey 登录失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleAccountSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
@@ -130,71 +200,82 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
     setBusy(true);
     try {
       const base = serverUrl.trim() || window.location.origin;
-      let sessionData = authedSession;
-      const isFreshAccount = !sessionData && (accountAction === "setup-admin" || accountAction === "register");
 
-      if (!sessionData) {
-        if (!username.trim() || password.length < 6) {
-          setError("请输入用户名（3+位）和登录密码（6+位）");
+      if (pending2faTicket) {
+        if (!totpCode.trim()) {
+          setError("请输入验证器 6 位动态码或备用恢复码");
           setBusy(false);
           return;
         }
-        if (accountAction === "setup-admin") {
-          sessionData = await setupAdminAccount(base, {
-            username: username.trim(),
-            displayName: displayName.trim() || undefined,
-            password,
-          });
-          setBootstrap((prev) =>
-            prev ? { ...prev, initialized: true } : { initialized: true, allowSelfRegistration: true, autoDiscoverNewVaults: true },
-          );
-          setAccountAction("login");
-        } else if (accountAction === "register") {
-          sessionData = await registerAccount(base, {
-            username: username.trim(),
-            displayName: displayName.trim() || undefined,
-            password,
-          });
-          setAccountAction("login");
-        } else {
-          sessionData = await loginAccount(base, username.trim(), password);
-        }
-        setAuthedSession(sessionData);
+        const verified = await verify2faLogin(base, pending2faTicket, totpCode.trim());
+        setPending2faTicket(null);
+        setTotpCode("");
+        await unlockWithAuthedSession(base, verified, false);
+        return;
       }
 
-      const defaultId = sessionData.user.defaultVaultId;
-      const hasDefaultOnCloud = sessionData.vaults.some((v) => v.vaultId === defaultId);
-      const chosenVaultId = authedSession && vaultId.trim()
-        ? vaultId.trim()
-        : isFreshAccount
-          ? defaultId
-          : hasDefaultOnCloud
-            ? defaultId
-            : sessionData.vaults[0]?.vaultId || defaultId;
-      setVaultId(chosenVaultId);
-
-      const existsOnCloud = sessionData.vaults.some((v) => v.vaultId === chosenVaultId);
-      const conn: SyncConnection = {
-        serverUrl: base,
-        vaultId: chosenVaultId,
-        syncToken: "",
-        passphrase,
-        sessionToken: sessionData.sessionToken,
-        user: sessionData.user,
-      };
-
-      try {
-        await enterWorkspaceWithConn(conn, !existsOnCloud);
-      } catch (decryptErr) {
-        // If auto-claimed legacy vault has a different key and user's default personal vault doesn't exist yet,
-        // automatically initialize defaultVaultId with the user's passphrase instead of blocking entry!
-        if (chosenVaultId !== defaultId && !hasDefaultOnCloud) {
-          setVaultId(defaultId);
-          await enterWorkspaceWithConn({ ...conn, vaultId: defaultId }, true);
-          return;
-        }
-        throw decryptErr;
+      if (authedSession) {
+        const chosenId = vaultId.trim() || authedSession.user.defaultVaultId;
+        const exists = authedSession.vaults.some((v) => v.vaultId === chosenId);
+        await enterWorkspaceWithConn(
+          {
+            serverUrl: base,
+            vaultId: chosenId,
+            syncToken: "",
+            passphrase,
+            sessionToken: authedSession.sessionToken,
+            user: authedSession.user,
+          },
+          !exists,
+        );
+        return;
       }
+
+      if (!username.trim() || password.length < 6) {
+        setError("请输入用户名（3+位）和登录密码（6+位）");
+        setBusy(false);
+        return;
+      }
+
+      if (accountAction === "setup-admin") {
+        const sessionData = await setupAdminAccount(base, {
+          username: username.trim(),
+          displayName: displayName.trim() || undefined,
+          password,
+        });
+        setBootstrap((prev) =>
+          prev ? { ...prev, initialized: true } : { initialized: true, allowSelfRegistration: true, autoDiscoverNewVaults: true },
+        );
+        setAccountAction("login");
+        await unlockWithAuthedSession(base, sessionData, true);
+        return;
+      }
+
+      if (accountAction === "register") {
+        const sessionData = await registerAccount(base, {
+          username: username.trim(),
+          displayName: displayName.trim() || undefined,
+          password,
+        });
+        setAccountAction("login");
+        await unlockWithAuthedSession(base, sessionData, true);
+        return;
+      }
+
+      const loginRes = await loginAccount(base, username.trim(), password);
+      if (loginRes.requires2fa && loginRes.pendingTicket) {
+        setPending2faTicket(loginRes.pendingTicket);
+        setStatus("密码已通过！请输入 2FA 验证器 6 位动态码或一次性备用恢复码完成登录。");
+        setBusy(false);
+        return;
+      }
+
+      if (!loginRes.sessionToken) throw new Error("服务端未签发会话令牌");
+      await unlockWithAuthedSession(
+        base,
+        { sessionToken: loginRes.sessionToken, user: loginRes.user, vaults: loginRes.vaults || [] },
+        false,
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : "登录或解密失败";
       if (authedSession) {
@@ -503,7 +584,7 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
                 </div>
               </div>
 
-              {!authedSession ? (
+              {!authedSession && !pending2faTicket ? (
                 <>
                   <div className="grid-2" style={{ gap: 10 }}>
                     <div className="field">
@@ -538,7 +619,31 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
                     </div>
                   )}
                 </>
-              ) : (
+              ) : pending2faTicket ? (
+                <div style={{ padding: "12px", borderRadius: 12, background: "var(--surface-2)", border: "1px solid var(--primary)" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                    <strong style={{ fontSize: 13 }}>两步验证 (2FA · {username})</strong>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: "3px 8px", fontSize: 11.5 }}
+                      onClick={() => { setPending2faTicket(null); setTotpCode(""); setError(""); setStatus(""); }}
+                    >
+                      返回重登
+                    </button>
+                  </div>
+                  <div className="field">
+                    <label>6 位动态验证码 或 8 位一次性恢复码 (XXXX-XXXX)</label>
+                    <input
+                      className="input mono"
+                      value={totpCode}
+                      onChange={(e) => setTotpCode(e.target.value)}
+                      placeholder="123456"
+                      autoFocus
+                    />
+                  </div>
+                </div>
+              ) : authedSession ? (
                 <div style={{ padding: "10px 12px", borderRadius: 12, background: "var(--surface-2)", border: "1px solid var(--border)" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
                     <span style={{ fontSize: 13, fontWeight: 700 }}>
@@ -573,7 +678,7 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
                     )}
                   </div>
                 </div>
-              )}
+              ) : null}
 
               <div className="field">
                 <label>本地端到端加密口令（服务端不管/不保存，仅本机加解密）</label>
@@ -591,16 +696,31 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
                 <span>
                   {busy
                     ? "正在验证并本地派生加密密钥…"
-                    : authedSession
-                      ? "解锁所选账本并进入工作台"
-                      : accountAction === "setup-admin"
-                        ? "初始化管理员并进入工作台"
-                        : accountAction === "register"
-                          ? "注册并初始化云端账本"
-                          : "登录并自动同步解锁"}
+                    : pending2faTicket
+                      ? "提交 2FA 验证并解锁账本"
+                      : authedSession
+                        ? "解锁所选账本并进入工作台"
+                        : accountAction === "setup-admin"
+                          ? "初始化管理员并进入工作台"
+                          : accountAction === "register"
+                            ? "注册并初始化云端账本"
+                            : "登录并自动同步解锁"}
                 </span>
                 {!busy && <ArrowRight size={15} />}
               </button>
+
+              {bootstrap?.initialized && !authedSession && !pending2faTicket && accountAction === "login" && (
+                <button
+                  type="button"
+                  className="btn btn-soft"
+                  disabled={busy}
+                  onClick={() => void handlePasskeySignIn()}
+                  style={{ width: "100%", padding: "10px 14px" }}
+                >
+                  <Fingerprint size={16} color="var(--primary)" />
+                  使用 Passkey 通行密钥无密登录（免 2FA）
+                </button>
+              )}
 
               {authedSession && error && (
                 <button
