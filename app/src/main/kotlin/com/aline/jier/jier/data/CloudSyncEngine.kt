@@ -295,10 +295,10 @@ class CloudSyncEngine(
             val id = vaultId.trim()
             val token = syncToken.trim()
             require(id.length >= 3) { "账本 ID 至少 3 个字符" }
-            require(token.length >= 4) { "访问令牌至少 4 个字符" }
+            require(token.length >= 4) { "请先登录账号或填写 4 位以上访问令牌" }
             require(passphrase.length >= 4) { "端到端加密口令至少 4 个字符" }
 
-            val expectedVersion = localBook.settings.cloudLastSyncedVersion.takeIf { it > 0L }
+            val expectedVersion = localBook.settings.cloudLastSyncedVersion
             val firstAttempt = putEncrypted(base, id, token, passphrase, localBook, expectedVersion)
             if (firstAttempt.isSuccess) {
                 val version = firstAttempt.getOrThrow()

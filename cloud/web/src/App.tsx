@@ -392,14 +392,14 @@ export const App: React.FC = () => {
     return () => clearTimeout(timer);
   }, [conn, book, dirty, autoSyncEnabled, syncBusy]);
 
-  // Auto-discover new versions / new vaults every 10s and on window focus
+  // Auto-discover new versions / new vaults every 5s and on window focus
   useEffect(() => {
     if (!conn || !autoSyncEnabled) return;
     const checkUpdates = async () => {
       if (syncBusy) return;
       try {
         const hist = await listVaultHistory(conn);
-        if (cloudVersion !== null && hist.currentVersion > cloudVersion) {
+        if (cloudVersion === null || hist.currentVersion > cloudVersion) {
           await handlePullLatest(true);
         }
         if (conn.sessionToken) {
@@ -419,7 +419,7 @@ export const App: React.FC = () => {
         // Ignore transient network drops during background polling
       }
     };
-    const interval = setInterval(() => void checkUpdates(), 10000);
+    const interval = setInterval(() => void checkUpdates(), 5000);
     const onFocus = () => void checkUpdates();
     window.addEventListener("focus", onFocus);
     return () => {
