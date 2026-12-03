@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
 import android.view.WindowManager
+import java.io.File
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.AndroidViewModel
@@ -1127,6 +1128,14 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun exportReportsToDownloads() {
+        viewModelScope.launch {
+            runCatching { storage.exportReportsToDownloads(_uiState.value.book) }
+                .onSuccess { files -> showBanner("已导出 ${files.size} 份报表到下载目录（${files.firstOrNull().orEmpty()}）") }
+                .onFailure { showBanner("导出报表失败：${it.message}", isError = true) }
+        }
+    }
+
     fun exportEncryptedBackup(uri: Uri, password: String) {
         if (password.length < 4) {
             showBanner("备份口令至少需要 4 位", isError = true)
@@ -1136,6 +1145,30 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
             runCatching { storage.exportEncryptedBackup(uri, _uiState.value.book, password) }
                 .onSuccess { showBanner("已导出加密备份文件") }
                 .onFailure { showBanner("备份失败：${it.message}", isError = true) }
+        }
+    }
+
+    fun exportEncryptedBackupToDownloads(password: String) {
+        if (password.length < 4) {
+            showBanner("备份口令至少需要 4 位", isError = true)
+            return
+        }
+        viewModelScope.launch {
+            runCatching { storage.exportEncryptedBackupToDownloads(_uiState.value.book, password) }
+                .onSuccess { location -> showBanner("已导出加密备份到：$location") }
+                .onFailure { showBanner("备份失败：${it.message}", isError = true) }
+        }
+    }
+
+    fun exportEncryptedBackupForShare(password: String, onReady: (File) -> Unit) {
+        if (password.length < 4) {
+            showBanner("备份口令至少需要 4 位", isError = true)
+            return
+        }
+        viewModelScope.launch {
+            runCatching { storage.exportEncryptedBackupForShare(_uiState.value.book, password) }
+                .onSuccess { file -> onReady(file) }
+                .onFailure { showBanner("生成分享备份失败：${it.message}", isError = true) }
         }
     }
 

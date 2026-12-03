@@ -1,8 +1,12 @@
 package com.aline.jier.jier.data
 
+import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import androidx.biometric.BiometricManager
@@ -215,13 +219,16 @@ class VaultStorage(private val context: Context) {
             }
         }
 
-    suspend fun exportReportsToFolder(treeUri: Uri, book: LedgerBook): List<String> = withContext(Dispatchers.IO) {
-        val dir = DocumentFile.fromTreeUri(context, treeUri) ?: error("无法写入所选目录")
+    private data class ExportReportArtifact(
+        val mime: String,
+        val fileName: String,
+        val content: String,
+    )
+
+    private fun buildReportArtifacts(book: LedgerBook): List<ExportReportArtifact> {
         val stamp = DateTimeFormatter.ofPattern("yyyyMMdd_HHmm").format(LocalDateTime.now())
         val monthKey = DateTimeFormatter.ofPattern("yyyy-MM").format(LocalDate.now())
-        val written = mutableListOf<String>()
 
-        // 1. Category report CSV
         val catRows = buildString {
             appendLine("month,category,pillar,expense,budget,usage_rate,transaction_count")
             val monthEntries = book.entries.filter {
@@ -236,9 +243,7 @@ class VaultStorage(private val context: Context) {
                 appendLine("$monthKey,${csvEsc(cat.name)},${csvEsc(cat.pillar.label)},${"%.2f".format(spent)},${"%.2f".format(budget)},$rate,${catEntries.size}")
             }
         }
-        createDoc(dir, "text/csv", "chaoxi_category_report_$stamp.csv", catRows)?.let { written += it }
 
-        // 2. Entries CSV
         val periodByRange = book.periods
         val entriesCsv = buildString {
             appendLine("date,time,type,category,period_name,title,merchant,counterparty_name,amount,currency,channel,source,tags,auto_captured,note")
@@ -273,9 +278,7 @@ class VaultStorage(private val context: Context) {
                 )
             }
         }
-        createDoc(dir, "text/csv", "chaoxi_entries_$stamp.csv", entriesCsv)?.let { written += it }
 
-        // 3. Snapshot JSON
         val snapshot = json.encodeToString(
             SnapshotExportEnvelope.serializer(),
             SnapshotExportEnvelope(
@@ -284,30 +287,105 @@ class VaultStorage(private val context: Context) {
                 book = book,
             )
         )
-        createDoc(dir, "application/json", "chaoxi_snapshot_$stamp.json", snapshot)?.let { written += it }
+
+        return listOf(
+            ExportReportArtifact("text/csv", "chaoxi_category_report_$stamp.csv", catRows),
+            ExportReportArtifact("text/csv", "chaoxi_entries_$stamp.csv", entriesCsv),
+            ExportReportArtifact("application/json", "chaoxi_snapshot_$stamp.json", snapshot),
+        )
+    }
+
+    suspend fun exportReportsToFolder(treeUri: Uri, book: LedgerBook): List<String> = withContext(Dispatchers.IO) {
+        val dir = DocumentFile.fromTreeUri(context, treeUri) ?: error("无法写入所选目录")
+        val written = mutableListOf<String>()
+        buildReportArtifacts(book).forEach { item ->
+            createDoc(dir, item.mime, item.fileName, item.content)?.let { written += it }
+        }
         written
+    }
+
+    suspend fun exportReportsToDownloads(book: LedgerBook): List<String> = withContext(Dispatchers.IO) {
+        val written = mutableListOf<String>()
+        buildReportArtifacts(book).forEach { item ->
+            val location = saveTextToDownloadsOrAppFiles(item.fileName, item.mime, item.content)
+            written += location
+        }
+        written
+    }
+
+    private fun buildEncryptedBackupJson(book: LedgerBook, backupPassword: String): String {
+        val payload = json.encodeToString(
+            BackupPayloadBook.serializer(),
+            BackupPayloadBook(book = book, exportedAt = Instant.now().toString())
+        )
+        val encrypted = cipher.encrypt(payload, backupPassword)
+        return json.encodeToString(
+            EncryptedBackupEnvelope.serializer(),
+            EncryptedBackupEnvelope(
+                format = BACKUP_FORMAT_V2,
+                exportedAt = Instant.now().toString(),
+                app = "chaoxi",
+                cipherText = encrypted,
+            )
+        )
     }
 
     suspend fun exportEncryptedBackup(uri: Uri, book: LedgerBook, backupPassword: String) =
         withContext(Dispatchers.IO) {
-            val payload = json.encodeToString(
-                BackupPayloadBook.serializer(),
-                BackupPayloadBook(book = book, exportedAt = Instant.now().toString())
-            )
-            val encrypted = cipher.encrypt(payload, backupPassword)
-            val envelope = json.encodeToString(
-                EncryptedBackupEnvelope.serializer(),
-                EncryptedBackupEnvelope(
-                    format = BACKUP_FORMAT_V2,
-                    exportedAt = Instant.now().toString(),
-                    app = "chaoxi",
-                    cipherText = encrypted,
-                )
-            )
+            val envelope = buildEncryptedBackupJson(book, backupPassword)
             context.contentResolver.openOutputStream(uri)?.use { out ->
                 out.write(envelope.toByteArray(Charsets.UTF_8))
             } ?: error("无法写入备份文件")
         }
+
+    suspend fun exportEncryptedBackupToDownloads(book: LedgerBook, backupPassword: String): String =
+        withContext(Dispatchers.IO) {
+            val envelope = buildEncryptedBackupJson(book, backupPassword)
+            val stamp = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss").format(LocalDateTime.now())
+            saveTextToDownloadsOrAppFiles("zhizhang_backup_$stamp.json", "application/json", envelope)
+        }
+
+    suspend fun exportEncryptedBackupForShare(book: LedgerBook, backupPassword: String): File =
+        withContext(Dispatchers.IO) {
+            val envelope = buildEncryptedBackupJson(book, backupPassword)
+            val stamp = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss").format(LocalDateTime.now())
+            val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+            val file = File(dir, "zhizhang_backup_$stamp.json")
+            file.writeText(envelope, Charsets.UTF_8)
+            file
+        }
+
+    private fun saveTextToDownloadsOrAppFiles(fileName: String, mime: String, content: String): String {
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Chaoxi")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            if (uri != null) {
+                try {
+                    resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: error("无法写入系统下载目录")
+                    values.clear()
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                    return "Download/Chaoxi/$fileName"
+                } catch (e: Throwable) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw e
+                }
+            }
+        }
+        val fallbackDir = (context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: File(context.filesDir, "exports")).apply {
+            mkdirs()
+        }
+        val outFile = File(fallbackDir, fileName)
+        outFile.writeBytes(bytes)
+        return outFile.absolutePath
+    }
 
     suspend fun importBackupFromUri(uri: Uri, backupPassword: String?): LedgerBook =
         withContext(Dispatchers.IO) {
