@@ -1,6 +1,35 @@
 import type { LedgerBook } from "../types/ledger";
 import { decryptCx2ToBook, encryptBookToCx2, normalizeBook } from "./vaultCipher";
 
+export type UserRole = "admin" | "user";
+
+export interface CloudUser {
+  id: string;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  disabled: boolean;
+  defaultVaultId: string;
+  maxVaults: number;
+  maxSnapshots: number;
+  createdAt: string;
+  lastLoginAt: string;
+  vaultCount?: number;
+}
+
+export interface CloudVaultMeta {
+  vaultId: string;
+  ownerUserId: string;
+  ownerUsername: string;
+  version: number;
+  format: string;
+  updatedAt: string;
+  clientDevice: string;
+  entryCount: number;
+  cipherBytes: number;
+  checksumSha256: string;
+}
+
 export interface CloudVaultRecord {
   vaultId: string;
   version: number;
@@ -20,11 +49,48 @@ export interface CloudSnapshotMeta {
   checksumSha256: string;
 }
 
+export interface BootstrapStatus {
+  initialized: boolean;
+  allowSelfRegistration: boolean;
+  autoDiscoverNewVaults: boolean;
+}
+
+export interface SystemSettings {
+  allowSelfRegistration: boolean;
+  autoDiscoverNewVaults: boolean;
+  maxUploadMb: number;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  ts: string;
+  actor: string;
+  action: string;
+  target: string;
+  detail: string;
+}
+
+export interface AdminOverview {
+  stats: {
+    totalUsers: number;
+    adminUsers: number;
+    disabledUsers: number;
+    totalVaults: number;
+    totalEntries: number;
+    totalCipherBytes: number;
+    totalSnapshots: number;
+  };
+  settings: SystemSettings;
+  auditLogs: AuditLogEntry[];
+}
+
 export interface SyncConnection {
   serverUrl: string;
   vaultId: string;
   syncToken: string;
   passphrase: string;
+  sessionToken?: string;
+  user?: CloudUser;
 }
 
 function cleanBaseUrl(serverUrl: string): string {
@@ -32,25 +98,200 @@ function cleanBaseUrl(serverUrl: string): string {
   return trimmed || window.location.origin;
 }
 
-export async function checkServerHealth(serverUrl: string): Promise<{ ok: boolean; protocol?: string; timestamp?: string }> {
-  const base = cleanBaseUrl(serverUrl);
-  const res = await fetch(`${base}/api/v1/health`);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+function authTokenOf(conn: SyncConnection): string {
+  return conn.sessionToken?.trim() || conn.syncToken.trim();
 }
 
+async function apiJson<T>(url: string, init: RequestInit = {}, bearerToken?: string): Promise<T> {
+  const headers: Record<string, string> = {
+    ...(init.headers as Record<string, string> | undefined),
+  };
+  if (bearerToken) headers.Authorization = `Bearer ${bearerToken}`;
+  if (init.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
+  const res = await fetch(url, { ...init, headers });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error || `请求失败 (HTTP ${res.status})`);
+  }
+  return data as T;
+}
+
+export async function checkServerHealth(serverUrl: string): Promise<{ ok: boolean; protocol?: string; timestamp?: string }> {
+  return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/health`);
+}
+
+export async function fetchAuthBootstrap(serverUrl: string): Promise<BootstrapStatus> {
+  return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/auth/bootstrap`);
+}
+
+export async function setupAdminAccount(
+  serverUrl: string,
+  params: { username: string; displayName?: string; password: string; defaultVaultId?: string },
+): Promise<{ sessionToken: string; user: CloudUser; vaults: CloudVaultMeta[] }> {
+  return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/auth/setup-admin`, {
+    method: "POST",
+    body: JSON.stringify(params),
+  });
+}
+
+export async function loginAccount(
+  serverUrl: string,
+  username: string,
+  password: string,
+): Promise<{ sessionToken: string; user: CloudUser; vaults: CloudVaultMeta[] }> {
+  return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/auth/login`, {
+    method: "POST",
+    body: JSON.stringify({ username, password }),
+  });
+}
+
+export async function registerAccount(
+  serverUrl: string,
+  params: { username: string; displayName?: string; password: string },
+): Promise<{ sessionToken: string; user: CloudUser; vaults: CloudVaultMeta[] }> {
+  return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/auth/register`, {
+    method: "POST",
+    body: JSON.stringify(params),
+  });
+}
+
+export async function fetchMyProfile(
+  serverUrl: string,
+  sessionToken: string,
+): Promise<{ user: CloudUser; vaults: CloudVaultMeta[]; autoDiscoverNewVaults: boolean }> {
+  return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/auth/me`, {}, sessionToken);
+}
+
+export async function fetchMyVaults(serverUrl: string, sessionToken: string): Promise<{ vaults: CloudVaultMeta[] }> {
+  return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/me/vaults`, {}, sessionToken);
+}
+
+export async function bindVaultToAccount(
+  serverUrl: string,
+  sessionToken: string,
+  vaultId: string,
+  syncToken: string,
+): Promise<{ ok: boolean; vaults: CloudVaultMeta[] }> {
+  return apiJson(
+    `${cleanBaseUrl(serverUrl)}/api/v1/me/vaults/bind`,
+    { method: "POST", body: JSON.stringify({ vaultId, syncToken }) },
+    sessionToken,
+  );
+}
+
+export async function rotateVaultSyncToken(
+  serverUrl: string,
+  sessionToken: string,
+  vaultId: string,
+  customToken?: string,
+): Promise<{ ok: boolean; vaultId: string; syncToken: string }> {
+  return apiJson(
+    `${cleanBaseUrl(serverUrl)}/api/v1/me/vaults/${encodeURIComponent(vaultId)}/sync-token`,
+    { method: "POST", body: JSON.stringify({ syncToken: customToken }) },
+    sessionToken,
+  );
+}
+
+export async function changeOwnPassword(
+  serverUrl: string,
+  sessionToken: string,
+  oldPassword: string,
+  newPassword: string,
+): Promise<{ ok: boolean }> {
+  return apiJson(
+    `${cleanBaseUrl(serverUrl)}/api/v1/me/password`,
+    { method: "POST", body: JSON.stringify({ oldPassword, newPassword }) },
+    sessionToken,
+  );
+}
+
+export async function logoutAccount(serverUrl: string, sessionToken: string): Promise<void> {
+  await apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/auth/logout`, { method: "POST" }, sessionToken).catch(() => {});
+}
+
+// ── Admin Console APIs ───────────────────────────────────────────────────
+export async function fetchAdminOverview(serverUrl: string, sessionToken: string): Promise<AdminOverview> {
+  return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/admin/overview`, {}, sessionToken);
+}
+
+export async function fetchAdminUsers(serverUrl: string, sessionToken: string): Promise<{ users: CloudUser[] }> {
+  return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/admin/users`, {}, sessionToken);
+}
+
+export async function adminCreateUser(
+  serverUrl: string,
+  sessionToken: string,
+  params: { username: string; displayName?: string; password: string; role: UserRole; maxVaults?: number },
+): Promise<{ user: CloudUser }> {
+  return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/admin/users`, { method: "POST", body: JSON.stringify(params) }, sessionToken);
+}
+
+export async function adminUpdateUser(
+  serverUrl: string,
+  sessionToken: string,
+  userId: string,
+  patch: { displayName?: string; role?: UserRole; disabled?: boolean; maxVaults?: number; maxSnapshots?: number; resetPassword?: string },
+): Promise<{ user: CloudUser }> {
+  return apiJson(
+    `${cleanBaseUrl(serverUrl)}/api/v1/admin/users/${encodeURIComponent(userId)}`,
+    { method: "PATCH", body: JSON.stringify(patch) },
+    sessionToken,
+  );
+}
+
+export async function adminDeleteUser(serverUrl: string, sessionToken: string, userId: string): Promise<void> {
+  await apiJson(
+    `${cleanBaseUrl(serverUrl)}/api/v1/admin/users/${encodeURIComponent(userId)}`,
+    { method: "DELETE" },
+    sessionToken,
+  );
+}
+
+export async function fetchAdminVaults(serverUrl: string, sessionToken: string): Promise<{ vaults: CloudVaultMeta[] }> {
+  return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/admin/vaults`, {}, sessionToken);
+}
+
+export async function adminAssignVault(
+  serverUrl: string,
+  sessionToken: string,
+  vaultId: string,
+  ownerUserId: string,
+): Promise<void> {
+  await apiJson(
+    `${cleanBaseUrl(serverUrl)}/api/v1/admin/vaults/${encodeURIComponent(vaultId)}/assign`,
+    { method: "POST", body: JSON.stringify({ ownerUserId }) },
+    sessionToken,
+  );
+}
+
+export async function adminDeleteVault(serverUrl: string, sessionToken: string, vaultId: string): Promise<void> {
+  await apiJson(
+    `${cleanBaseUrl(serverUrl)}/api/v1/admin/vaults/${encodeURIComponent(vaultId)}`,
+    { method: "DELETE" },
+    sessionToken,
+  );
+}
+
+export async function adminUpdateSettings(
+  serverUrl: string,
+  sessionToken: string,
+  settings: Partial<SystemSettings>,
+): Promise<{ settings: SystemSettings }> {
+  return apiJson(
+    `${cleanBaseUrl(serverUrl)}/api/v1/admin/settings`,
+    { method: "PUT", body: JSON.stringify(settings) },
+    sessionToken,
+  );
+}
+
+// ── E2EE Vault Read / Write / History ────────────────────────────────────
 export async function pullCloudVault(conn: SyncConnection): Promise<{ record: CloudVaultRecord; book: LedgerBook }> {
   const base = cleanBaseUrl(conn.serverUrl);
-  const res = await fetch(`${base}/api/v1/vaults/${encodeURIComponent(conn.vaultId)}`, {
-    headers: {
-      Authorization: `Bearer ${conn.syncToken}`,
-    },
-  });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(body.error || `拉取失败 (HTTP ${res.status})`);
-  }
-  const record = body as CloudVaultRecord;
+  const record = await apiJson<CloudVaultRecord>(
+    `${base}/api/v1/vaults/${encodeURIComponent(conn.vaultId)}`,
+    {},
+    authTokenOf(conn),
+  );
   const book = await decryptCx2ToBook(record.cipherText, conn.passphrase);
   return { record, book };
 }
@@ -71,12 +312,12 @@ export async function pushCloudVault(
     method: "PUT",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${conn.syncToken}`,
+      Authorization: `Bearer ${authTokenOf(conn)}`,
     },
     body: JSON.stringify({
       format: "chaoxi.encrypted_backup.v2",
       updatedAt: updatedBook.updatedAt,
-      clientDevice: "Web · 知账工作台",
+      clientDevice: conn.user ? `Web · ${conn.user.displayName}` : "Web · 知账工作台",
       entryCount: updatedBook.entries.length,
       expectedVersion,
       force,
@@ -95,22 +336,20 @@ export async function pushCloudVault(
 
 export async function listVaultHistory(conn: SyncConnection): Promise<{ currentVersion: number; snapshots: CloudSnapshotMeta[] }> {
   const base = cleanBaseUrl(conn.serverUrl);
-  const res = await fetch(`${base}/api/v1/vaults/${encodeURIComponent(conn.vaultId)}/history`, {
-    headers: { Authorization: `Bearer ${conn.syncToken}` },
-  });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.error || `获取历史失败 (HTTP ${res.status})`);
-  return body;
+  return apiJson(
+    `${base}/api/v1/vaults/${encodeURIComponent(conn.vaultId)}/history`,
+    {},
+    authTokenOf(conn),
+  );
 }
 
 export async function restoreVaultSnapshot(conn: SyncConnection, version: number): Promise<{ record: CloudVaultRecord; book: LedgerBook }> {
   const base = cleanBaseUrl(conn.serverUrl);
-  const res = await fetch(`${base}/api/v1/vaults/${encodeURIComponent(conn.vaultId)}/history/${version}`, {
-    headers: { Authorization: `Bearer ${conn.syncToken}` },
-  });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.error || `恢复快照失败 (HTTP ${res.status})`);
-  const record = body as CloudVaultRecord;
+  const record = await apiJson<CloudVaultRecord>(
+    `${base}/api/v1/vaults/${encodeURIComponent(conn.vaultId)}/history/${version}`,
+    {},
+    authTokenOf(conn),
+  );
   const book = await decryptCx2ToBook(record.cipherText, conn.passphrase);
   return { record, book };
 }

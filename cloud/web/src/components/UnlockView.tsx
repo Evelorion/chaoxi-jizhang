@@ -1,8 +1,33 @@
-import React, { useState } from "react";
-import { ArrowRight, Cloud, FileUp, KeyRound, Lock, PlusCircle, ShieldCheck, Smartphone, Sparkles } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import {
+  ArrowRight,
+  Cloud,
+  Crown,
+  FileUp,
+  KeyRound,
+  Lock,
+  PlusCircle,
+  ShieldCheck,
+  Smartphone,
+  Sparkles,
+  UserPlus,
+  Users,
+} from "lucide-react";
 import type { LedgerBook } from "../types/ledger";
 import { createEmptyBook } from "../types/ledger";
-import { checkServerHealth, pullCloudVault, pushCloudVault, type SyncConnection } from "../lib/syncApi";
+import {
+  checkServerHealth,
+  fetchAuthBootstrap,
+  loginAccount,
+  pullCloudVault,
+  pushCloudVault,
+  registerAccount,
+  setupAdminAccount,
+  type BootstrapStatus,
+  type CloudUser,
+  type CloudVaultMeta,
+  type SyncConnection,
+} from "../lib/syncApi";
 import { parseBackupFileJson } from "../lib/vaultCipher";
 import { t, type WebLang } from "../lib/i18n";
 
@@ -13,14 +38,31 @@ interface Props {
 }
 
 export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) => {
-  const [mode, setMode] = useState<"cloud" | "file">("cloud");
+  const [mode, setMode] = useState<"account" | "token" | "file">("account");
   const [serverUrl, setServerUrl] = useState(
     () => localStorage.getItem("zz_server_url") || window.location.origin,
   );
+  const [bootstrap, setBootstrap] = useState<BootstrapStatus | null>(null);
+  const [accountAction, setAccountAction] = useState<"login" | "register" | "setup-admin">("login");
+
+  // Account fields
+  const [username, setUsername] = useState(() => localStorage.getItem("zz_username") || "");
+  const [displayName, setDisplayName] = useState("");
+  const [password, setPassword] = useState("");
+
+  // Authenticated session awaiting E2EE vault unlock (lets user pick vault or retry passphrase without re-logging in)
+  const [authedSession, setAuthedSession] = useState<{
+    sessionToken: string;
+    user: CloudUser;
+    vaults: CloudVaultMeta[];
+  } | null>(null);
+
+  // Direct token / E2EE passphrase fields
   const [vaultId, setVaultId] = useState(() => localStorage.getItem("zz_vault_id") || "my-ledger");
   const [syncToken, setSyncToken] = useState("");
-  const [passphrase, setPassphrase] = useState("");
+  const [passphrase, setPassphrase] = useState(() => sessionStorage.getItem("zz_e2ee_pass") || "");
   const [createNew, setCreateNew] = useState(false);
+
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
@@ -30,6 +72,118 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
   const isLocalHost =
     window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost";
   const hasWebCrypto = Boolean(globalThis.crypto?.subtle);
+
+  useEffect(() => {
+    let alive = true;
+    fetchAuthBootstrap(serverUrl)
+      .then((b) => {
+        if (!alive) return;
+        setBootstrap(b);
+        if (!b.initialized) {
+          setAccountAction("setup-admin");
+        } else if (accountAction === "setup-admin") {
+          setAccountAction("login");
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [serverUrl]);
+
+  const enterWorkspaceWithConn = async (conn: SyncConnection, shouldCreateIfMissing: boolean) => {
+    localStorage.setItem("zz_server_url", conn.serverUrl);
+    localStorage.setItem("zz_vault_id", conn.vaultId);
+    if (conn.user) localStorage.setItem("zz_username", conn.user.username);
+    if (conn.sessionToken) localStorage.setItem("zz_session_token", conn.sessionToken);
+    if (conn.passphrase) sessionStorage.setItem("zz_e2ee_pass", conn.passphrase);
+
+    try {
+      const { record, book } = await pullCloudVault(conn);
+      onUnlock(book, conn, record.version);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "解密失败";
+      if (shouldCreateIfMissing && (msg.includes("404") || msg.includes("not found"))) {
+        const freshBook = createEmptyBook();
+        freshBook.settings.cloudSyncEnabled = true;
+        freshBook.settings.cloudServerUrl = conn.serverUrl;
+        freshBook.settings.cloudVaultId = conn.vaultId;
+        if (conn.user?.displayName) freshBook.settings.userName = conn.user.displayName;
+        const pushed = await pushCloudVault(conn, freshBook, null);
+        onUnlock(freshBook, conn, pushed.record?.version ?? 1);
+        return;
+      }
+      throw err;
+    }
+  };
+
+  const handleAccountSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    setStatus("");
+
+    if (passphrase.length < 4) {
+      setError("请输入至少 4 位的端到端加密口令（由你本地保管，服务端不存储也不验证该口令）");
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const base = serverUrl.trim() || window.location.origin;
+      let sessionData = authedSession;
+
+      if (!sessionData) {
+        if (!username.trim() || password.length < 6) {
+          setError("请输入用户名（3+位）和登录密码（6+位）");
+          setBusy(false);
+          return;
+        }
+        if (accountAction === "setup-admin") {
+          sessionData = await setupAdminAccount(base, {
+            username: username.trim(),
+            displayName: displayName.trim() || undefined,
+            password,
+          });
+        } else if (accountAction === "register") {
+          sessionData = await registerAccount(base, {
+            username: username.trim(),
+            displayName: displayName.trim() || undefined,
+            password,
+          });
+        } else {
+          sessionData = await loginAccount(base, username.trim(), password);
+        }
+        setAuthedSession(sessionData);
+      }
+
+      const chosenVaultId =
+        authedSession && vaultId.trim()
+          ? vaultId.trim()
+          : sessionData.vaults[0]?.vaultId || sessionData.user.defaultVaultId;
+      setVaultId(chosenVaultId);
+
+      const existsOnCloud = sessionData.vaults.some((v) => v.vaultId === chosenVaultId);
+      const conn: SyncConnection = {
+        serverUrl: base,
+        vaultId: chosenVaultId,
+        syncToken: "",
+        passphrase,
+        sessionToken: sessionData.sessionToken,
+        user: sessionData.user,
+      };
+
+      await enterWorkspaceWithConn(conn, !existsOnCloud);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "登录或解密失败";
+      if (authedSession) {
+        setError(`账号已登录（${authedSession.user.username}），但本地解密失败：${msg}。若换了加密口令或需新建账本，可修改上方账本 ID 或口令重试。`);
+      } else {
+        setError(msg);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const unlockWithParams = async (conn: SyncConnection, shouldCreate: boolean) => {
     setError("");
@@ -49,9 +203,6 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
 
     setBusy(true);
     try {
-      localStorage.setItem("zz_server_url", conn.serverUrl);
-      localStorage.setItem("zz_vault_id", conn.vaultId);
-
       if (shouldCreate) {
         const freshBook = createEmptyBook();
         freshBook.settings.cloudSyncEnabled = true;
@@ -59,32 +210,17 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
         freshBook.settings.cloudVaultId = conn.vaultId;
         const pushed = await pushCloudVault(conn, freshBook, null);
         if (pushed.conflict) {
-          throw new Error(
-            t(
-              lang,
-              "该账本 ID 已存在，请直接点击「解锁已有账本」。",
-              "Vault already exists on server. Click 'Pull & Decrypt' instead.",
-              "この台帳 ID は既に存在します。取得して復号してください。",
-            ),
-          );
+          throw new Error("该账本 ID 已存在，请直接拉取解密。");
         }
         onUnlock(freshBook, conn, pushed.record?.version ?? 1);
       } else {
-        const { record, book } = await pullCloudVault(conn);
-        onUnlock(book, conn, record.version);
+        await enterWorkspaceWithConn(conn, false);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "解锁失败";
       if (!shouldCreate && (msg.includes("not found") || msg.includes("404"))) {
         setOfferCreateOnMissing(true);
-        setError(
-          t(
-            lang,
-            `云端尚无账本「${conn.vaultId}」。如果是首次使用，请点击上方「立即新建」按钮初始化。`,
-            `Vault "${conn.vaultId}" does not exist yet. Click "Create Vault" above to initialize it.`,
-            `クラウド上に「${conn.vaultId}」が見つかりません。上の「新規作成」から初期化できます。`,
-          ),
-        );
+        setError(`云端尚无账本「${conn.vaultId}」。如果是首次使用，请点击下方「立即新建」。`);
       } else {
         setError(msg);
       }
@@ -113,26 +249,17 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
       syncToken: "demo2026",
       passphrase: "demo2026",
     };
-    setServerUrl(demoConn.serverUrl);
-    setVaultId(demoConn.vaultId);
-    setSyncToken(demoConn.syncToken);
-    setPassphrase(demoConn.passphrase);
-    setCreateNew(false);
     await unlockWithParams(demoConn, false);
   };
+
   const handleTest = async () => {
     setError("");
     setStatus("");
     try {
       const h = await checkServerHealth(serverUrl);
-      setStatus(
-        t(
-          lang,
-          `节点在线（协议 ${h.protocol || "cx2-e2ee"}）`,
-          `Node online (${h.protocol || "cx2-e2ee"})`,
-          `接続確認（${h.protocol || "cx2-e2ee"}）`,
-        ),
-      );
+      const b = await fetchAuthBootstrap(serverUrl).catch(() => null);
+      if (b) setBootstrap(b);
+      setStatus(`节点在线（协议 ${h.protocol || "cx2-e2ee"}）`);
     } catch (e) {
       setError(e instanceof Error ? e.message : "连接失败");
     }
@@ -148,7 +275,7 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
     } catch (err) {
       if (err instanceof Error && err.message === "NEEDS_PASSPHRASE") {
         setPendingJson(text);
-        setStatus(t(lang, "检测到 cx2 加密备份，请输入口令解锁。", "Encrypted cx2 backup detected. Enter passphrase.", "暗号化 cx2 バックアップです。パスコードを入力してください。"));
+        setStatus("检测到 cx2 加密备份，请输入口令解锁。");
       } else {
         setError(err instanceof Error ? err.message : "无法解析文件");
       }
@@ -199,48 +326,38 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
             }}
           >
             <ShieldCheck size={14} />
-            Zero-Knowledge E2EE · Protocol cx2
+            多角色云账号 · 零知识自动同步
           </div>
           <h1 style={{ fontSize: "clamp(28px, 3vw, 38px)", lineHeight: 1.18, margin: "0 0 14px", letterSpacing: "-0.03em" }}>
-            {t(
-              lang,
-              "手机自动记账，云端零知识密文直达浏览器",
-              "Zero-Knowledge Ledger Sync across Android & Web",
-              "スマホ自動記帳とゼロ知識クラウド同期",
-            )}
+            账号管权限与同步，端到端密钥服务端完全不管
           </h1>
           <p style={{ fontSize: 14.5, lineHeight: 1.65, color: "rgba(226,232,240,0.84)", margin: 0 }}>
-            {t(
-              lang,
-              "每一笔账单在端侧通过 PBKDF2-SHA256 (210,000 次) + AES-256-GCM 本地封装为 cx2 密文；自托管云服务器只见盲文密块与版本号，解密只发生在你的浏览器内存中。",
-              "Your ledger is encrypted locally with PBKDF2-SHA256 (210k iterations) + AES-256-GCM before ever touching your self-hosted cloud server.",
-              "すべての明細は端末内で AES-256-GCM 暗号化されてから送信され、復号はブラウザ内のみで完結します。",
-            )}
+            支持管理员（具备普通用户全部账本功能 + 系统运维控制台）与普通用户账号。只要有新流水或新同步库，云端自动合并同步，AES-256-GCM 加解密口令始终仅保存在你的设备本地。
           </p>
           <div className="showcase-floating-pills">
-            <span className="float-pill">☕ 瑞幸咖啡 · -¥16.90</span>
-            <span className="float-pill">🚇 港铁八达通 · -HK$34.00</span>
-            <span className="float-pill">💼 薪资入账 · +¥18,500</span>
+            <span className="float-pill">👑 管理员账号 + 全量个人账本</span>
+            <span className="float-pill">🔄 变更/新库自动合并同步</span>
+            <span className="float-pill">🔐 密钥不上云服务端不管</span>
           </div>
         </div>
 
         <div style={{ position: "relative", display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, maxWidth: 500 }}>
           <div className="showcase-card">
             <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 700, marginBottom: 6 }}>
-              <Smartphone size={15} color="#5eead4" />
-              Android ↔ Web 双向合并
+              <Users size={15} color="#5eead4" />
+              管理员 &amp; 普通用户隔离
             </div>
             <div style={{ fontSize: 12, color: "rgba(226,232,240,0.72)", lineHeight: 1.5 }}>
-              支持微信/支付宝/银行卡抓单与 Web 端记账、预算、多币种自动并集去重。
+              管理员可管理用户、配额、设备归属与审计日志，但无法解密普通用户的私有密文账本。
             </div>
           </div>
           <div className="showcase-card">
             <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 700, marginBottom: 6 }}>
-              <KeyRound size={15} color="#93c5fd" />
-              12 版历史密文快照
+              <Smartphone size={15} color="#93c5fd" />
+              手机端推新库自动认领
             </div>
             <div style={{ fontSize: 12, color: "rgba(226,232,240,0.72)", lineHeight: 1.5 }}>
-              每次加密推送均自动保留版本轨迹，随时可回滚校验或导出 .json。
+              手机新推送上来的密文版本会在工作台自动检测拉取并合并，兼容原有 Sync Token。
             </div>
           </div>
         </div>
@@ -251,10 +368,12 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
             <div>
               <h2 style={{ margin: 0, fontSize: 20, fontWeight: 800, letterSpacing: "-0.02em" }}>
-                {t(lang, "解锁云端账本", "Unlock Cloud Vault", "ボールトを解除")}
+                {accountAction === "setup-admin" && mode === "account"
+                  ? "初始化管理员账号"
+                  : t(lang, "登录知账工作台", "Unlock Cloud Vault", "ボールトを解除")}
               </h2>
               <div style={{ fontSize: 12.5, color: "var(--muted)", marginTop: 3 }}>
-                {t(lang, "连接自托管同步节点或本地加密备份", "Connect self-hosted node or open .json", "同期サーバー接続またはファイル復元")}
+                账号认证归服务端 · 加密密钥永远留在本地
               </div>
             </div>
             <div className="seg-control">
@@ -268,112 +387,157 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
 
           {!hasWebCrypto && (
             <div className="badge badge-warn" style={{ padding: "10px 12px", borderRadius: 12, whiteSpace: "normal", lineHeight: 1.45 }}>
-              当前浏览器未启用 WebCrypto：若你在本机访问，请使用{" "}
-              <strong className="mono">http://127.0.0.1:8787</strong> 或{" "}
-              <strong className="mono">http://localhost:8787</strong>；公网请通过 HTTPS 域名访问。
+              当前浏览器未启用 WebCrypto：本机请用 <strong className="mono">http://localhost:8787</strong>；公网请配置 HTTPS。
             </div>
           )}
 
-          <div className="tabs-pill">
-            <button type="button" className={`tab-pill ${mode === "cloud" ? "active" : ""}`} onClick={() => setMode("cloud")}>
-              <Cloud size={14} style={{ verticalAlign: "-2px", marginRight: 6 }} />
-              {t(lang, "云端密文连接", "Cloud Sync", "クラウド連携")}
+          <div className="tabs-pill" style={{ gridTemplateColumns: "repeat(3, 1fr)" }}>
+            <button type="button" className={`tab-pill ${mode === "account" ? "active" : ""}`} onClick={() => setMode("account")}>
+              <Users size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+              账号登录
+            </button>
+            <button type="button" className={`tab-pill ${mode === "token" ? "active" : ""}`} onClick={() => setMode("token")}>
+              <Cloud size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+              令牌直连
             </button>
             <button type="button" className={`tab-pill ${mode === "file" ? "active" : ""}`} onClick={() => setMode("file")}>
-              <FileUp size={14} style={{ verticalAlign: "-2px", marginRight: 6 }} />
-              {t(lang, "本地备份打开", "Local File", "ローカル復元")}
+              <FileUp size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+              本地文件
             </button>
           </div>
 
-          {mode === "cloud" ? (
-            <form onSubmit={handleCloudSubmit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <div className="field">
-                <label>{t(lang, "云端服务地址", "Server URL", "サーバー URL")}</label>
+          {mode === "account" && (
+            <form onSubmit={handleAccountSubmit} style={{ display: "flex", flexDirection: "column", gap: 11 }}>
+              {bootstrap && !bootstrap.initialized && (
+                <div className="badge badge-ok" style={{ padding: "8px 11px", borderRadius: 10, whiteSpace: "normal", justifyContent: "flex-start" }}>
+                  <Crown size={14} />
+                  当前节点尚未设置管理员，请先创建首个管理员账号（含全套记账与管理权限）。
+                </div>
+              )}
+
+              {bootstrap?.initialized && !authedSession && (
                 <div style={{ display: "flex", gap: 8 }}>
-                  <input
-                    className="input mono"
-                    value={serverUrl}
-                    onChange={(e) => setServerUrl(e.target.value)}
-                    placeholder="https://your-domain.com"
-                  />
-                  <button type="button" className="btn" onClick={handleTest}>
-                    {t(lang, "测速连接", "Test", "接続確認")}
+                  <button
+                    type="button"
+                    className={`btn ${accountAction === "login" ? "btn-primary" : ""}`}
+                    style={{ flex: 1 }}
+                    onClick={() => setAccountAction("login")}
+                  >
+                    登录账号（管理员/普通）
                   </button>
+                  {bootstrap.allowSelfRegistration && (
+                    <button
+                      type="button"
+                      className={`btn ${accountAction === "register" ? "btn-primary" : ""}`}
+                      style={{ flex: 1 }}
+                      onClick={() => setAccountAction("register")}
+                    >
+                      <UserPlus size={14} /> 注册普通账号
+                    </button>
+                  )}
                 </div>
-              </div>
-
-              <div className="grid-2" style={{ gap: 10 }}>
-                <div className="field">
-                  <label>{t(lang, "账本 ID", "Vault ID", "台帳 ID")}</label>
-                  <input
-                    className="input mono"
-                    value={vaultId}
-                    onChange={(e) => setVaultId(e.target.value)}
-                    placeholder="my-ledger"
-                  />
-                </div>
-                <div className="field">
-                  <label>{t(lang, "访问令牌 (Token)", "Sync Token", "アクセストークン")}</label>
-                  <input
-                    className="input"
-                    type="password"
-                    value={syncToken}
-                    onChange={(e) => setSyncToken(e.target.value)}
-                    placeholder="••••••"
-                  />
-                </div>
-              </div>
+              )}
 
               <div className="field">
-                <label>{t(lang, "端到端加密口令 (不上传服务器)", "E2EE Passphrase (client-only)", "暗号化パスコード")}</label>
+                <label>云端服务地址</label>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <input className="input mono" value={serverUrl} onChange={(e) => setServerUrl(e.target.value)} />
+                  <button type="button" className="btn" onClick={handleTest}>测速</button>
+                </div>
+              </div>
+
+              {!authedSession ? (
+                <>
+                  <div className="grid-2" style={{ gap: 10 }}>
+                    <div className="field">
+                      <label>用户名</label>
+                      <input
+                        className="input"
+                        value={username}
+                        onChange={(e) => setUsername(e.target.value)}
+                        placeholder={accountAction === "setup-admin" ? "admin" : "输入用户名"}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>登录密码 (6+位)</label>
+                      <input
+                        className="input"
+                        type="password"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="••••••"
+                      />
+                    </div>
+                  </div>
+                  {(accountAction === "register" || accountAction === "setup-admin") && (
+                    <div className="field">
+                      <label>显示昵称（可选）</label>
+                      <input
+                        className="input"
+                        value={displayName}
+                        onChange={(e) => setDisplayName(e.target.value)}
+                        placeholder={accountAction === "setup-admin" ? "系统管理员" : "如：小陈"}
+                      />
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div style={{ padding: "10px 12px", borderRadius: 12, background: "var(--surface-2)", border: "1px solid var(--border)" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                    <span style={{ fontSize: 13, fontWeight: 700 }}>
+                      {authedSession.user.role === "admin" ? "👑 管理员" : "👤 普通用户"}：{authedSession.user.displayName} (@{authedSession.user.username})
+                    </span>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: "3px 8px", fontSize: 11.5 }}
+                      onClick={() => setAuthedSession(null)}
+                    >
+                      切换账号
+                    </button>
+                  </div>
+                  <div className="field">
+                    <label>选择或输入账本 ID（会自动检测名下新库）</label>
+                    {authedSession.vaults.length > 0 ? (
+                      <select className="select mono" value={vaultId} onChange={(e) => setVaultId(e.target.value)}>
+                        {authedSession.vaults.map((v) => (
+                          <option key={v.vaultId} value={v.vaultId}>
+                            {v.vaultId} (v{v.version} · {v.entryCount} 笔)
+                          </option>
+                        ))}
+                        <option value={authedSession.user.defaultVaultId}>新建/指定：{authedSession.user.defaultVaultId}</option>
+                      </select>
+                    ) : (
+                      <input className="input mono" value={vaultId} onChange={(e) => setVaultId(e.target.value)} />
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div className="field">
+                <label>本地端到端加密口令（服务端不管/不保存，仅本机加解密）</label>
                 <input
                   className="input"
                   type="password"
                   value={passphrase}
                   onChange={(e) => setPassphrase(e.target.value)}
-                  placeholder={t(lang, "输入加密口令以在浏览器本地解密", "Enter passphrase to decrypt locally", "復号パスコードを入力")}
+                  placeholder="输入你的本地 E2EE 解密口令（新账本则自动用此口令加密创建）"
                 />
               </div>
 
-              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "var(--muted)", cursor: "pointer" }}>
-                <input type="checkbox" checked={createNew} onChange={(e) => setCreateNew(e.target.checked)} />
-                <span>{t(lang, "首次使用该账本 ID：初始化云端空白加密保险库", "First time: initialize empty cloud vault", "新規作成してアップロード")}</span>
-              </label>
-
               <button className="btn btn-primary" type="submit" disabled={busy} style={{ padding: "12px 16px", marginTop: 4, width: "100%" }}>
-                {createNew ? <PlusCircle size={16} /> : <Lock size={16} />}
+                {accountAction === "setup-admin" ? <Crown size={16} /> : <Lock size={16} />}
                 <span>
                   {busy
-                    ? t(lang, "正在本地 PBKDF2 派生密钥…", "Deriving AES-256 key…", "鍵導出中…")
-                    : createNew
-                      ? t(lang, "创建并加密上传", "Create & Encrypt", "作成して暗号化")
-                      : t(lang, "拉取并在浏览器本地解密", "Pull & Decrypt Locally", "取得して復号")}
+                    ? "正在验证并本地派生加密密钥…"
+                    : accountAction === "setup-admin"
+                      ? "初始化管理员并进入工作台"
+                      : accountAction === "register"
+                        ? "注册并初始化云端账本"
+                        : "登录并自动同步解锁"}
                 </span>
-                {!busy && !createNew && <ArrowRight size={15} />}
+                {!busy && <ArrowRight size={15} />}
               </button>
-
-              {offerCreateOnMissing && (
-                <button
-                  type="button"
-                  className="btn btn-soft"
-                  disabled={busy}
-                  onClick={() =>
-                    unlockWithParams(
-                      {
-                        serverUrl: serverUrl.trim() || window.location.origin,
-                        vaultId: vaultId.trim(),
-                        syncToken: syncToken.trim(),
-                        passphrase,
-                      },
-                      true,
-                    )
-                  }
-                  style={{ width: "100%", padding: "10px 14px" }}
-                >
-                  <PlusCircle size={15} />
-                  {t(lang, `立即新建「${vaultId.trim()}」云端加密账本`, `Create Vault "${vaultId.trim()}" Now`, `「${vaultId.trim()}」を新規作成`)}
-                </button>
-              )}
 
               {isLocalHost && (
                 <button
@@ -384,35 +548,76 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
                   style={{ width: "100%", padding: "9px 14px", fontSize: 12.5 }}
                 >
                   <Sparkles size={14} color="var(--primary)" />
-                  {t(lang, "一键进入本地演示账本 (demo-ledger)", "Try Local Demo Vault (demo-ledger)", "デモ台帳でプレビュー (demo-ledger)")}
+                  一键进入本地演示账本 (demo-ledger)
                 </button>
               )}
             </form>
-          ) : (
+          )}
+
+          {mode === "token" && (
+            <form onSubmit={handleCloudSubmit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div className="field">
+                <label>云端服务地址</label>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <input className="input mono" value={serverUrl} onChange={(e) => setServerUrl(e.target.value)} />
+                  <button type="button" className="btn" onClick={handleTest}>测速</button>
+                </div>
+              </div>
+              <div className="grid-2" style={{ gap: 10 }}>
+                <div className="field">
+                  <label>账本 ID</label>
+                  <input className="input mono" value={vaultId} onChange={(e) => setVaultId(e.target.value)} />
+                </div>
+                <div className="field">
+                  <label>访问令牌 (Sync Token)</label>
+                  <input className="input" type="password" value={syncToken} onChange={(e) => setSyncToken(e.target.value)} />
+                </div>
+              </div>
+              <div className="field">
+                <label>端到端加密口令 (仅本机加解密)</label>
+                <input className="input" type="password" value={passphrase} onChange={(e) => setPassphrase(e.target.value)} />
+              </div>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "var(--muted)", cursor: "pointer" }}>
+                <input type="checkbox" checked={createNew} onChange={(e) => setCreateNew(e.target.checked)} />
+                <span>首次使用该账本 ID：初始化云端空白加密保险库</span>
+              </label>
+              <button className="btn btn-primary" type="submit" disabled={busy} style={{ padding: "12px 16px", width: "100%" }}>
+                {createNew ? <PlusCircle size={16} /> : <Lock size={16} />}
+                <span>{busy ? "正在本地派生密钥…" : createNew ? "创建并加密上传" : "拉取并本地解密"}</span>
+              </button>
+              {offerCreateOnMissing && (
+                <button
+                  type="button"
+                  className="btn btn-soft"
+                  disabled={busy}
+                  onClick={() =>
+                    unlockWithParams(
+                      { serverUrl: serverUrl.trim() || window.location.origin, vaultId: vaultId.trim(), syncToken: syncToken.trim(), passphrase },
+                      true,
+                    )
+                  }
+                  style={{ width: "100%" }}
+                >
+                  <PlusCircle size={15} /> 立即新建「{vaultId.trim()}」云端账本
+                </button>
+              )}
+            </form>
+          )}
+
+          {mode === "file" && (
             <form onSubmit={handleFileDecrypt} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <div className="field">
-                <label>{t(lang, "选择知账导出文件 (.json)", "Select ZhiZhang backup (.json)", "バックアップ (.json) を選択")}</label>
-                <input
-                  className="input"
-                  type="file"
-                  accept=".json,application/json"
-                  onChange={(e) => handleFilePick(e.target.files?.[0])}
-                />
+                <label>选择知账导出文件 (.json)</label>
+                <input className="input" type="file" accept=".json,application/json" onChange={(e) => handleFilePick(e.target.files?.[0])} />
               </div>
               {pendingJson && (
                 <>
                   <div className="field">
-                    <label>{t(lang, "备份加密口令", "Backup Passphrase", "バックアップパスコード")}</label>
-                    <input
-                      className="input"
-                      type="password"
-                      value={passphrase}
-                      onChange={(e) => setPassphrase(e.target.value)}
-                    />
+                    <label>备份加密口令</label>
+                    <input className="input" type="password" value={passphrase} onChange={(e) => setPassphrase(e.target.value)} />
                   </div>
                   <button className="btn btn-primary" type="submit" disabled={busy} style={{ width: "100%", padding: "12px 16px" }}>
-                    <Sparkles size={16} />
-                    {t(lang, "本地解密并进入工作台", "Decrypt & Open", "復号して開く")}
+                    <KeyRound size={16} /> 本地解密并进入工作台
                   </button>
                 </>
               )}

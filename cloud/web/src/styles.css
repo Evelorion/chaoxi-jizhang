@@ -1048,8 +1048,8 @@ button, input, select, textarea {
     left: 0;
     right: 0;
     bottom: 0;
-    display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    display: flex;
+    justify-content: space-around;
     background: color-mix(in srgb, var(--surface) 92%, transparent);
     backdrop-filter: blur(16px);
     border-top: 1px solid var(--border);
@@ -1057,6 +1057,7 @@ button, input, select, textarea {
     z-index: 50;
   }
   .mobile-nav button {
+    flex: 1;
     border: 0;
     background: transparent;
     color: var(--muted);
@@ -1271,4 +1272,32 @@ button, input, select, textarea {
   backdrop-filter: blur(12px);
   border: 1px solid var(--primary);
   box-shadow: var(--shadow-md);
+}
+
+.admin-kpi {
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.admin-kpi-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.admin-kpi-val {
+  font-size: 24px;
+  font-weight: 800;
+  margin-top: 6px;
+}
+
+.admin-kpi-sub {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 4px;
 }
