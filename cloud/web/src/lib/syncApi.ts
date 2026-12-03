@@ -27,6 +27,15 @@ export interface PasskeyItem {
   lastUsedAt: string;
 }
 
+export interface SessionItem {
+  id: string;
+  userAgent: string;
+  ip: string;
+  createdAt: string;
+  expiresAt: string;
+  isCurrent: boolean;
+}
+
 export interface SecuritySummary {
   totpEnabled: boolean;
   recoveryRemaining: number;
@@ -283,6 +292,18 @@ export async function adminResetUser2fa(serverUrl: string, sessionToken: string,
     { method: "POST" },
     sessionToken,
   );
+}
+
+export async function fetchMySessions(serverUrl: string, sessionToken: string): Promise<{ sessions: SessionItem[] }> {
+  return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/me/sessions`, {}, sessionToken);
+}
+
+export async function revokeOtherSessions(serverUrl: string, sessionToken: string): Promise<void> {
+  await apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/me/sessions/revoke-others`, { method: "POST" }, sessionToken);
+}
+
+export async function revokeSingleSession(serverUrl: string, sessionToken: string, id: string): Promise<void> {
+  await apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/me/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }, sessionToken);
 }
 
 export async function registerAccount(
