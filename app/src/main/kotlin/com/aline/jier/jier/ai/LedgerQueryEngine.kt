@@ -468,6 +468,7 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
             }
         }.distinctBy { it.label }
 
+        val perfSummary = LlamaJniBridge.lastPerfSummary()
         val brainNote = buildString {
             when {
                 typoCorrected != null -> append("纠偏「$question → $typoCorrected」")
@@ -477,6 +478,7 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
                 else -> append("千问大脑检索")
             }
             if (matchedEntries.isNotEmpty()) append(" · 关联 ${matchedEntries.size} 笔流水")
+            if (perfSummary.isNotBlank()) append(" · $perfSummary")
         }
 
         return ChatAnswerResult(

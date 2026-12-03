@@ -9,9 +9,17 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -322,17 +330,47 @@ fun AskAiScreen(
 
             if (uiState.aiQueryLoading) {
                 item(key = "typing") {
+                    val pulseTransition = rememberInfiniteTransition(label = "aiWarmingPulse")
+                    val pulseScale by pulseTransition.animateFloat(
+                        initialValue = 0.78f,
+                        targetValue = 1.25f,
+                        animationSpec = infiniteRepeatable(tween(750), RepeatMode.Reverse),
+                        label = "pulseScale",
+                    )
                     Surface(
                         shape = RoundedCornerShape(18.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                            Text("正在检索账本并整理回答…", style = MaterialTheme.typography.bodySmall)
+                            Box(
+                                modifier = Modifier
+                                    .size(9.dp)
+                                    .scale(pulseScale)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primary),
+                            )
+                            Text(
+                                text = if (aiModelReady) {
+                                    tr(
+                                        "检索真实账本 · 千问首字预热中…",
+                                        "Grounding ledger · Warming Qwen…",
+                                        "家計簿照合中・Qwen 準備中…",
+                                    )
+                                } else {
+                                    tr(
+                                        "正在本地秒算账本…",
+                                        "Computing locally…",
+                                        "ローカル集計中…",
+                                    )
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                     }
                 }
@@ -516,7 +554,7 @@ private fun ChatBubble(
                     if (timeStr.isNotEmpty()) {
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = if (isUser) timeStr else "$timeStr · ${if (message.usedRuleFastPath) "本地规则直达" else "千问 Qwen3 大脑"}",
+                            text = if (isUser) timeStr else "$timeStr · ${if (message.usedRuleFastPath) "⚡ 本地秒算" else "✦ Qwen 推理"}",
                             style = MaterialTheme.typography.labelSmall,
                             color = if (isUser) MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.75f)
                             else MaterialTheme.colorScheme.onSurfaceVariant,
