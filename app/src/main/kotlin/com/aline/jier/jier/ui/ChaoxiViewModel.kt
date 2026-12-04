@@ -1357,11 +1357,8 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
             masterKey = effectiveMasterKey,
         )
         val currentVault = _uiState.value.book.settings.cloudVaultId.trim()
-        val chosenVault = if (currentVault.isNotBlank() && currentVault != "my-ledger" && (auth.vaultIds.isEmpty() || currentVault in auth.vaultIds)) {
-            currentVault
-        } else {
-            auth.defaultVaultId.ifBlank { auth.vaultIds.firstOrNull().orEmpty() }
-        }
+        val chosenVault = auth.defaultVaultId.ifBlank { auth.vaultIds.firstOrNull().orEmpty() }
+        val vaultChanged = currentVault != chosenVault
         val cleanUrl = serverUrl.trim().trimEnd('/')
         updateBook(triggerAutoSync = false) { prev ->
             prev.copy(
@@ -1369,6 +1366,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
                     cloudSyncEnabled = true,
                     cloudServerUrl = cleanUrl,
                     cloudVaultId = chosenVault,
+                    cloudLastSyncedVersion = if (vaultChanged) 0L else prev.settings.cloudLastSyncedVersion,
                 )
             )
         }
@@ -1394,6 +1392,29 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
         }
         if (chosenVault.isNotBlank() && effectiveMasterKey.isNotBlank()) {
             viewModelScope.launch {
+                // Merge any extra duplicate vaults under the same username before syncing to primary vault
+                if (auth.vaultIds.size > 1) {
+                    var merged = _uiState.value.book
+                    for (otherId in auth.vaultIds) {
+                        if (otherId == chosenVault) continue
+                        val pulled = cloudSync.pullAndMerge(
+                            serverUrl = cleanUrl,
+                            vaultId = otherId,
+                            syncToken = auth.sessionToken,
+                            passphrase = effectiveMasterKey,
+                            localBook = merged,
+                        )
+                        if (pulled.isSuccess) {
+                            merged = pulled.getOrThrow().mergedBook.copy(
+                                settings = merged.settings.copy(
+                                    cloudVaultId = chosenVault,
+                                    cloudLastSyncedVersion = merged.settings.cloudLastSyncedVersion,
+                                )
+                            )
+                        }
+                    }
+                    updateBook(triggerAutoSync = false) { merged }
+                }
                 runAutoCloudSync(
                     serverUrl = cleanUrl,
                     vaultId = chosenVault,

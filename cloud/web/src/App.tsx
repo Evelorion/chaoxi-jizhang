@@ -44,6 +44,7 @@ import {
 import {
   bindVaultToAccount,
   changeOwnPassword,
+  deleteMySecondaryVault,
   fetchMyVaults,
   listVaultHistory,
   logoutAccount,
@@ -136,6 +137,7 @@ export const App: React.FC = () => {
     return Number.isFinite(saved) && saved >= 0 ? saved : 15;
   });
   const [myVaults, setMyVaults] = useState<CloudVaultMeta[]>([]);
+  const otherVaultVersionsRef = React.useRef<Map<string, number>>(new Map());
   const [generatedSyncToken, setGeneratedSyncToken] = useState<string | null>(null);
   const [bindVaultId, setBindVaultId] = useState("");
   const [bindSyncToken, setBindSyncToken] = useState("");
@@ -404,12 +406,33 @@ export const App: React.FC = () => {
         }
         if (conn.sessionToken) {
           const mv = await fetchMyVaults(conn.serverUrl, conn.sessionToken);
+          let mergedExtra = false;
+          for (const v of mv.vaults) {
+            if (v.vaultId === conn.vaultId) continue;
+            const prevSeen = otherVaultVersionsRef.current.get(v.vaultId);
+            if (prevSeen === undefined || v.version > prevSeen) {
+              otherVaultVersionsRef.current.set(v.vaultId, v.version);
+              if (book && v.entryCount > 0) {
+                try {
+                  const pulled = await pullCloudVault({ ...conn, vaultId: v.vaultId });
+                  setBook((cur) => (cur ? mergeLedgerBooks(cur, pulled.book) : pulled.book));
+                  setDirty(true);
+                  mergedExtra = true;
+                } catch {
+                  // Different passphrase on external vault; ignore in silent auto-sync
+                }
+              }
+            }
+          }
+          if (mergedExtra) {
+            notify("已自动合并同账号下其他设备推送的新流水");
+          }
           setMyVaults((prev) => {
             if (prev.length > 0 && mv.vaults.length > prev.length) {
               const prevSet = new Set(prev.map((x) => x.vaultId));
               const newlyFound = mv.vaults.find((x) => !prevSet.has(x.vaultId));
               if (newlyFound) {
-                notify(`云端发现新同步账本「${newlyFound.vaultId}」，可在云端与安全页切换`);
+                notify(`云端发现新同步账本「${newlyFound.vaultId}」，已自动尝试合并`);
               }
             }
             return mv.vaults;
@@ -1422,7 +1445,9 @@ export const App: React.FC = () => {
 
                       {myVaults.length > 0 && (
                         <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
-                          <span style={{ fontSize: 12, color: "var(--muted)" }}>名下账本：</span>
+                          <span style={{ fontSize: 12, color: "var(--muted)" }}>
+                            {myVaults.length > 1 ? "检测到同名下多个账本：" : "当前唯一账号账本："}
+                          </span>
                           {myVaults.map((v) => (
                             <button
                               key={v.vaultId}
@@ -1444,33 +1469,86 @@ export const App: React.FC = () => {
                                   .catch((err) => notify(`切换账本失败（若该账本使用了独立口令，请重新输入口令）：${err instanceof Error ? err.message : ""}`, true));
                               }}
                             >
-                              {v.vaultId} (v{v.version})
+                              {v.vaultId} (v{v.version} · {v.entryCount}笔)
                             </button>
                           ))}
+                          {myVaults.length > 1 && conn.sessionToken && conn.user?.defaultVaultId && (
+                            <button
+                              type="button"
+                              className="btn btn-soft"
+                              style={{ padding: "4px 10px", fontSize: 12 }}
+                              disabled={syncBusy}
+                              onClick={() => {
+                                if (!conn.sessionToken || !conn.user?.defaultVaultId || !book) return;
+                                const primaryId = conn.user.defaultVaultId;
+                                setSyncBusy(true);
+                                void (async () => {
+                                  let mergedBook = book;
+                                  const mergedSecondaryIds: string[] = [];
+                                  for (const v of myVaults) {
+                                    if (v.vaultId === conn.vaultId) continue;
+                                    try {
+                                      const { book: otherBook } = await pullCloudVault({ ...conn, vaultId: v.vaultId });
+                                      mergedBook = mergeLedgerBooks(mergedBook, otherBook);
+                                      if (v.vaultId !== primaryId) mergedSecondaryIds.push(v.vaultId);
+                                    } catch {
+                                      // Skip if encrypted with a different manual passphrase
+                                    }
+                                  }
+                                  if (conn.vaultId !== primaryId) {
+                                    mergedSecondaryIds.push(conn.vaultId);
+                                  }
+                                  const primaryConn: SyncConnection = { ...conn, vaultId: primaryId };
+                                  const pushRes = await pushCloudVault(primaryConn, mergedBook, null, true);
+                                  const finalRec = pushRes.record;
+                                  for (const dupId of mergedSecondaryIds) {
+                                    await deleteMySecondaryVault(conn.serverUrl, conn.sessionToken!, dupId).catch(() => {});
+                                  }
+                                  const mv = await fetchMyVaults(conn.serverUrl, conn.sessionToken!);
+                                  setConn(primaryConn);
+                                  setBook(mergedBook);
+                                  setMyVaults(mv.vaults);
+                                  setCloudVersion(finalRec?.version ?? 1);
+                                  setLatestChecksum(finalRec?.checksumSha256 ?? "");
+                                  setDirty(false);
+                                  notify(`已全部合并至唯一主账本「${primaryId}」（共 ${mergedBook.entries.length} 笔）`);
+                                })()
+                                  .catch((err) => notify(err instanceof Error ? err.message : "合并失败", true))
+                                  .finally(() => setSyncBusy(false));
+                              }}
+                            >
+                              一键合并为唯一主账本
+                            </button>
+                          )}
                         </div>
                       )}
 
-                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr auto", gap: 8 }}>
-                        <input className="input mono" value={bindVaultId} onChange={(e) => setBindVaultId(e.target.value)} placeholder="认领手机账本 ID" />
-                        <input className="input" type="password" value={bindSyncToken} onChange={(e) => setBindSyncToken(e.target.value)} placeholder="对应 Sync Token" />
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() => {
-                            if (!conn.sessionToken || !bindVaultId.trim()) return;
-                            void bindVaultToAccount(conn.serverUrl, conn.sessionToken, bindVaultId.trim(), bindSyncToken.trim())
-                              .then((res) => {
-                                setMyVaults(res.vaults);
-                                setBindVaultId("");
-                                setBindSyncToken("");
-                                notify("已绑定账本到当前账号");
-                              })
-                              .catch((err) => notify(err instanceof Error ? err.message : "绑定失败", true));
-                          }}
-                        >
-                          绑定新库
-                        </button>
-                      </div>
+                      <details style={{ fontSize: 12, color: "var(--muted)" }}>
+                        <summary style={{ cursor: "pointer", userSelect: "none" }}>
+                          高级：手动认领外部 Sync Token 旧库
+                        </summary>
+                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr auto", gap: 8, marginTop: 8 }}>
+                          <input className="input mono" value={bindVaultId} onChange={(e) => setBindVaultId(e.target.value)} placeholder="认领手机账本 ID" />
+                          <input className="input" type="password" value={bindSyncToken} onChange={(e) => setBindSyncToken(e.target.value)} placeholder="对应 Sync Token" />
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() => {
+                              if (!conn.sessionToken || !bindVaultId.trim()) return;
+                              void bindVaultToAccount(conn.serverUrl, conn.sessionToken, bindVaultId.trim(), bindSyncToken.trim())
+                                .then((res) => {
+                                  setMyVaults(res.vaults);
+                                  setBindVaultId("");
+                                  setBindSyncToken("");
+                                  notify("已绑定账本到当前账号");
+                                })
+                                .catch((err) => notify(err instanceof Error ? err.message : "绑定失败", true));
+                            }}
+                          >
+                            绑定新库
+                          </button>
+                        </div>
+                      </details>
 
                       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr auto", gap: 8 }}>
                         <input className="input" type="password" value={oldLoginPwd} onChange={(e) => setOldLoginPwd(e.target.value)} placeholder="原登录密码" />
