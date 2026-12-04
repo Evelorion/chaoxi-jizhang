@@ -1358,9 +1358,9 @@ fun CloudSyncSettingsPage(
                                         )
                                         Text(
                                             if (uiState.cloudHasKeyBundle && uiState.cloudPassphrase.isNotBlank()) {
-                                                "主密钥已本地自动解封 · 无需再输额外口令"
+                                                "统一主账本「$vaultId」· 新账目将自动实时同步"
                                             } else {
-                                                "已连接账号会话"
+                                                "已连接账号 · 账本「$vaultId」"
                                             },
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.primary,
@@ -1372,15 +1372,12 @@ fun CloudSyncSettingsPage(
                                 }
                             }
 
-                            OutlinedTextField(
-                                value = vaultId,
-                                onValueChange = { vaultId = it },
-                                label = { Text(tr("同步账本 ID (Vault ID)", "Vault ID", "台帳 ID")) },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-
-                            if (uiState.cloudVaultList.isNotEmpty()) {
+                            if (uiState.cloudVaultList.size > 1) {
+                                Text(
+                                    "检测到名下多个历史账本（可点击切换，或在 Web 端一键合并为唯一库）：",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     uiState.cloudVaultList.forEach { vid ->
                                         FilterChip(

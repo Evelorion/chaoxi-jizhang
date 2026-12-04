@@ -381,6 +381,18 @@ export async function fetchMyVaults(serverUrl: string, sessionToken: string): Pr
   return apiJson(`${cleanBaseUrl(serverUrl)}/api/v1/me/vaults`, {}, sessionToken);
 }
 
+export async function deleteMySecondaryVault(
+  serverUrl: string,
+  sessionToken: string,
+  vaultId: string,
+): Promise<{ ok: boolean; vaults: CloudVaultMeta[] }> {
+  return apiJson(
+    `${cleanBaseUrl(serverUrl)}/api/v1/me/vaults/${encodeURIComponent(vaultId)}`,
+    { method: "DELETE" },
+    sessionToken,
+  );
+}
+
 export async function bindVaultToAccount(
   serverUrl: string,
   sessionToken: string,

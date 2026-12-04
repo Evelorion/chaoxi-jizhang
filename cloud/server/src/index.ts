@@ -603,8 +603,15 @@ function createUserRecord(params: {
   const id = crypto.randomUUID();
   const salt = crypto.randomBytes(16).toString("hex");
   const hash = hashSecret(params.password, salt).toString("hex");
-  const baseVault = (params.defaultVaultId || `u-${username.toLowerCase()}`).replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 64);
-  const defaultVaultId = baseVault.length >= 3 ? baseVault : `u-${id.slice(0, 8)}`;
+  let baseVault = (params.defaultVaultId || username.toLowerCase()).replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 64);
+  if (baseVault.length < 3) baseVault = `u-${id.slice(0, 8)}`;
+  const takenVault = db.prepare("SELECT owner_user_id FROM vaults WHERE lower(vault_id) = lower(?)").get(baseVault) as
+    | { owner_user_id: string }
+    | undefined;
+  const defaultVaultId =
+    takenVault && takenVault.owner_user_id && takenVault.owner_user_id !== id
+      ? `u-${username.toLowerCase()}`.slice(0, 64)
+      : baseVault;
   const now = new Date().toISOString();
   db.prepare(
     `INSERT INTO users (id, username, display_name, role, disabled, pass_salt, pass_hash, default_vault_id, max_vaults, max_snapshots, created_at)
@@ -1501,6 +1508,30 @@ export const server = http.createServer(async (req, res) => {
       db.prepare("UPDATE vaults SET auth_salt = ?, auth_hash = ? WHERE vault_id = ?").run(saltHex, hashHex, vaultId);
       writeAudit(auth.user.username, "rotate_sync_token", vaultId, "Mobile Sync Token rotated");
       sendJson(res, 200, { ok: true, vaultId, syncToken: nextToken });
+      return;
+    }
+
+    const deleteMyVaultMatch = pathname.match(/^\/api\/v1\/me\/vaults\/([^/]+)$/);
+    if (deleteMyVaultMatch && req.method === "DELETE") {
+      const auth = resolveAuth(req);
+      if (auth.kind !== "session") {
+        sendJson(res, 401, { error: "请先登录账号" });
+        return;
+      }
+      const vaultId = decodeURIComponent(deleteMyVaultMatch[1]);
+      if (vaultId === auth.user.default_vault_id) {
+        sendJson(res, 400, { error: "不能删除当前账号的主默认账本" });
+        return;
+      }
+      const existing = stmtGetVault.get(vaultId) as VaultRow | undefined;
+      if (!existing || existing.owner_user_id !== auth.user.id) {
+        sendJson(res, 404, { error: "账本不存在或无权操作" });
+        return;
+      }
+      db.prepare("DELETE FROM vault_snapshots WHERE vault_id = ?").run(vaultId);
+      db.prepare("DELETE FROM vaults WHERE vault_id = ?").run(vaultId);
+      writeAudit(auth.user.username, "delete_secondary_vault", vaultId, "Consolidated into primary vault");
+      sendJson(res, 200, { ok: true, vaults: listUserVaultsAndAutoClaim(auth.user) });
       return;
     }
 
