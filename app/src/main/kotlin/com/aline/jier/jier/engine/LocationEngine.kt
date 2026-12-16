@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationManager
+import android.os.Build
 import androidx.core.content.ContextCompat
 import com.aline.jier.jier.model.FavoriteLocation
 import com.aline.jier.jier.model.LedgerEntry
@@ -15,6 +16,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 import kotlin.math.asin
 import kotlin.math.cos
 import kotlin.math.pow
@@ -75,7 +77,13 @@ class LocationEngine(private val context: Context) {
         }
 
         val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return@withContext null
-        val providers = listOf(LocationManager.FUSED_PROVIDER, LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
+        val providers = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(LocationManager.FUSED_PROVIDER)
+            }
+            add(LocationManager.GPS_PROVIDER)
+            add(LocationManager.NETWORK_PROVIDER)
+        }
         var best: Location? = null
         for (p in providers) {
             val loc = runCatching { lm.getLastKnownLocation(p) }.getOrNull() ?: continue
@@ -84,7 +92,7 @@ class LocationEngine(private val context: Context) {
 
         val resolved = if (best != null) {
             val cityText = reverseGeocode(best.latitude, best.longitude)
-                ?: "${"%.4f".format(best.latitude)}, ${"%.4f".format(best.longitude)}"
+                ?: "${String.format(Locale.US, "%.4f", best.latitude)}, ${String.format(Locale.US, "%.4f", best.longitude)}"
             ResolvedLocation(cityText, best.latitude, best.longitude)
         } else {
             fetchIpLocation()

@@ -297,6 +297,7 @@ private fun ChaoxiRootApp(
                                             ChaoxiTab.AskAi -> AskAiScreen(
                                                 uiState = uiState,
                                                 aiModelReady = aiModelReady,
+                                                activeInstalledModel = viewModel.aiEngine.activeChatModel(settings),
                                                 onSendQuestion = viewModel::sendChatQuestion,
                                                 onToggleDraft = viewModel::toggleDraftSelection,
                                                 onUpdateDraft = viewModel::updateDraft,

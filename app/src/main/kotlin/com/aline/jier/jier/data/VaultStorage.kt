@@ -17,6 +17,7 @@ import androidx.fragment.app.FragmentActivity
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.aline.jier.jier.VaultCipher
+import com.aline.jier.jier.engine.ClassificationEngine
 import com.aline.jier.jier.model.AppCategories
 import com.aline.jier.jier.model.Currencies
 import com.aline.jier.jier.model.EntryType
@@ -35,6 +36,7 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 import kotlin.coroutines.resume
 
 @Serializable
@@ -266,13 +268,13 @@ class VaultStorage(private val context: Context) {
             }
         }
 
-    private data class ExportReportArtifact(
+    internal data class ExportReportArtifact(
         val mime: String,
         val fileName: String,
         val content: String,
     )
 
-    private fun buildReportArtifacts(book: LedgerBook): List<ExportReportArtifact> {
+    internal fun buildReportArtifacts(book: LedgerBook): List<ExportReportArtifact> {
         val stamp = DateTimeFormatter.ofPattern("yyyyMMdd_HHmm").format(LocalDateTime.now())
         val monthKey = DateTimeFormatter.ofPattern("yyyy-MM").format(LocalDate.now())
 
@@ -282,23 +284,26 @@ class VaultStorage(private val context: Context) {
                 it.type == EntryType.expense &&
                     it.occurredLocalDateTime().format(DateTimeFormatter.ofPattern("yyyy-MM")) == monthKey
             }
-            AppCategories.expenseCategories.forEach { cat ->
+            AppCategories.expenseCategories(book.settings).forEach { cat ->
                 val catEntries = monthEntries.filter { it.categoryId == cat.id }
                 val spent = catEntries.sumOf { Currencies.entryAmountInCny(it, book.settings) ?: 0.0 }
                 val budget = book.budgets.firstOrNull { !it.isOverall && it.categoryId == cat.id }?.limitAmount ?: 0.0
-                val rate = if (budget > 0) String.format("%.2f%%", spent / budget * 100) else "0.00%"
-                appendLine("$monthKey,${csvEsc(cat.name)},${csvEsc(cat.pillar.label)},${"%.2f".format(spent)},${"%.2f".format(budget)},$rate,${catEntries.size}")
+                val rate = if (budget > 0) String.format(Locale.US, "%.2f%%", spent / budget * 100) else "0.00%"
+                appendLine(
+                    "$monthKey,${csvEsc(cat.name)},${csvEsc(cat.pillar.label)}," +
+                        "${String.format(Locale.US, "%.2f", spent)},${String.format(Locale.US, "%.2f", budget)},$rate,${catEntries.size}"
+                )
             }
         }
 
         val periodByRange = book.periods
         val entriesCsv = buildString {
-            appendLine("date,time,type,category,period_name,title,merchant,counterparty_name,amount,currency,channel,source,tags,auto_captured,note")
+            appendLine("date,time,type,category,period_name,title,merchant,counterparty_name,amount,currency,channel,source,tags,auto_captured,note,refunded_amount,net_amount")
             book.entries.sortedByDescending { it.occurredAt }.forEach { e ->
                 val dt = e.occurredLocalDateTime()
                 val date = dt.toLocalDate().toString()
                 val time = dt.toLocalTime().format(DateTimeFormatter.ofPattern("HH:mm"))
-                val catName = AppCategories.byId(e.categoryId).name
+                val catName = AppCategories.byId(e.categoryId, book.settings).name
                 val periodName = periodByRange.firstOrNull { p ->
                     val s = parseIsoLocal(p.startAt)
                     val end = parseIsoLocal(p.endAt)
@@ -314,13 +319,15 @@ class VaultStorage(private val context: Context) {
                         csvEsc(e.title),
                         csvEsc(e.merchant),
                         csvEsc(e.counterpartyName),
-                        "%.2f".format(e.amount),
+                        String.format(Locale.US, "%.2f", e.amount),
                         e.currency,
                         e.channel.name,
                         csvEsc(e.sourceLabel),
                         csvEsc(e.tags.joinToString("|")),
                         e.autoCaptured.toString(),
                         csvEsc(e.note),
+                        String.format(Locale.US, "%.2f", e.refundedAmount),
+                        String.format(Locale.US, "%.2f", e.netAmount),
                     ).joinToString(",")
                 )
             }
@@ -495,7 +502,7 @@ class VaultStorage(private val context: Context) {
         } else cleaned
     }
 
-    private fun migrateBook(book: LedgerBook): LedgerBook {
+    internal fun migrateBook(book: LedgerBook): LedgerBook {
         val cleanedEntries = book.entries.map { entry ->
             var next = entry
             if (next.autoCaptured && next.occurredAt.endsWith("Z")) {
@@ -507,7 +514,7 @@ class VaultStorage(private val context: Context) {
             if (next.currency.isBlank()) next = next.copy(currency = "CNY")
             next
         }
-        return book.copy(entries = cleanedEntries)
+        return book.copy(entries = ClassificationEngine.linkRefundBindings(cleanedEntries))
     }
 
     private companion object {

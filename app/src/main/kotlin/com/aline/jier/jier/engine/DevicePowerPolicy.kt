@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.PowerManager
 import com.aline.jier.jier.LedgerCapture
 import com.aline.jier.jier.ai.BrainDecision
+import java.util.Locale
 import kotlin.math.abs
 
 enum class PowerThrottleMode(val label: String) {
@@ -119,8 +120,8 @@ object DevicePowerPolicy {
 
         if (snapshot.isOverheated || (snapshot.isLowBattery && !snapshot.isCharging) || (snapshot.isPowerSaveMode && !snapshot.isCharging)) {
             val why = when {
-                snapshot.isCriticallyOverheated -> "设备温度偏高(${String.format("%.1f", snapshot.batteryTempCelsius)}°C)，启用免模型快路径仅处理实时通知"
-                snapshot.isOverheated -> "设备升温(${String.format("%.1f", snapshot.batteryTempCelsius)}°C)，仅处理实时支付通知，历史积压延后"
+                snapshot.isCriticallyOverheated -> "设备温度偏高(${String.format(Locale.US, "%.1f", snapshot.batteryTempCelsius)}°C)，启用免模型快路径仅处理实时通知"
+                snapshot.isOverheated -> "设备升温(${String.format(Locale.US, "%.1f", snapshot.batteryTempCelsius)}°C)，仅处理实时支付通知，历史积压延后"
                 snapshot.isLowBattery -> "低电量(${snapshot.batteryPercent}%)，仅处理实时支付通知，历史积压延后"
                 else -> "系统省电模式开启，仅处理实时支付通知，历史积压延后"
             }
@@ -143,7 +144,7 @@ object DevicePowerPolicy {
                 realtimeOnly = false,
                 allowAmbiguousLlmRescue = true,
                 preferFastPathWithoutLlm = false,
-                reason = "充电中(${snapshot.batteryPercent}% · ${String.format("%.1f", snapshot.batteryTempCelsius)}°C)，允许批量高速清空历史积压",
+                reason = "充电中(${snapshot.batteryPercent}% · ${String.format(Locale.US, "%.1f", snapshot.batteryTempCelsius)}°C)，允许批量高速清空历史积压",
             )
         }
 

@@ -14,6 +14,7 @@ import com.aline.jier.jier.model.LedgerAiMessage
 import com.aline.jier.jier.model.LedgerBook
 import com.aline.jier.jier.model.LedgerEntry
 import com.aline.jier.jier.model.PaymentChannel
+import com.aline.jier.jier.model.VaultSettings
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
@@ -43,11 +44,13 @@ data class LedgerQuerySpec(
 ) {
     fun mergedWith(previous: LedgerQuerySpec?): LedgerQuerySpec {
         if (!continueContext || previous == null) return this
+        val switchingToMerchant = merchant != null && categoryId == null
+        val switchingToCategory = categoryId != null && merchant == null
         return LedgerQuerySpec(
             continueContext = true,
             intent = intent,
-            merchant = merchant ?: previous.merchant,
-            categoryId = categoryId ?: previous.categoryId,
+            merchant = if (switchingToCategory) null else (merchant ?: previous.merchant),
+            categoryId = if (switchingToMerchant) null else (categoryId ?: previous.categoryId),
             channel = channel ?: previous.channel,
             amountTarget = amountTarget ?: previous.amountTarget,
             startDate = startDate ?: previous.startDate,
@@ -183,11 +186,11 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         if (!deepAi) {
             handleSpecialTopicQuestion(trimmed, book)?.let { return it }
 
-            val ruleSpec = parseQueryByRules(trimmed)
+            val ruleSpec = parseQueryByRules(trimmed, book.settings)
             if (ruleSpec != null) {
                 val effective = ruleSpec.mergedWith(lastQuerySpec)
                 val result = executeQuerySpec(effective, book, allowModelPolish = false)
-                if (result.links.isNotEmpty() || effective.intent in setOf(QueryIntent.sum, QueryIntent.count, QueryIntent.budget_status, QueryIntent.anomalies, QueryIntent.monthly_summary)) {
+                if (result.links.isNotEmpty() || effective.intent in setOf(QueryIntent.sum, QueryIntent.count, QueryIntent.compare, QueryIntent.budget_status, QueryIntent.anomalies, QueryIntent.monthly_summary)) {
                     lastQuerySpec = effective
                     return result.copy(usedRuleFastPath = true, resolvedSpec = effective)
                 }
@@ -202,11 +205,11 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         // 3. 离线/未装模型兜底：主题直答 + 规则快路径 + 模糊匹配 + 数据摘要
         handleSpecialTopicQuestion(trimmed, book)?.let { return it }
 
-        val ruleSpec = parseQueryByRules(trimmed)
+        val ruleSpec = parseQueryByRules(trimmed, book.settings)
         if (ruleSpec != null) {
             val effective = ruleSpec.mergedWith(lastQuerySpec)
             val result = executeQuerySpec(effective, book, allowModelPolish = false)
-            if (result.links.isNotEmpty() || effective.intent in setOf(QueryIntent.sum, QueryIntent.count, QueryIntent.budget_status, QueryIntent.anomalies, QueryIntent.monthly_summary)) {
+            if (result.links.isNotEmpty() || effective.intent in setOf(QueryIntent.sum, QueryIntent.count, QueryIntent.compare, QueryIntent.budget_status, QueryIntent.anomalies, QueryIntent.monthly_summary)) {
                 lastQuerySpec = effective
             }
             return result.copy(usedRuleFastPath = true, resolvedSpec = effective)
@@ -265,7 +268,7 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
     ): ChatAnswerResult? {
         val model = aiEngine.activeChatModel(book.settings)
         val today = LocalDate.now()
-        val preRuleSpec = parseQueryByRules(question)
+        val preRuleSpec = parseQueryByRules(question, book.settings)
         val preConcepts = SemanticConceptIndex.matchClusters(question)
         val preFuzzy = if (preRuleSpec == null && preConcepts.isEmpty()) {
             searchFuzzy(question, book, limit = 6)
@@ -327,7 +330,7 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         }
 
         val effectiveQueryText = plan?.correctedQuestion?.takeIf { it.isNotBlank() } ?: question
-        val ruleFallbackSpec = parseQueryByRules(effectiveQueryText) ?: parseQueryByRules(question)
+        val ruleFallbackSpec = parseQueryByRules(effectiveQueryText, book.settings) ?: parseQueryByRules(question, book.settings)
         val rawSpec = when {
             plan?.spec != null && ruleFallbackSpec != null -> LedgerQuerySpec(
                 continueContext = plan.spec.continueContext,
@@ -373,11 +376,11 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         val dateRangeScoped = if (mergedSpec != null) {
             val strictMatches = filterEntries(mergedSpec, book.entries)
             val hasSemanticTerms = extraSearchTerms.isNotEmpty() || semanticClusters.isNotEmpty()
-            if (!hasSemanticTerms && rawSpec?.merchant == null) {
+            if (!hasSemanticTerms && (rawSpec?.merchant == null || literalMerchantMatch)) {
                 exactResult = executeQuerySpec(mergedSpec, book, allowModelPolish = false)
             }
             if (exactResult?.links?.isNotEmpty() == true ||
-                mergedSpec.intent in setOf(QueryIntent.budget_status, QueryIntent.anomalies, QueryIntent.monthly_summary)
+                mergedSpec.intent in setOf(QueryIntent.budget_status, QueryIntent.anomalies, QueryIntent.monthly_summary, QueryIntent.compare)
             ) {
                 lastQuerySpec = mergedSpec
             }
@@ -1103,7 +1106,7 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         if ((text.contains("改成") || text.contains("改为") || text.contains("归类为")) &&
             !text.startsWith("记")
         ) {
-            val targetCat = AppCategories.all.firstOrNull { text.contains(it.name) }
+            val targetCat = AppCategories.allWith(book.settings).firstOrNull { text.contains(it.name) }
             if (targetCat != null) {
                 val nlp = NlpParser.parse(text)
                 val candidate = findBestMatchingEntry(text, nlp.merchant, nlp.amount, book.entries)
@@ -1161,9 +1164,11 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         }
     }
 
-    fun parseQueryByRules(raw: String): LedgerQuerySpec? {
-        val text = raw.trim()
+    fun parseQueryByRules(raw: String, settings: VaultSettings? = null): LedgerQuerySpec? {
+        val text = raw.trim().trimEnd('?', '？', '!', '！', '。', '，', ',', '~', '～').trim()
+        if (text.isEmpty()) return null
         val today = LocalDate.now()
+        val categories = AppCategories.allWith(settings)
 
         // Budget & Anomaly fast intents
         if (text.contains("预算") && (text.contains("剩") || text.contains("多少") || text.contains("超") || text.contains("能花"))) {
@@ -1173,11 +1178,19 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
             return LedgerQuerySpec(intent = QueryIntent.anomalies)
         }
 
+        val isCompareVsLastMonthOnly = (text.contains("对比") || text.contains("相比")) &&
+            (text.contains("上个月") || text.contains("上月") || text.contains("上期")) &&
+            !text.contains("本月") && !text.contains("这个月")
+
         // Date window extraction
         var startDate: LocalDate? = null
         var endDate: LocalDate? = null
         var hasExplicitDate = true
         when {
+            isCompareVsLastMonthOnly -> {
+                val ym = YearMonth.from(today)
+                startDate = ym.atDay(1); endDate = today
+            }
             text.contains("今天") || text.contains("今日") -> {
                 startDate = today; endDate = today
             }
@@ -1226,7 +1239,7 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         }
 
         // Category & channel
-        val catId = AppCategories.all.firstOrNull { text.contains(it.name) }?.id
+        val catId = categories.firstOrNull { text.contains(it.name) }?.id
         val channel = when {
             text.contains("微信") -> PaymentChannel.wechatPay
             text.contains("支付宝") -> PaymentChannel.alipay
@@ -1250,19 +1263,24 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
             "一共", "总共", "累计", "合计", "总计", "我", "自己", "咱们",
             "微信", "支付宝", "银行卡", "现金", "今天", "昨天", "前天",
             "本周", "这周", "上周", "本月", "这个月", "上个月", "上月", "今年",
+            "对比上个月", "对比上月", "相比上个月", "相比上月", "对比上期",
         )
         val bareMerchantCandidate = if (!isCheckSpendingPhrase) {
             Regex(
                 """^(?:今天|今日|昨天|昨日|前天|本周|这周|上周|本月|这个月|上个月|上月|今年|最近\d{1,3}天)?(?:我在|在|去)?([A-Za-z0-9\u4e00-\u9fa5\-]{2,12}?)(?:一共|总共|累计)?(?:花了|消费了|买了|吃了|喝了)""",
             ).find(text)?.groupValues?.getOrNull(1)?.trim()
-                ?.takeIf { m -> m !in nonMerchantWords && !m.endsWith("有") && AppCategories.all.none { it.name == m } }
+                ?.takeIf { m -> m !in nonMerchantWords && !m.endsWith("有") && categories.none { it.name == m } }
         } else null
 
         val merchant = Regex("""(?:我在|在|去)([^\s花了多少几笔最近有]{2,10}?)(?:花了|消费|买|吃)""").find(text)
             ?.groupValues?.getOrNull(1)
-            ?.takeIf { m -> m !in nonMerchantWords && AppCategories.all.none { it.name == m } }
+            ?.takeIf { m -> m !in nonMerchantWords && categories.none { it.name == m } }
             ?: bareMerchantCandidate
-            ?: if (isPeriodFollowUp && !hasExplicitDate) text.removeSuffix("呢").trim().takeIf { it.length in 2..10 && it !in nonMerchantWords && AppCategories.all.none { c -> c.name == it } } else null
+            ?: if (isPeriodFollowUp && !hasExplicitDate && catId == null && channel == null) {
+                text.removeSuffix("呢").trim().takeIf {
+                    it.length in 2..10 && it !in nonMerchantWords && categories.none { c -> c.name == it }
+                }
+            } else null
 
         val intent = when {
             text.contains("对比") || text.contains("相比") -> QueryIntent.compare
@@ -1283,7 +1301,9 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         val defaultEnd = if (!hasExplicitDate && !isPeriodFollowUp && defaultStart != null) today else endDate
 
         return LedgerQuerySpec(
-            continueContext = isPeriodFollowUp || (merchant == null && catId == null && hasExplicitDate && text.length <= 6),
+            continueContext = isPeriodFollowUp ||
+                (isCompareVsLastMonthOnly && merchant == null && catId == null) ||
+                (merchant == null && catId == null && hasExplicitDate && text.length <= 6),
             intent = intent,
             merchant = merchant,
             categoryId = catId,
@@ -1407,14 +1427,14 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
                 )
             }
             QueryIntent.count -> {
-                val expenses = filtered.filter { it.type == EntryType.expense }
+                val expenses = filtered.filter { it.type == EntryType.expense && !it.isFullyRefunded }
                 ChatAnswerResult(
                     replyText = "在 $rangeLabel 共有 ${expenses.size} 笔支出记录。",
                     links = if (expenses.isNotEmpty()) listOf(ChatLink("查看这 ${expenses.size} 笔流水", expenses.map { it.id })) else emptyList(),
                 )
             }
             QueryIntent.average -> {
-                val expenses = filtered.filter { it.type == EntryType.expense }
+                val expenses = filtered.filter { it.type == EntryType.expense && !it.isFullyRefunded }
                 if (expenses.isEmpty()) return ChatAnswerResult("在 $rangeLabel 暂无支出记录。")
                 val sum = expenses.sumOf { Currencies.entryAmountInCny(it, book.settings) ?: 0.0 }
                 val avg = sum / expenses.size

@@ -263,6 +263,7 @@ object LedgerStatsEngine {
         val cutoff = today.minusDays(60)
         val expenses = book.entries.filter {
             it.type == EntryType.expense &&
+                !it.isFullyRefunded &&
                 !it.occurredLocalDateTime().toLocalDate().isBefore(cutoff)
         }.sortedByDescending { it.occurredAt }
         if (expenses.isEmpty()) return emptyList()
@@ -270,14 +271,14 @@ object LedgerStatsEngine {
         val anomalies = mutableListOf<LedgerAnomaly>()
         val seenIds = mutableSetOf<String>()
 
-        // 1. Duplicate charges: same canonical merchant & amount within 10 minutes
+        // 1. Duplicate charges: same canonical merchant & net amount within 10 minutes
         for (i in 0 until expenses.size - 1) {
             val a = expenses[i]
             val b = expenses[i + 1]
             val merchantA = MerchantCanonicalizer.groupKey(a)
             val merchantB = MerchantCanonicalizer.groupKey(b)
             if (merchantA.isNotBlank() && merchantA == merchantB &&
-                a.currency == b.currency && abs(a.amount - b.amount) < 0.01
+                a.currency == b.currency && abs(a.netAmount - b.netAmount) < 0.01
             ) {
                 val mins = abs(ChronoUnit.MINUTES.between(a.occurredLocalDateTime(), b.occurredLocalDateTime()))
                 if (mins <= 10 && a.id !in seenIds) {
@@ -285,7 +286,7 @@ object LedgerStatsEngine {
                     anomalies += LedgerAnomaly(
                         entry = a,
                         kind = AnomalyKind.duplicate,
-                        summary = "$merchantA 在 $mins 分钟内连续扣款 ${Currencies.of(a.currency).format(a.amount)}",
+                        summary = "$merchantA 在 $mins 分钟内连续扣款 ${Currencies.of(a.currency).format(a.netAmount)}",
                     )
                 }
             }
@@ -308,7 +309,7 @@ object LedgerStatsEngine {
                 anomalies += LedgerAnomaly(
                     entry = latest,
                     kind = AnomalyKind.priceJump,
-                    summary = "$merchant 本次 ${Currencies.of(latest.currency).format(latest.amount)}，高于常消费中位数 ${Currencies.cny.format(median)}",
+                    summary = "$merchant 本次 ${Currencies.of(latest.currency).format(latest.netAmount)}，高于常消费中位数 ${Currencies.cny.format(median)}",
                 )
             }
         }
@@ -327,7 +328,7 @@ object LedgerStatsEngine {
                     anomalies += LedgerAnomaly(
                         entry = e,
                         kind = AnomalyKind.bigAmount,
-                        summary = "${e.title.ifBlank { e.merchant }} ${Currencies.of(e.currency).format(e.amount)} 远高于近期单笔中位数",
+                        summary = "${e.title.ifBlank { e.merchant }} ${Currencies.of(e.currency).format(e.netAmount)} 远高于近期单笔中位数",
                     )
                 }
             }

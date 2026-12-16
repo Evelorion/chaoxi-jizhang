@@ -28,6 +28,7 @@ import com.aline.jier.jier.ai.PendingChatAction
 import com.aline.jier.jier.ai.SelfCheckReport
 import com.aline.jier.jier.ai.SmartPromptSuggestion
 import com.aline.jier.jier.ai.TransactionDraft
+import com.aline.jier.jier.ai.isGroundedNumericReply
 import com.aline.jier.jier.data.CloudSyncEngine
 import com.aline.jier.jier.data.VaultStorage
 import com.aline.jier.jier.engine.AutoCaptureBridge
@@ -1054,7 +1055,15 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
                     usedRuleFastPath = true,
                 )
             }
-            val autoConfirmed = result.pendingAction?.let { executeChatActionNow(it) }
+            val requiresManualConfirm = when (val action = result.pendingAction) {
+                is PendingChatAction.Delete -> true
+                is PendingChatAction.Add -> action.drafts.size > 1
+                is PendingChatAction.UpdateCategory -> false
+                null -> false
+            }
+            val autoConfirmed = if (!requiresManualConfirm) {
+                result.pendingAction?.let { executeChatActionNow(it) }
+            } else null
             val assistantMsg = LedgerAiMessage(
                 id = if (streamedBubbleAdded) streamingId else UUID.randomUUID().toString(),
                 role = "assistant",
@@ -1078,7 +1087,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update {
                 it.copy(
                     aiQueryLoading = false,
-                    aiPendingAction = null,
+                    aiPendingAction = if (requiresManualConfirm) result.pendingAction else null,
                 )
             }
         }
@@ -1232,12 +1241,13 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
             val book = _uiState.value.book
             val text = if (aiEngine.isReady(book.settings)) {
                 aiEngine.generateOnce(
-                    model = aiEngine.selectedModel(book.settings),
-                    systemPrompt = "你是个人财务风控助手，用一句不超过 40 字的中文客观解释该笔异常提醒并给出核对建议。",
+                    model = aiEngine.activeChatModel(book.settings),
+                    systemPrompt = "你是个人财务风控助手，用一句不超过 40 字的中文客观解释该笔异常提醒并给出核对建议，禁止改动或编造数字。",
                     userPrompt = summary,
-                    maxTokens = 100,
+                    maxTokens = 96,
                     temperature = 0.2,
-                )
+                    noThink = true,
+                )?.takeIf { isGroundedNumericReply(summary, it) }
             } else null
             val finalLine = text?.takeIf { it.isNotBlank() }
                 ?: "建议核对银行或支付渠道原文，确认是否为商户重复扣款或一次性大额支出。"

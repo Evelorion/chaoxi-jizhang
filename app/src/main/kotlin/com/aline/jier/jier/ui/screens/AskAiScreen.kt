@@ -118,6 +118,7 @@ import java.time.format.DateTimeFormatter
 fun AskAiScreen(
     uiState: ChaoxiUiState,
     aiModelReady: Boolean,
+    activeInstalledModel: LocalAiModel? = null,
     onSendQuestion: (String) -> Unit,
     onToggleDraft: (String) -> Unit,
     onUpdateDraft: (TransactionDraft) -> Unit,
@@ -130,8 +131,9 @@ fun AskAiScreen(
 ) {
     val context = LocalContext.current
     val book = uiState.book
-    val activeModel = LocalAiModel.byId(book.settings.localAiModelId)
-    val downloadStatus = uiState.downloadStatuses[activeModel.id] ?: ModelDownloadStatus(activeModel.id)
+    val selectedModel = LocalAiModel.byId(book.settings.localAiModelId)
+    val activeModel = if (aiModelReady && activeInstalledModel != null) activeInstalledModel else selectedModel
+    val downloadStatus = uiState.downloadStatuses[selectedModel.id] ?: ModelDownloadStatus(selectedModel.id)
     val messages = book.aiMessages
     val listState = rememberLazyListState()
 
@@ -313,12 +315,12 @@ fun AskAiScreen(
                                 )
                             } else {
                                 OutlinedButton(
-                                    onClick = { onStartModelDownload(activeModel) },
+                                    onClick = { onStartModelDownload(selectedModel) },
                                     shape = CircleShape,
                                 ) {
                                     Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text("下载 ${activeModel.title}（可选，提升复杂问法）")
+                                    Text("下载 ${selectedModel.title}（可选，提升复杂问法）")
                                 }
                             }
                         }
@@ -335,6 +337,7 @@ fun AskAiScreen(
                 item(key = "pending_action") {
                     AiPendingActionCard(
                         action = action,
+                        settings = book.settings,
                         onToggleDraft = onToggleDraft,
                         onUpdateDraft = onUpdateDraft,
                         onConfirm = onConfirmAction,
@@ -605,6 +608,7 @@ private fun ChatBubble(
 @Composable
 private fun AiPendingActionCard(
     action: PendingChatAction,
+    settings: com.aline.jier.jier.model.VaultSettings,
     onToggleDraft: (String) -> Unit,
     onUpdateDraft: (TransactionDraft) -> Unit,
     onConfirm: () -> Unit,
@@ -623,7 +627,7 @@ private fun AiPendingActionCard(
                 Text("AI 记账草稿（需你确认）", style = MaterialTheme.typography.labelMedium, color = fg)
                 Spacer(Modifier.height(6.dp))
                 action.drafts.forEach { d ->
-                    val cat = AppCategories.byId(d.categoryId)
+                    val cat = AppCategories.byId(d.categoryId, settings)
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -664,7 +668,7 @@ private fun AiPendingActionCard(
                 Text("AI 修改分类确认", style = MaterialTheme.typography.labelMedium, color = fg)
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "将「${action.entry.title.ifBlank { action.entry.merchant }}」改为「${AppCategories.byId(action.newCategoryId).name}」",
+                    "将「${action.entry.title.ifBlank { action.entry.merchant }}」改为「${AppCategories.byId(action.newCategoryId, settings).name}」",
                     style = MaterialTheme.typography.bodyMedium,
                     color = fg,
                 )
@@ -716,7 +720,7 @@ private fun AiPendingActionCard(
                         }
                     }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        (if (type == EntryType.income) AppCategories.incomeCategories else AppCategories.expenseCategories).forEach { c ->
+                        (if (type == EntryType.income) AppCategories.incomeCategories(settings) else AppCategories.expenseCategories(settings)).forEach { c ->
                             FilterChip(selected = catId == c.id, onClick = { catId = c.id }, label = { Text("${c.emoji}${c.name}") })
                         }
                     }
