@@ -178,7 +178,7 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         val deepAi = needsDeepAiReasoning(trimmed)
 
         // 1. 确定性高频问题（如问候、收支统计、预算余额等）先走毫秒级本地精确计算，
-        // 避免让 4B 大模型重跑数百 token；深度分析/建议/错别字/语义联想仍交由千问 AI 大脑处理。
+        // 避免让 4B 大模型重跑数百 token；深度分析/建议/错别字/语义联想仍交由Gemma AI 大脑处理。
         if (!deepAi) {
             handleSpecialTopicQuestion(trimmed, book)?.let { return it }
 
@@ -193,7 +193,7 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
             }
         }
 
-        // 2. 当本地千问模型已就绪时，AI 大脑主控全局：语义理解（含错别字如“粘贴→昨天”）、常识联想与分析建议
+        // 2. 当本地Gemma模型已就绪时，AI 大脑主控全局：语义理解（含错别字如“粘贴→昨天”）、常识联想与分析建议
         if (aiEngine.isReady(book.settings)) {
             orchestrateWithAiBrain(trimmed, book, history, onStreamChunk)?.let { return it }
         }
@@ -254,7 +254,7 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
 
     /**
      * AI 大脑总控流程（Stage A 语义与纠偏规划 → Kotlin 精确查库核算 → Stage B 流式生成回答）。
-     * 既发挥千问对自然语言/错别字/隐含意图的理解，又确保账本数字 100% 真实零幻觉。
+     * 既发挥Gemma对自然语言/错别字/隐含意图的理解，又确保账本数字 100% 真实零幻觉。
      */
     private suspend fun orchestrateWithAiBrain(
         question: String,
@@ -284,7 +284,7 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
             val recentCtx = history.takeLast(2).joinToString("|") { "${it.role}:${it.text.take(36)}" }
             val merchantCatalog = buildMerchantDirectorySummary(book, limit = 12)
             val planSys = buildString {
-                appendLine("你是本地记账AI规划器。修正常见错别字并关联可能商户/分类，仅输出一行严格JSON：")
+                appendLine("你是本地记账AI规划器。仅用户明确要求新增时使用 add，金额必须来自本次输入。查找、统计、假设和预算问题禁止生成记账草稿。例：昨天花了多少→query；记一笔午饭18元→add；每月能省多少→analyze。修正常见错别字并关联可能商户/分类，仅输出一行严格JSON：")
                 appendLine("""{"mode":"query|add|analyze|chat","corrected":"理解后问句","intent":"find|sum|count|average|compare|top_merchant|top_category|latest|monthly_summary|budget_status|anomalies","days_ago":null,"start":null,"end":null,"merchant":null,"category":null,"channel":null,"keyword":null,"related_terms":[],"reasoning":"简短思路","amount":null,"title":null,"type":"expense"}""")
                 append("今天=$today；days_ago:0今天,1昨天,7近7天,30本月,-1上月。")
                 if (merchantCatalog.isNotBlank()) append("常见商户:$merchantCatalog")
@@ -297,7 +297,7 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         }
 
         // Handle AI-extracted quick add draft
-        if (plan?.mode == "add" && plan.addAmount != null && plan.addAmount > 0.0) {
+        if (plan?.mode == "add" && plan.addAmount != null && supportedAmount(plan.addAmount, question)) {
             val catId = plan.addCategoryId ?: if (plan.addIsIncome) "salary" else "daily"
             val title = plan.addTitle?.ifBlank { plan.addMerchant } ?: AppCategories.byId(catId).name
             val draft = TransactionDraft(
@@ -307,13 +307,13 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
                 categoryId = catId,
                 type = if (plan.addIsIncome) EntryType.income else EntryType.expense,
                 occurredDate = plan.spec?.startDate ?: today,
-                note = "千问大脑语义识别",
+                note = "Gemma大脑语义识别",
             )
             return ChatAnswerResult(
-                replyText = "千问大脑已为你识别到 1 笔${draft.type.label}草稿，确认后即可入账：",
+                replyText = "Gemma大脑已为你识别到 1 笔${draft.type.label}草稿，确认后即可入账：",
                 pendingAction = PendingChatAction.Add(listOf(draft)),
                 usedRuleFastPath = false,
-                brainNote = "千问理解：语义记账拆解",
+                brainNote = "Gemma理解：语义记账拆解",
             )
         }
 
@@ -472,10 +472,10 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         val brainNote = buildString {
             when {
                 typoCorrected != null -> append("纠偏「$question → $typoCorrected」")
-                semanticClusters.isNotEmpty() -> append("千问常识联想「${semanticClusters.first().name}」")
-                !plan?.reasoning.isNullOrBlank() -> append("千问推理：${plan!!.reasoning.take(16)}")
-                plan != null -> append("千问语义规划(${plan.mode})")
-                else -> append("千问大脑检索")
+                semanticClusters.isNotEmpty() -> append("Gemma常识联想「${semanticClusters.first().name}」")
+                !plan?.reasoning.isNullOrBlank() -> append("Gemma推理：${plan!!.reasoning.take(16)}")
+                plan != null -> append("Gemma语义规划(${plan.mode})")
+                else -> append("Gemma大脑检索")
             }
             if (matchedEntries.isNotEmpty()) append(" · 关联 ${matchedEntries.size} 笔流水")
             if (perfSummary.isNotBlank()) append(" · $perfSummary")
@@ -1026,7 +1026,7 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
             if (anomalies.isNotEmpty()) {
                 append("• 提醒：近期有 ${anomalies.size} 笔消费波动可进一步核对。")
             } else if (!aiEngine.isReady(book.settings)) {
-                append("提示：安装本地千问模型后，此处可进行更自然的自由对话与深度原因分析。")
+                append("提示：安装本地Gemma模型后，此处可进行更自然的自由对话与深度原因分析。")
             }
         }.trim()
 
@@ -1468,7 +1468,7 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
                         userPrompt = factLine,
                         maxTokens = 100,
                         temperature = 0.2,
-                    )?.takeIf { it.isNotBlank() }
+                    )?.takeIf { preservesStats(factLine, it) }
                 } else null
 
                 ChatAnswerResult(
@@ -1592,14 +1592,14 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         return tokens
     }
 
-    /** Batch classify auto-capture notifications using smallest installed Qwen3 model */
+    /** Batch classify auto-capture notifications using selected Gemma 4 model */
     suspend fun classifyCapturesBatch(
         captures: List<LedgerCapture>,
         verdicts: List<RuleClassificationVerdict>,
         book: LedgerBook,
     ): List<AiCaptureFields?>? {
         if (captures.isEmpty()) return emptyList()
-        val model = aiEngine.smallestInstalledModel(book.settings)
+        val model = aiEngine.selectedModel(book.settings)
         if (!LlamaJniBridge.nativeLibAvailable || !aiEngine.isInstalled(model)) return null
 
         val catList = AppCategories.expenseCategories.joinToString("|") { it.name }

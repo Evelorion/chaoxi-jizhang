@@ -180,7 +180,7 @@ object AppCategories {
 }
 
 const val NEEDS_REVIEW_TAG = "待确认"
-const val AI_TAG = "千问整理"
+const val AI_TAG = "Gemma整理"
 const val AI_FIXED_RULE_TAG = "AI纠错"
 const val RULE_TAG = "规则分类"
 const val DEFAULT_AI_CAPTURE_SPEC =
@@ -220,7 +220,7 @@ data class LedgerEntry(
         get() = NEEDS_REVIEW_TAG in tags
 
     val isAiTagged: Boolean
-        get() = AI_TAG in tags || AI_FIXED_RULE_TAG in tags
+        get() = AI_TAG in tags || "千问整理" in tags || AI_FIXED_RULE_TAG in tags
 }
 
 @Serializable
@@ -349,7 +349,7 @@ data class VaultSettings(
     val voiceInputEnabled: Boolean = true,
     val locationMode: LocationTrackingMode = LocationTrackingMode.foregroundLazy,
     val autoRecordLocation: Boolean = false,
-    val localAiModelId: String = "qwen35-2b-q4",
+    val localAiModelId: String = "gemma-4-e2b-q4",
     val autoAiCaptureEnabled: Boolean = true,
     // v3.0 UI & PennyWise-inspired personalization
     val userName: String = "知账用户",

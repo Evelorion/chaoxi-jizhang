@@ -134,7 +134,17 @@ class VaultStorage(private val context: Context) {
         val updated = book.copy(updatedAt = Instant.now().toString())
         val encoded = json.encodeToString(LedgerBook.serializer(), updated)
         val encrypted = cipher.encrypt(encoded, passphrase)
-        primaryVaultFile.writeText(encrypted, Charsets.UTF_8)
+        val vault = android.util.AtomicFile(primaryVaultFile)
+        val output = vault.startWrite()
+        try {
+            output.write(encrypted.toByteArray(Charsets.UTF_8))
+            output.fd.sync()
+            vault.finishWrite(output)
+            check(primaryVaultFile.readText(Charsets.UTF_8) == encrypted) { "账本写入校验失败" }
+        } catch (failure: Throwable) {
+            vault.failWrite(output)
+            throw failure
+        }
     }
 
     suspend fun resetVault() = withContext(Dispatchers.IO) {

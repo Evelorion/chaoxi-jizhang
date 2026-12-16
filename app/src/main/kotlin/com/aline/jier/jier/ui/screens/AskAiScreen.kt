@@ -241,7 +241,7 @@ fun AskAiScreen(
                             text = if (aiModelReady) {
                                 tr("离线运行 · ${activeModel.name}", "Offline Ready · ${activeModel.name}", "オフライン稼働 · ${activeModel.name}")
                             } else {
-                                tr("本地规则引擎在线 · 点击装千问", "Rule Engine Ready · Tap to get Qwen", "ローカルルール稼働中・AIモデル導入")
+                                tr("本地规则引擎在线 · 点击装Gemma", "Rule Engine Ready · Tap to get Gemma", "ローカルルール稼働中・AIモデル導入")
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
@@ -372,9 +372,9 @@ fun AskAiScreen(
                             Text(
                                 text = if (aiModelReady) {
                                     tr(
-                                        "检索真实账本 · 千问首字预热中…",
-                                        "Grounding ledger · Warming Qwen…",
-                                        "家計簿照合中・Qwen 準備中…",
+                                        "检索真实账本 · Gemma首字预热中…",
+                                        "Grounding ledger · Warming Gemma…",
+                                        "家計簿照合中・Gemma 準備中…",
                                     )
                                 } else {
                                     tr(
@@ -570,7 +570,7 @@ private fun ChatBubble(
                     if (timeStr.isNotEmpty()) {
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = if (isUser) timeStr else "$timeStr · ${if (message.usedRuleFastPath) "⚡ 本地秒算" else "✦ Qwen 推理"}",
+                            text = if (isUser) timeStr else "$timeStr · ${if (message.usedRuleFastPath) "⚡ 本地秒算" else "✦ Gemma 推理"}",
                             style = MaterialTheme.typography.labelSmall,
                             color = if (isUser) MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.75f)
                             else MaterialTheme.colorScheme.onSurfaceVariant,

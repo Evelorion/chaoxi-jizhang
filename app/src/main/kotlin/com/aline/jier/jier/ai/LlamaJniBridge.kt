@@ -44,9 +44,9 @@ object LlamaJniBridge {
         return when {
             primary.contains("arm64") && nativeLibAvailable -> ""
             primary.contains("arm64") && !nativeLibAvailable ->
-                "设备为 64 位 ARM，但推理库未能加载（可进入设置 → 本地千问 → AI 自检查看详情）。"
+                "设备为 64 位 ARM，但推理库未能加载（可进入设置 → 本地Gemma → AI 自检查看详情）。"
             primary.contains("x86_64") ->
-                "当前为 x86_64 模拟器环境：可正常使用规则智能记账与问账本快路径；本地千问大模型需在 arm64 真机运行。"
+                "当前为 x86_64 模拟器环境：可正常使用规则智能记账与问账本快路径；本地Gemma大模型需在 arm64 真机运行。"
             else ->
                 "当前处理器架构 ($primary) 暂不支持本地大模型推理，规则记账与账本问答仍可正常使用。"
         }

@@ -7,7 +7,7 @@ import com.aline.jier.jier.model.LedgerEntry
  *
  * 用于打通「口语描述 / 品类问法」（如“汉堡店”“喝咖啡”“坐地铁”“寄快递”“买药”）
  * 与「真实账本商户/标题」（如“麦当劳”“瑞幸”“MTR”“顺丰”“万宁”）之间的语义断层。
- * 既作为本地模糊检索引擎的常识底座，也为 Qwen3 本地 AI 大脑提供高质量推理上下文。
+ * 既作为本地模糊检索引擎的常识底座，也为 Gemma 4 本地 AI 大脑提供高质量推理上下文。
  */
 object SemanticConceptIndex {
 

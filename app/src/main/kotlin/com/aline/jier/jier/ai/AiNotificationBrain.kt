@@ -37,7 +37,7 @@ import kotlin.math.min
 @Serializable
 data class BrainContextSnapshot(
     val autoCaptureEnabled: Boolean = true,
-    val localAiModelId: String = "qwen3-06b-q4",
+    val localAiModelId: String = "gemma-4-e2b-q4",
     val aiCaptureSpec: String = DEFAULT_AI_CAPTURE_SPEC,
     val defaultExpenseCategoryId: String = "daily",
     val customRules: List<CategorizationRule> = emptyList(),
@@ -205,10 +205,10 @@ object AiBrainStore {
             val existing = peekStagedDecisions(context).toMutableList()
             val byId = existing.associateBy { it.capture.id }.toMutableMap()
             decisions.forEach { byId[it.capture.id] = it }
-            val trimmed = byId.values.sortedByDescending { it.decidedAtMillis }.take(120)
+            val trimmed = byId.values.sortedBy { it.decidedAtMillis }
             prefs(context).edit()
                 .putString(KEY_STAGED_DECISIONS, json.encodeToString(kotlinx.serialization.builtins.ListSerializer(BrainDecision.serializer()), trimmed))
-                .apply()
+                .commit().also { check(it) { "暂存队列写入失败" } }
         }
     }
 
@@ -219,13 +219,14 @@ object AiBrainStore {
         }.getOrDefault(emptyList())
     }
 
-    fun acknowledgeStagedDecisions(context: Context, captureIds: Set<String>) {
-        if (captureIds.isEmpty()) return
+    fun acknowledgeStagedDecisions(context: Context, saved: List<BrainDecision>) {
+        if (saved.isEmpty()) return
         synchronized(this) {
-            val remaining = peekStagedDecisions(context).filterNot { it.capture.id in captureIds }
+            val committed = saved.toSet()
+            val remaining = peekStagedDecisions(context).filterNot { it in committed }
             prefs(context).edit()
                 .putString(KEY_STAGED_DECISIONS, json.encodeToString(kotlinx.serialization.builtins.ListSerializer(BrainDecision.serializer()), remaining))
-                .apply()
+                .commit().also { check(it) { "暂存队列写入失败" } }
         }
     }
 
@@ -259,7 +260,7 @@ object AiBrainStore {
                     merchant = d.normalizedMerchant,
                     categoryName = catName,
                     amountText = "${d.capture.currency} ${"%.2f".format(d.capture.amount)}",
-                    modeLabel = if (d.usedLlm) "千问大脑" else "规则大脑",
+                    modeLabel = if (d.usedLlm) "Gemma大脑" else "规则大脑",
                     reasoning = d.reasoning,
                     latencyMs = d.latencyMs,
                     timestampMillis = d.decidedAtMillis,
@@ -273,7 +274,7 @@ object AiBrainStore {
                 ruleFixedCount = cur.ruleFixedCount + fixedCount,
                 memoryHitCount = cur.memoryHitCount + memCount,
                 avgLatencyMs = blendedAvg,
-                lastMode = if (llmCount > 0) "千问大脑刚整理 ${decisions.size} 笔" else "本地大脑快路径整理 ${decisions.size} 笔",
+                lastMode = if (llmCount > 0) "Gemma大脑刚整理 ${decisions.size} 笔" else "本地大脑快路径整理 ${decisions.size} 笔",
                 recentTraces = (newTraces + cur.recentTraces).distinctBy { it.id }.take(20),
             )
             prefs(context).edit()
@@ -354,7 +355,7 @@ object AiNotificationBrain {
 
     private val shoppingAndOrderSources = setOf("taobao", "jd", "pinduoduo", "xianyu", "wallet")
 
-    /** 从同一时段（±30分钟）的多条原始通知中提炼平台、店铺与所买商品，供 Qwen3 与规则联合分析。 */
+    /** 从同一时段（±30分钟）的多条原始通知中提炼平台、店铺与所买商品，供 Gemma 4 与规则联合分析。 */
     fun synthesizeCompanionContext(
         capture: LedgerCapture,
         companions: List<RawNotification>,
@@ -560,10 +561,10 @@ object AiNotificationBrain {
         }
 
         // Non-transfers go through the Brain in micro-batches of 4
-        val model = aiEngine.smallestInstalledModel(virtualBook.settings)
+        val model = aiEngine.selectedModel(virtualBook.settings)
         val llmAvailable = LlamaJniBridge.nativeLibAvailable && aiEngine.isInstalled(model)
 
-        nonTransfers.chunked(4).forEach { batch ->
+        nonTransfers.chunked(2).forEach { batch ->
             val batchDecisions = processBatchThroughBrain(
                 context = context,
                 batch = batch,
@@ -576,7 +577,8 @@ object AiNotificationBrain {
             decisions += batchDecisions
         }
 
-        // Also let local Qwen3 Brain autonomously examine ambiguous "needs_amount" notifications
+        val rescuedIds = mutableSetOf<String>()
+        // Also let local Gemma 4 Brain autonomously examine ambiguous "needs_amount" notifications
         if (llmAvailable) {
             val ambiguousRaws = com.aline.jier.jier.RawNotificationStore.peek(context, 10)
                 .filter { it.status == "needs_amount" && it.id !in stagedById }
@@ -587,11 +589,12 @@ object AiNotificationBrain {
                     com.aline.jier.jier.RawNotificationStore.markStatus(
                         context,
                         raw.id,
-                        "ignored_ad",
-                        "千问大脑判断为非交易/营销通知",
+                        "unparsed",
+                        "无法核实人民币支出，请查看原文并手动补记",
                     )
                 } else {
                     val (amt, merch, catId) = rescued
+                    rescuedIds += raw.id
                     val cap = LedgerCapture(
                         id = raw.id,
                         title = merch,
@@ -614,12 +617,6 @@ object AiNotificationBrain {
                         mergeKey = "",
                         relatedSources = emptyList(),
                     )
-                    com.aline.jier.jier.RawNotificationStore.markStatus(
-                        context,
-                        raw.id,
-                        "parsed",
-                        "千问大脑模糊识别 ¥${"%.2f".format(amt)}",
-                    )
                     decisions += BrainDecision(
                         capture = cap,
                         resolvedTitle = "$merch ${AppCategories.byId(catId).name}".trim(),
@@ -628,11 +625,11 @@ object AiNotificationBrain {
                         categoryId = catId,
                         categoryConfidence = 0.78,
                         tags = listOf(raw.sourceLabel, com.aline.jier.jier.model.AI_TAG),
-                        note = "千问大脑从模糊通知中提取入账",
+                        note = "Gemma大脑从模糊通知中提取入账",
                         usedLlm = true,
                         fixedRule = false,
                         usedCorrectionMemory = false,
-                        reasoning = "千问大脑从非标准通知自动辨识金额并入账",
+                        reasoning = "Gemma大脑从非标准通知自动辨识金额并入账",
                         latencyMs = 120L,
                     )
                 }
@@ -641,6 +638,9 @@ object AiNotificationBrain {
 
         if (decisions.isNotEmpty()) {
             AiBrainStore.enqueueStagedDecisions(context, decisions)
+            rescuedIds.forEach { id ->
+                com.aline.jier.jier.RawNotificationStore.markStatus(context, id, "parsed", "已核实支出，已暂存待写入")
+            }
             AiBrainStore.appendTelemetry(context, decisions)
             AutoCaptureStore.acknowledge(context, decisions.map { it.capture.toMap() })
         }
@@ -655,7 +655,7 @@ object AiNotificationBrain {
         val catNames = AppCategories.expenseCategories.joinToString("|") { it.name }
         val reply = aiEngine.generateOnce(
             model = model,
-            systemPrompt = "你是潮汐大脑通知审核器。先判断通知是否为已实际发生的收付款，广告/任务/额度提醒填 \"tx\":false。只输出一行JSON：{\"tx\":true|false,\"a\":0.0,\"m\":\"商户\",\"c\":\"分类\"}。分类：$catNames",
+            systemPrompt = "你是潮汐大脑通知审核器。只识别已完成的人民币支出，a只填实付金额，不能填余额、原价、积分或尾号。退款、收入、转账和不确定的通知均拒绝。先判断通知是否为已实际发生的付款，广告/任务/额度提醒填 \"tx\":false。只输出一行JSON：{\"tx\":true|false,\"a\":0.0,\"m\":\"商户\",\"c\":\"分类\"}。分类：$catNames",
             userPrompt = "${raw.sourceLabel} | ${raw.title} | ${raw.body.take(180)}",
             maxTokens = 72,
             temperature = 0.1,
@@ -667,7 +667,7 @@ object AiNotificationBrain {
         return runCatching {
             val obj = JSONObject(reply.substring(s, e + 1))
             if (!obj.optBoolean("tx", false)) return null
-            val amt = obj.optDouble("a", 0.0).takeIf { it > 0.0 } ?: return null
+            val amt = obj.optDouble("a", 0.0).takeIf { confirmedExpense(it, raw.title + " " + raw.body) } ?: return null
             val merchant = canonicalizeMerchant(obj.optString("m"), raw.body).ifBlank { raw.sourceLabel }
             val catId = AppCategories.byNameOrId(obj.optString("c"))?.id ?: "daily"
             Triple(amt, merchant, catId)
@@ -724,6 +724,9 @@ object AiNotificationBrain {
 
             // AI 大脑语义识别出非真实交易（例如新型营销/返现/授信通知），直接拦截并不入账
             if (ai != null && !ai.isRealTransaction) {
+                com.aline.jier.jier.RawNotificationStore.markStatus(
+                    context, cap.id, "unparsed", "Gemma 判断为非交易，请核对原文，必要时手动补记"
+                )
                 rejectedCaps += cap
                 return@forEachIndexed
             }
@@ -759,7 +762,7 @@ object AiNotificationBrain {
                     fixedRule = verdict.matchedRuleKeyword != null && ai.categoryId != verdict.categoryId
                     usedMem = memHit != null && memHit.categoryId == finalCatId
                     reasoning = buildString {
-                        append("千问语义终审")
+                        append("Gemma语义终审")
                         if (companion.companionCount > 0) append(" · 跨通知联想(${companion.companionCount}条伴随线索)")
                         if (resolvedPlatform.isNotBlank() || resolvedItem.isNotBlank()) {
                             append(" · ${resolvedPlatform.ifBlank { resolvedMerchant }}:${resolvedItem.ifBlank { "订单" }}")
@@ -882,11 +885,11 @@ object AiNotificationBrain {
                         categoryId = "daily",
                         categoryConfidence = 0.99,
                         tags = listOf("广告拦截"),
-                        note = "本地千问大脑识别为营销/非真实交易",
+                        note = "本地Gemma大脑识别为营销/非真实交易",
                         usedLlm = true,
                         fixedRule = false,
                         usedCorrectionMemory = false,
-                        reasoning = "千问语义判定非真实交易（tx=false），已自动拦截不入账",
+                        reasoning = "Gemma语义判定非真实交易（tx=false），已自动拦截不入账",
                         latencyMs = elapsedPerItem,
                     )
                 },
@@ -927,7 +930,7 @@ object AiNotificationBrain {
             appendLine("你是潮汐账本本地AI大脑。任务：综合扣款通知与同一时段的电商/伴随消息（如淘宝订单/发货通知+微信扣款），先判别是否真实交易，再提炼【在哪个平台(pf)买了什么商品(i)】、归一化商户(m)、生成清晰标题(t)并终审分类(c)。")
             appendLine("铁律1：广告促销、任务返现、最高领XX元、优惠券、贷款授信、未支付提醒全部填 \"tx\":false！")
             appendLine("铁律2：严禁编造金额/币种；仅输出严格 JSON，键为 \"0\",\"1\"...。")
-            appendLine("风格：${ctx.aiCaptureSpec}")
+            appendLine("微信、支付宝是渠道，优先用真实店名；只有金额与商户或订单号吻合才关联商品。退款不能算支出，余额和优惠不是实付。未知字段留空。风格：${ctx.aiCaptureSpec}")
             appendLine("可选分类：$catNames")
             if (fewShotBlock.isNotBlank()) appendLine(fewShotBlock)
             append("每条 JSON 字段：{\"tx\":true,\"t\":\"平台·商品\",\"pf\":\"平台\",\"m\":\"店铺或商户\",\"i\":\"商品\",\"c\":\"分类\",\"cc\":0.9,\"g\":[\"标签\"],\"n\":\"一句话说明在哪个平台买了什么花多少\"}")
@@ -1059,7 +1062,7 @@ object AiNotificationBrain {
         aiEngine: LocalAiEngine,
         settings: VaultSettings,
     ): Triple<Double?, String, String>? = withContext(Dispatchers.IO) {
-        val model = aiEngine.smallestInstalledModel(settings)
+        val model = aiEngine.selectedModel(settings)
         if (!LlamaJniBridge.nativeLibAvailable || !aiEngine.isInstalled(model)) return@withContext null
         val catNames = AppCategories.expenseCategories.joinToString("|") { it.name }
         val reply = aiEngine.generateOnce(
@@ -1075,7 +1078,7 @@ object AiNotificationBrain {
         if (s < 0 || e <= s) return@withContext null
         runCatching {
             val obj = JSONObject(reply.substring(s, e + 1))
-            val amt = obj.optDouble("a", 0.0).takeIf { it > 0 }
+            val amt = obj.optDouble("a", 0.0).takeIf { confirmedExpense(it, raw.title + " " + raw.body) }
             val merchant = canonicalizeMerchant(obj.optString("m"), raw.body).ifBlank { raw.sourceLabel }
             val catId = AppCategories.byNameOrId(obj.optString("c"))?.id ?: "daily"
             Triple(amt, merchant, catId)

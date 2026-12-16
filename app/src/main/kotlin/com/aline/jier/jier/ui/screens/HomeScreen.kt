@@ -164,7 +164,7 @@ fun HomeScreen(
     ) {
         item {
             val aiPill = if (aiModelReady) {
-                tr("✨ 千问守护中", "✨ Qwen Active", "✨ Qwen 保護")
+                tr("✨ Gemma守护中", "✨ Gemma Active", "✨ Gemma 保護")
             } else {
                 tr("⚡ 本地规则引擎", "⚡ Rule Engine", "⚡ ルール保護")
             }
@@ -671,7 +671,7 @@ fun HomeScreen(
                         }
                         if (explanation == null) {
                             Text(
-                                text = "问千问 →",
+                                text = "问Gemma →",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.primary,

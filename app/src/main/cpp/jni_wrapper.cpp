@@ -239,7 +239,8 @@ static void consumeCompleteUtf8ToUtf16(std::string& pending, std::vector<jchar>&
 static bool isChatStopPiece(const char* data, int32_t length) {
     if (length <= 0 || !data) return false;
     std::string_view sv(data, static_cast<size_t>(length));
-    return sv == "<|im_end|>" ||
+    return sv == "<turn|>" || sv == "<|turn>" || sv == "<eos>" ||
+           sv == "<|im_end|>" ||
            sv == "<|endoftext|>" ||
            sv == "<|im_start|>" ||
            sv == "<|eot_id|>" ||

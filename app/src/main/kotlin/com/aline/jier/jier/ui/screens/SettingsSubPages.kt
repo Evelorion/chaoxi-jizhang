@@ -135,7 +135,7 @@ fun LocalAiSettingsPage(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        item { SubPageHeader("本地千问 AI 与自检", onBack) }
+        item { SubPageHeader("本地Gemma AI 与自检", onBack) }
 
         item {
             ChaoxiCard {
@@ -155,7 +155,7 @@ fun LocalAiSettingsPage(
 
         items(LocalAiModel.available) { model ->
             val status = uiState.downloadStatuses[model.id] ?: ModelDownloadStatus(model.id)
-            val isSelected = settings.localAiModelId == model.id
+            val isSelected = LocalAiModel.byId(settings.localAiModelId).id == model.id
             ChaoxiCard(
                 containerColor = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f) else null,
                 onClick = { onSelectModel(model) },
@@ -461,7 +461,7 @@ fun CustomRulesPage(
             }
         }
         if (rules.isEmpty()) {
-            item { ChaoxiCard { Text("尚未添加自定义规则。命中的规则会先初判分类与标签，再交给千问终审。") } }
+            item { ChaoxiCard { Text("尚未添加自定义规则。命中的规则会先初判分类与标签，再交给Gemma终审。") } }
         } else {
             item {
                 GroupedList {
@@ -543,8 +543,8 @@ fun CustomCategoriesPage(
             ChaoxiCard {
                 Text(
                     tr(
-                        "自定义分类可在记账弹窗中直接选用，也会同步提供给本地千问 AI 识别与对账统计。",
-                        "Custom categories appear in Add Entry, analytics, and local Qwen AI classification.",
+                        "自定义分类可在记账弹窗中直接选用，也会同步提供给本地Gemma AI 识别与对账统计。",
+                        "Custom categories appear in Add Entry, analytics, and local Gemma AI classification.",
                         "カスタムカテゴリは記帳・集計・ローカルAI分類に自動反映されます。",
                     ),
                     style = MaterialTheme.typography.bodySmall,
@@ -963,7 +963,7 @@ fun AiBrainConsolePage(
                 Spacer(Modifier.height(10.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("累计消化：${telemetry.totalProcessed} 笔", style = MaterialTheme.typography.labelLarge)
-                    Text("千问深度：${telemetry.llmProcessed} 笔", style = MaterialTheme.typography.labelLarge)
+                    Text("Gemma深度：${telemetry.llmProcessed} 笔", style = MaterialTheme.typography.labelLarge)
                     Text("均耗时：${telemetry.avgLatencyMs}ms", style = MaterialTheme.typography.labelLarge)
                 }
                 Spacer(Modifier.height(4.dp))

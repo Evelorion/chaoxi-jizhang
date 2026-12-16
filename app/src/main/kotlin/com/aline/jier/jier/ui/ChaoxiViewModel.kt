@@ -59,6 +59,7 @@ import com.aline.jier.jier.model.ThemePaletteOption
 import com.aline.jier.jier.model.VaultSettings
 import com.aline.jier.jier.ui.components.ChaoxiTab
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -258,7 +259,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         viewModelScope.launch {
-            runCatching { storage.unlockVault(passphrase) }
+            runCatching { writes.lock.withLock { storage.unlockVault(passphrase) } }
                 .onSuccess { book ->
                     sessionPassphrase = passphrase
                     AppCategories.syncCustomCategories(book.settings.customCategories)
@@ -295,6 +296,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun lockVaultNow() {
+        sessionGeneration++
         sessionPassphrase = null
         queryEngine.resetContext()
         _uiState.update {
@@ -307,7 +309,8 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
 
     fun resetVaultCompletely() {
         viewModelScope.launch {
-            storage.resetVault()
+            writes.persist({ storage.resetVault() })
+            sessionGeneration++
             sessionPassphrase = null
             queryEngine.resetContext()
             _uiState.update {
@@ -376,9 +379,41 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
 
     // ── Book Mutation Helper ───────────────────────────────────────────────
 
+    private val writes = VaultWrites()
+    private var sessionGeneration = 0L
+
+    private fun acceptCloudSnapshot(base: LedgerBook, result: LedgerBook): Boolean {
+        if (!isCurrentSnapshot(base, _uiState.value.book)) {
+            _uiState.update { it.copy(isCloudSyncing = false, cloudStatusText = "本地账本有更新，正在重新同步") }
+            scheduleCloudAutoSync()
+            return false
+        }
+        updateBook(triggerAutoSync = false) { result }
+        return true
+    }
+
     private fun updateBook(triggerAutoSync: Boolean = true, transform: (LedgerBook) -> LedgerBook) {
         val pass = sessionPassphrase ?: return
+        val generation = sessionGeneration
         val updated = transform(_uiState.value.book)
+        val version = writes.nextVersion()
+        publishBook(updated)
+        viewModelScope.launch {
+            runCatching {
+                writes.persistVersion(
+                    version = version,
+                    save = {
+                        if (generation == sessionGeneration) {
+                            storage.saveBook(updated, sessionPassphrase ?: pass)
+                        }
+                    },
+                )
+            }.onFailure { showBanner("保存失败：${it.message}", isError = true) }
+        }
+        if (triggerAutoSync) scheduleCloudAutoSync()
+    }
+
+    private fun publishBook(updated: LedgerBook) {
         AppCategories.syncCustomCategories(updated.settings.customCategories)
         AppI18n.sync(updated.settings.language)
         AiBrainStore.syncContextFromBook(getApplication(), updated)
@@ -388,13 +423,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
                 aiSuggestions = queryEngine.buildSuggestions(updated),
             )
         }
-        viewModelScope.launch {
-            runCatching { storage.saveBook(updated, pass) }
-                .onFailure { showBanner("保存失败：${it.message}", isError = true) }
-        }
-        if (triggerAutoSync) {
-            scheduleCloudAutoSync()
-        }
+
     }
 
     private fun scheduleCloudAutoSync() {
@@ -445,14 +474,15 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
     ) {
         if (serverUrl.isBlank() || vaultId.length < 3 || bearer.length < 4 || passphrase.length < 4) return
         _uiState.update { it.copy(isCloudSyncing = true, cloudStatusText = "正在自动同步本地账本至云端…") }
+        val syncBase = _uiState.value.book
         cloudSync.pushOrMerge(
             serverUrl = serverUrl,
             vaultId = vaultId,
             syncToken = bearer,
             passphrase = passphrase,
-            localBook = _uiState.value.book,
+            localBook = syncBase,
         ).onSuccess { outcome ->
-            updateBook(triggerAutoSync = false) { outcome.mergedBook }
+            if (!acceptCloudSnapshot(syncBase, outcome.mergedBook)) return@onSuccess
             _uiState.update {
                 it.copy(
                     isCloudSyncing = false,
@@ -507,8 +537,10 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
         }
         viewModelScope.launch {
             runCatching {
-                storage.saveBook(_uiState.value.book, newPass)
-                sessionPassphrase = newPass
+                writes.lock.withLock {
+                    storage.saveBook(_uiState.value.book, newPass)
+                    sessionPassphrase = newPass
+                }
                 if (_uiState.value.book.settings.biometricUnlockEnabled) {
                     storage.saveBiometricPassphrase(newPass)
                 }
@@ -803,66 +835,51 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(isSyncingCapture = true) }
             try {
                 val app = getApplication<Application>()
-                var updatedBook = _uiState.value.book
-                if (!updatedBook.settings.autoCaptureEnabled) return@launch
+                val generation = sessionGeneration
+                val initial = _uiState.value.book
+                if (!initial.settings.autoCaptureEnabled) return@launch
 
-                AiBrainStore.syncContextFromBook(app, updatedBook)
+                AiBrainStore.syncContextFromBook(app, initial)
 
                 // 1. 先运行本地 AI 大脑消化队列中尚未消化的通知（全部通知必须经由大脑）
-                val freshlyDigested = AiNotificationBrain.digestPendingQueue(
+                AiNotificationBrain.digestPendingQueue(
                     context = app,
                     aiEngine = aiEngine,
                     maxItems = 8,
                 )
 
                 // 2. 取出大脑暂存决策（包括应用锁屏期间在后台由大脑先行处理好的通知）
+                if (generation != sessionGeneration) return@launch
+                val pass = sessionPassphrase ?: return@launch
+                val current = _uiState.value.book
+                if (!current.settings.autoCaptureEnabled) return@launch
                 val staged = AiBrainStore.peekStagedDecisions(app)
-                val legacyReviewCount = updatedBook.entries.count { it.needsReview }
-                if (staged.isEmpty() && freshlyDigested.isEmpty() && legacyReviewCount == 0) {
-                    autoCapture.updateDrainService(0)
-                    refreshSystemStatus()
-                    if (!silent) showBanner("暂无待大脑消化的支付通知")
-                    return@launch
-                }
-
-                val committedIds = mutableSetOf<String>()
-                for (decision in staged) {
-                    updatedBook = AiNotificationBrain.commitDecisionToBook(updatedBook, decision)
-                    committedIds += decision.capture.id
-                }
-                if (legacyReviewCount > 0) {
-                    updatedBook = updatedBook.copy(
-                        entries = updatedBook.entries.map { entry ->
-                            if (entry.needsReview) {
-                                entry.copy(
-                                    tags = (entry.tags.filterNot { it == com.aline.jier.jier.model.NEEDS_REVIEW_TAG } +
-                                        com.aline.jier.jier.model.AI_TAG).distinct(),
-                                )
-                            } else entry
-                        }
+                if (staged.isNotEmpty()) {
+                    // No suspension between reading the current book and publishing the merged state.
+                    val updated = applyStaged(current, staged)
+                    val version = writes.nextVersion()
+                    publishBook(updated)
+                    writes.persistVersion(
+                        version = version,
+                        save = {
+                            check(generation == sessionGeneration) { "账本已锁定，稍后重试落盘" }
+                            storage.saveBook(updated, sessionPassphrase ?: pass)
+                        },
+                        acknowledge = { AiBrainStore.acknowledgeStagedDecisions(app, staged) },
                     )
-                }
-                if (committedIds.isNotEmpty() || legacyReviewCount > 0) {
-                    if (committedIds.isNotEmpty()) {
-                        AiBrainStore.acknowledgeStagedDecisions(app, committedIds)
-                    }
-                    updateBook { updatedBook }
-                    if (!silent) {
-                        val llmUsed = staged.count { it.usedLlm }
-                        val msg = when {
-                            committedIds.isNotEmpty() && llmUsed > 0 ->
-                                "AI 大脑已完成 ${committedIds.size} 笔自动确认（千问深度 $llmUsed 笔）"
-                            committedIds.isNotEmpty() ->
-                                "AI 大脑已自动确认整理 ${committedIds.size} 笔流水"
-                            else ->
-                                "AI 大脑已自动确认 $legacyReviewCount 笔历史流水"
-                        }
-                        showBanner(msg)
-                    }
+                    if (generation != sessionGeneration) return@launch
+                    scheduleCloudAutoSync()
+                    if (!silent) showBanner("已保存 ${staged.size} 条通知处理结果，新增 ${updated.entries.size - current.entries.size} 笔流水")
+                } else if (!silent) {
+                    showBanner("暂无待入账的支付通知")
                 }
                 val left = autoCapture.stats()["pendingCount"] ?: 0
                 if (left > 0) autoCapture.updateDrainService(left) else autoCapture.updateDrainService(0)
                 refreshSystemStatus()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                showBanner("自动入账未完成，将重试：${e.message}", isError = true)
             } finally {
                 _uiState.update { it.copy(isSyncingCapture = false) }
             }
@@ -874,7 +891,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
             val book = _uiState.value.book
             val rescued = AiNotificationBrain.rescueRawNotification(raw, aiEngine, book.settings)
             if (rescued == null || rescued.first == null) {
-                showBanner("本地千问模型未就绪或未能识别出有效金额，可手动补记", isError = true)
+                showBanner("本地Gemma模型未就绪或未能识别出有效金额，可手动补记", isError = true)
                 return@launch
             }
             val (amt, merchant, catId) = rescued
@@ -914,7 +931,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
         showBanner("已补记并标记为已处理")
     }
 
-    // ── Local Qwen3 Model Management ──────────────────────────────────────
+    // ── Local Gemma 4 Model Management ──────────────────────────────────────
 
     fun refreshModelStatuses() {
         viewModelScope.launch {
@@ -1394,7 +1411,8 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
             viewModelScope.launch {
                 // Merge any extra duplicate vaults under the same username before syncing to primary vault
                 if (auth.vaultIds.size > 1) {
-                    var merged = _uiState.value.book
+                    val mergeBase = _uiState.value.book
+                    var merged = mergeBase
                     for (otherId in auth.vaultIds) {
                         if (otherId == chosenVault) continue
                         val pulled = cloudSync.pullAndMerge(
@@ -1413,7 +1431,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
                             )
                         }
                     }
-                    updateBook(triggerAutoSync = false) { merged }
+                    acceptCloudSnapshot(mergeBase, merged)
                 }
                 runAutoCloudSync(
                     serverUrl = cleanUrl,
@@ -1556,14 +1574,15 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
         storage.saveCloudCredentials(syncToken.trim(), savedPass)
         viewModelScope.launch {
             _uiState.update { it.copy(isCloudSyncing = true, cloudStatusText = "正在本地加密并同步…") }
+            val syncBase = _uiState.value.book
             cloudSync.pushOrMerge(
                 serverUrl = serverUrl,
                 vaultId = vaultId,
                 syncToken = bearer,
                 passphrase = effectivePass,
-                localBook = _uiState.value.book,
+                localBook = syncBase,
             ).onSuccess { outcome ->
-                updateBook(triggerAutoSync = false) { outcome.mergedBook }
+                if (!acceptCloudSnapshot(syncBase, outcome.mergedBook)) return@onSuccess
                 _uiState.update {
                     it.copy(
                         isCloudSyncing = false,
@@ -1594,14 +1613,15 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
         storage.saveCloudCredentials(syncToken.trim(), savedPass)
         viewModelScope.launch {
             _uiState.update { it.copy(isCloudSyncing = true, cloudStatusText = "正在拉取云端密文并合并…") }
+            val syncBase = _uiState.value.book
             cloudSync.pullAndMerge(
                 serverUrl = serverUrl,
                 vaultId = vaultId,
                 syncToken = bearer,
                 passphrase = effectivePass,
-                localBook = _uiState.value.book,
+                localBook = syncBase,
             ).onSuccess { outcome ->
-                updateBook(triggerAutoSync = false) { outcome.mergedBook }
+                if (!acceptCloudSnapshot(syncBase, outcome.mergedBook)) return@onSuccess
                 _uiState.update {
                     it.copy(
                         isCloudSyncing = false,

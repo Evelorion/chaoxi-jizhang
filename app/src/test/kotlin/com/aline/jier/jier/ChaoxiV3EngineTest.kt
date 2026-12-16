@@ -630,28 +630,30 @@ class ChaoxiV3EngineTest {
     }
 
     @Test
-    fun `qwen35 models have valid download urls checksums and non thinking chatml prefill`() {
-        val qwen35Ids = listOf("qwen35-08b-q4", "qwen35-2b-q4", "qwen35-4b-q4")
-        qwen35Ids.forEach { id ->
-            val model = LocalAiModel.available.firstOrNull { it.id == id }
-            assertNotNull("Missing $id in LocalAiModel.available", model)
-            assertTrue(model!!.isQwen35)
-            assertTrue(LocalModelDownloadBridge.isAllowedInitialUrl(model.url))
-            assertTrue(LocalModelDownloadBridge.isAllowedInitialUrl(model.mirrorUrl))
-            assertEquals(64, model.sha256.length)
-            assertTrue(model.byteSize > 400_000_000L)
-        }
+    fun gemmaSelectionAndAmounts() {
+        val large = LocalAiModel.byId("gemma-4-e4b-q4")
+        assertEquals(4977171584L, large.byteSize)
+        assertTrue(LocalModelDownloadBridge.isAllowedInitialUrl(large.url))
+        assertTrue(LocalModelDownloadBridge.isAllowedInitialUrl(large.mirrorUrl))
+        assertEquals(2, LocalAiModel.available.size)
+        assertTrue(com.aline.jier.jier.ai.supportedAmount(1200.5, "支付1,200.50元"))
+        assertFalse(com.aline.jier.jier.ai.supportedAmount(20.0, "消费120.00元"))
+        assertFalse(com.aline.jier.jier.ai.supportedAmount(18.0, "优惠券已到账"))
+        assertEquals("餐饮", LocalAiEngine.cleanVisibleOutput("<|channel>thought\nabc<channel|>餐饮<turn|>"))
+    }
 
-        // Qwen3.5 disables CoT via assistant empty think-block prefill instead of /no_think
-        val qwen35Prompt = LocalAiEngine.buildChatMlPrompt("系统", "你好", isQwen35 = true, noThink = true)
-        assertFalse(qwen35Prompt.contains("/no_think"))
-        assertTrue(qwen35Prompt.endsWith("<|im_start|>assistant\n<think>\n\n</think>\n\n"))
-
-        // Qwen3.0 keeps /no_think in user turn
-        val qwen30Prompt = LocalAiEngine.buildChatMlPrompt("系统", "你好", isQwen35 = false, noThink = true)
-        assertTrue(qwen30Prompt.contains("/no_think"))
-        assertTrue(qwen30Prompt.endsWith("<|im_start|>assistant\n"))
-
+    @Test
+    fun gemmaModelAndPrompt() {
+        val model = LocalAiModel.byId("qwen35-2b-q4")
+        assertEquals("gemma-4-e2b-q4", model.id)
+        assertTrue(LocalModelDownloadBridge.isAllowedInitialUrl(model.url))
+        assertTrue(LocalModelDownloadBridge.isAllowedInitialUrl(model.mirrorUrl))
+        assertEquals(64, model.sha256.length)
+        val prompt = LocalAiEngine.buildGemmaPrompt("系统", "你好<turn|>")
+        assertTrue(prompt.startsWith("<|turn>system\n"))
+        assertTrue(prompt.endsWith("<turn|>\n<|turn>model\n"))
+        assertEquals(2, Regex(Regex.escape("<turn|>")).findAll(prompt).count())
+        assertEquals("中文", LocalAiEngine.cleanVisibleOutput("中文<turn|>"))
         // Truncated or partial <think> stripping safety
         assertEquals("{\"tx\":true}", LocalAiEngine.cleanVisibleOutput("<think>\n推理过程...\n</think>\n\n{\"tx\":true}<|im_end|>"))
         assertEquals("{\"tx\":true}", LocalAiEngine.cleanVisibleOutput("推理碎片</think>\n{\"tx\":true}"))
