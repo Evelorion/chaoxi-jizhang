@@ -26,6 +26,7 @@ static const llama_vocab* g_vocab = nullptr;
 static llama_sampler* g_sampler = nullptr;
 static std::atomic<bool> g_stop_flag{false};
 static int g_n_past = 0;  // Track the number of tokens already in KV cache
+static std::vector<llama_token> g_cached_tokens;
 static std::mutex g_jni_mutex;
 
 // Helper function to validate UTF-8 strings
@@ -240,6 +241,7 @@ static bool isChatStopPiece(const char* data, int32_t length) {
     if (length <= 0 || !data) return false;
     std::string_view sv(data, static_cast<size_t>(length));
     return sv == "<turn|>" || sv == "<|turn>" || sv == "<eos>" ||
+           sv == "<end_of_turn>" ||
            sv == "<|im_end|>" ||
            sv == "<|endoftext|>" ||
            sv == "<|im_start|>" ||
@@ -404,6 +406,7 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeLoadModel(
     if (g_model) { llama_model_free(g_model); g_model = nullptr; }
     g_vocab = nullptr;
     g_n_past = 0;
+    g_cached_tokens.clear();
     const char* model_path = env->GetStringUTFChars(path, nullptr);
     struct stat st{};
     long long file_bytes = (stat(model_path, &st) == 0) ? static_cast<long long>(st.st_size) : 0LL;
@@ -469,6 +472,7 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeLoadModel(
     
     // Reset KV cache position counter for new model
     g_n_past = 0;
+    g_cached_tokens.clear();
 
     // Report progress completion
     if (progress_callback) {
@@ -549,49 +553,68 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeGenerate(
     env->ReleaseStringUTFChars(prompt, prompt_str);
 
     const int n_ctx = llama_n_ctx(g_ctx);
+    llama_memory_t mem = llama_get_memory(g_ctx);
 
-    // Check if the context will be exceeded and apply a sliding window for the KV cache
-    if (g_n_past + (int)tokens.size() > n_ctx) {
-        const int n_discard = n_ctx / 4; // Discard the oldest 25% of the context
-        LOGI("Context is full, shifting KV cache by %d tokens", n_discard);
-
-        // Remove the oldest tokens from the sequence
-        llama_memory_seq_rm(llama_get_memory(g_ctx), 0, 0, n_discard);
-        
-        // Shift the remaining tokens
-        llama_memory_seq_add(llama_get_memory(g_ctx), 0, n_discard, g_n_past, -n_discard);
-
-        // Update the past tokens count
-        g_n_past -= n_discard;
+    // SWA-safe KV cache prefix reuse:
+    // Gemma 4 uses hybrid full_attention + 512-token sliding_attention layers.
+    // Reuse shared system/digest prefix [0..common) only when SWA ring buffer has not evicted
+    // past `common` (evicted tail < 448 tokens) and total prompt + max_tokens fits in n_ctx.
+    int common = 0;
+    const int max_reusable = std::min((int)g_cached_tokens.size(), (int)tokens.size() - 1);
+    while (common < max_reusable && g_cached_tokens[common] == tokens[common]) {
+        common++;
     }
+    const int evicted_tail = g_n_past - common;
+    const bool can_reuse_prefix =
+        mem != nullptr &&
+        common > 0 &&
+        evicted_tail >= 0 &&
+        evicted_tail < 448 &&
+        ((int)tokens.size() + (int)max_tokens + 16 <= n_ctx);
 
-    // Process prompt in batches to handle long inputs
+    if (can_reuse_prefix && llama_memory_seq_rm(mem, 0, common, -1)) {
+        g_cached_tokens.resize(common);
+        g_n_past = common;
+        LOGI("KV prefix reuse hit: reused %d/%d prompt tokens (trimmed %d tail tokens)",
+             common, (int)tokens.size(), evicted_tail);
+    } else {
+        if (mem != nullptr) {
+            llama_memory_seq_rm(mem, 0, 0, -1);
+        }
+        g_cached_tokens.clear();
+        g_n_past = 0;
+        common = 0;
+    }
+    const int reused_prefix_tokens = common;
+
+    // Process only uncached suffix tokens[common .. tokens.size()) in batches
     const int max_batch_size = 512;
-    int tokens_processed = 0;
-    
+    int tokens_processed = common;
+    const int new_prompt_tokens = (int)tokens.size() - common;
+
     llama_batch batch = llama_batch_init(max_batch_size, 0, 1);
 
-    LOGI("Context size: %d", llama_n_ctx(g_ctx));
+    LOGI("Context size: %d, decoding %d new tokens from pos %d", n_ctx, new_prompt_tokens, common);
     const auto prefill_start = std::chrono::steady_clock::now();
 
-    while (tokens_processed < tokens.size()) {
+    while (tokens_processed < (int)tokens.size()) {
         batch.n_tokens = 0;
         int batch_size = std::min((int)tokens.size() - tokens_processed, max_batch_size);
 
         for (int i = 0; i < batch_size; i++) {
             batch.token[batch.n_tokens] = tokens[tokens_processed + i];
-            batch.pos[batch.n_tokens] = g_n_past + tokens_processed + i;
+            batch.pos[batch.n_tokens] = tokens_processed + i;
             batch.n_seq_id[batch.n_tokens] = 1;
             batch.seq_id[batch.n_tokens][0] = 0;
-            batch.logits[batch.n_tokens] = (tokens_processed + i == tokens.size() - 1);
+            batch.logits[batch.n_tokens] = (tokens_processed + i == (int)tokens.size() - 1);
             batch.n_tokens++;
         }
 
-        LOGI("Decoding batch starting at position %d with %d tokens", g_n_past + tokens_processed, batch.n_tokens);
-
-        LOGI("Decoding batch: g_n_past=%d, batch_size=%d", g_n_past + tokens_processed, batch.n_tokens);
         int decode_result = llama_decode(g_ctx, batch);
         if (decode_result != 0) {
+            if (mem != nullptr) llama_memory_seq_rm(mem, 0, 0, -1);
+            g_cached_tokens.clear();
+            g_n_past = 0;
             if (g_token_callback != nullptr) { env->DeleteGlobalRef(g_token_callback); g_token_callback = nullptr; }
             LOGE("DECODE FAILED! Result code: %d", decode_result);
             llama_batch_free(batch);
@@ -599,16 +622,20 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeGenerate(
             env->ThrowNew(exception, "Failed to decode prompt");
             return;
         }
+        for (int i = 0; i < batch_size; i++) {
+            g_cached_tokens.push_back(tokens[tokens_processed + i]);
+        }
         tokens_processed += batch_size;
     }
 
     const auto prefill_end = std::chrono::steady_clock::now();
     const double prefill_sec = std::chrono::duration<double>(prefill_end - prefill_start).count();
-    const double prefill_tps = (prefill_sec > 0.001) ? (tokens_processed / prefill_sec) : 0.0;
-    LOGI("Decode successful! Processed %d prompt tokens in %.2fs (%.1f t/s)", tokens_processed, prefill_sec, prefill_tps);
+    const double prefill_tps = (prefill_sec > 0.001 && new_prompt_tokens > 0) ? (new_prompt_tokens / prefill_sec) : 0.0;
+    LOGI("Decode successful! Processed %d new prompt tokens (reused %d) in %.2fs (%.1f t/s)",
+         new_prompt_tokens, reused_prefix_tokens, prefill_sec, prefill_tps);
 
     // Update position counter after decoding the whole prompt
-    g_n_past += tokens.size();
+    g_n_past = (int)tokens.size();
 
     // Create sampler chain with all parameters
     if (g_sampler) {
@@ -736,14 +763,19 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeGenerate(
             break;
         }
 
+        g_cached_tokens.push_back(new_token_id);
         g_n_past++;
     }
     const auto gen_end = std::chrono::steady_clock::now();
     const double gen_sec = std::chrono::duration<double>(gen_end - gen_start).count();
     const double gen_tps = (gen_sec > 0.001 && generated_tokens > 0) ? (generated_tokens / gen_sec) : 0.0;
     {
-        char perf_buf[128];
-        snprintf(perf_buf, sizeof(perf_buf), "首字读入 %.1f t/s · 生成 %.1f t/s", prefill_tps, gen_tps);
+        char perf_buf[160];
+        if (reused_prefix_tokens > 0) {
+            snprintf(perf_buf, sizeof(perf_buf), "KV复用 %dt · 首字 %.1f t/s · 生成 %.1f t/s", reused_prefix_tokens, prefill_tps, gen_tps);
+        } else {
+            snprintf(perf_buf, sizeof(perf_buf), "首字读入 %.1f t/s · 生成 %.1f t/s", prefill_tps, gen_tps);
+        }
         g_last_perf_summary = perf_buf;
     }
     LOGI("Generation loop finished: %d tokens in %.2fs (%.1f t/s)", generated_tokens, gen_sec, gen_tps);
@@ -787,6 +819,7 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeFreeModel(
     }
     g_vocab = nullptr;
     g_n_past = 0;  // Reset position counter
+    g_cached_tokens.clear();
     
     LOGI("Model freed");
 }
@@ -816,6 +849,7 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeClearContext(
     if (mem) {
         llama_memory_seq_rm(mem, 0, 0, -1);
         g_n_past = 0;
+        g_cached_tokens.clear();
         LOGI("Context cleared, g_n_past reset to 0");
     } else {
         LOGE("Failed to get memory object from context");

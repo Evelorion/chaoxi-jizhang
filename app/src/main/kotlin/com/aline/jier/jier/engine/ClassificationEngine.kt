@@ -16,6 +16,7 @@ import com.aline.jier.jier.model.CaptureSource
 import com.aline.jier.jier.model.CaptureTemplate
 import com.aline.jier.jier.model.Currencies
 import com.aline.jier.jier.model.EntryType
+import com.aline.jier.jier.model.ExpenseMood
 import com.aline.jier.jier.model.LedgerBook
 import com.aline.jier.jier.model.LedgerEntry
 import com.aline.jier.jier.model.NEEDS_REVIEW_TAG
@@ -42,6 +43,7 @@ data class AiCaptureFields(
     val categoryConfidence: Double = 0.0,
     val tags: List<String> = emptyList(),
     val note: String? = null,
+    val mood: ExpenseMood = ExpenseMood.none,
     val inferredFields: Set<String> = emptySet(),
     val isRealTransaction: Boolean = true,
 )
@@ -402,11 +404,14 @@ object ClassificationEngine {
                     else -> old.fundingAccount
                 },
                 currency = if (old.currency == "CNY" && capture.currency != "CNY") capture.currency else old.currency,
+                mood = if (old.mood == ExpenseMood.none && aiFields != null && aiFields.mood != ExpenseMood.none) aiFields.mood else old.mood,
                 tags = (old.tags + tags).distinct(),
                 inferredFields = old.inferredFields + inferred,
             )
             entries[mergeIdx] = merged
         } else {
+            val resolvedMood = aiFields?.mood ?: ExpenseMood.none
+            if (resolvedMood != ExpenseMood.none) inferred += "mood"
             val newEntry = LedgerEntry(
                 id = capture.id,
                 title = resolvedTitle,
@@ -420,6 +425,7 @@ object ClassificationEngine {
                 channel = channel,
                 occurredAt = occurredIso,
                 tags = tags,
+                mood = resolvedMood,
                 autoCaptured = true,
                 sourceLabel = sourceLabel(capture.source, capture.channel),
                 fundingAccount = fundingAccount,

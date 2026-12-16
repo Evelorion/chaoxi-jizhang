@@ -182,6 +182,9 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectTab(tab: ChaoxiTab) {
         _uiState.update { it.copy(activeTab = tab, highlightedEntryIds = emptySet()) }
+        if (tab == ChaoxiTab.AskAi && _uiState.value.authState == VaultAuthState.Unlocked) {
+            aiEngine.warmUp(_uiState.value.book.settings)
+        }
     }
 
     fun clearHighlightedEntries() {

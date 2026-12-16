@@ -532,8 +532,8 @@ object AiNotificationBrain {
             }
         }
 
-        // Non-transfers go through the Brain in micro-batches
-        val model = aiEngine.selectedModel(virtualBook.settings)
+        // Non-transfers go through the Brain using smallest installed capture model (two-tier routing: docs/05 §3)
+        val model = aiEngine.captureModelFor(virtualBook.settings)
         val llmAvailable = LlamaJniBridge.nativeLibAvailable &&
             aiEngine.isInstalled(model) &&
             !plan.preferFastPathWithoutLlm
@@ -634,6 +634,7 @@ object AiNotificationBrain {
             maxTokens = 72,
             temperature = 0.1,
             noThink = true,
+            stopOnCompleteJson = true,
         ) ?: return null
         val s = reply.indexOf('{')
         val e = reply.lastIndexOf('}')
@@ -671,17 +672,46 @@ object AiNotificationBrain {
             synthesizeCompanionContext(cap, nearbyRaws)
         }
 
-        val aiResults: List<AiCaptureFields?>? = if (llmAvailable) {
-            runBatchLlmWith4TierDefense(
-                batch = batch,
-                preNormalized = preNormalized,
-                verdicts = verdicts,
-                memoryHits = memoryHits,
-                companionContexts = companionContexts,
+        // 三条速度路径分流（docs/01 §3）：
+        // 若单条通知无跨应用电商伴随消息，且已命中高置信度纠错记忆或（已知商户缓存 + 可信通知模板一致），
+        // 直接走 <10ms 免模型快路径，只把新商户、新格式或跨通知合单送入 Gemma 4 推理，大幅省电提速。
+        val needsLlmMask = batch.indices.map { idx ->
+            val cap = batch[idx]
+            val normM = preNormalized[idx]
+            val comp = companionContexts[idx]
+            val hasShoppingContext = comp.companionCount > 0 || cap.itemName.isNotBlank()
+            if (hasShoppingContext || normM.isBlank()) {
+                true
+            } else {
+                val cachedCat = MerchantCanonicalizer.lookupMerchantCategory(ctx.merchantCategories, normM, cap.rawBody)
+                val tpl = ctx.captureTemplates[ClassificationEngine.captureSkeleton(cap)]?.takeIf { it.trusted }
+                val confidentCustomRule = verdicts[idx].confident && verdicts[idx].matchedRuleKeyword != null && cachedCat != null
+                val trustedRepeatHit = cachedCat != null && tpl != null && tpl.categoryId == cachedCat
+                !(confidentCustomRule || trustedRepeatHit)
+            }
+        }
+
+        val aiResults: List<AiCaptureFields?>? = if (llmAvailable && needsLlmMask.any { it }) {
+            val llmIndices = batch.indices.filter { needsLlmMask[it] }
+            val subResults = runBatchLlmWith4TierDefense(
+                batch = llmIndices.map { batch[it] },
+                preNormalized = llmIndices.map { preNormalized[it] },
+                verdicts = llmIndices.map { verdicts[it] },
+                memoryHits = llmIndices.map { memoryHits[it] },
+                companionContexts = llmIndices.map { companionContexts[it] },
                 ctx = ctx,
                 aiEngine = aiEngine,
                 model = model,
             )
+            if (subResults == null) {
+                null
+            } else {
+                val full = MutableList<AiCaptureFields?>(batch.size) { null }
+                llmIndices.forEachIndexed { subIdx, origIdx ->
+                    full[origIdx] = subResults.getOrNull(subIdx)
+                }
+                full
+            }
         } else null
 
         val elapsedPerItem = ((System.currentTimeMillis() - tStart) / batch.size.coerceAtLeast(1)).coerceAtLeast(1L)
@@ -848,7 +878,7 @@ object AiNotificationBrain {
                 categoryConfidence = confidence,
                 tags = tags,
                 note = finalNote,
-                mood = ExpenseMood.none,
+                mood = ai?.mood ?: ExpenseMood.none,
                 isSubscriptionHint = cap.rawBody.contains("自动续费") || cap.rawBody.contains("会员"),
                 usedLlm = ai != null,
                 fixedRule = fixedRule,
@@ -926,14 +956,15 @@ object AiNotificationBrain {
             model = model,
             systemPrompt = sys,
             userPrompt = rows,
-            maxTokens = 380,
+            maxTokens = 320,
             temperature = 0.1,
             noThink = true,
+            stopOnCompleteJson = true,
         ) ?: return null
 
         // Tier 1: Strict JSON
         val parsed = parseStrictBatchJson(raw, batch.size).toMutableList()
-        // Tier 2: KV Salvage for missing slots
+        // Tier 2: Slot-isolated KV Salvage for missing slots
         for (i in parsed.indices) {
             if (parsed[i] == null) {
                 parsed[i] = salvageSingleFromText(raw, i)
@@ -950,9 +981,10 @@ object AiNotificationBrain {
                     maxTokens = 48,
                     temperature = 0.0,
                     noThink = true,
+                    stopOnCompleteJson = true,
                 )
                 if (!repairRaw.isNullOrBlank()) {
-                    parsed[i] = parseStrictSingleJson(repairRaw) ?: salvageSingleFromText(repairRaw, 0)
+                    parsed[i] = parseStrictSingleJson(repairRaw) ?: salvageSingleFromText(repairRaw, 0, singleObjectMode = true)
                 }
             }
         }
@@ -979,44 +1011,112 @@ object AiNotificationBrain {
         return jsonToAiCaptureFields(obj)
     }
 
-    private fun jsonToAiCaptureFields(obj: JSONObject): AiCaptureFields? {
+    private val invalidCounterpartyTokens = listOf("商家", "店铺", "店鋪", "商户", "付款", "收款", "消费", "未识别", "未知")
+    private val genericMerchantPlaceholders = setOf("未识别商户", "未识别对象", "未知商户", "未知", "null")
+
+    private fun cleanAiField(raw: String?, maxLen: Int): String? {
+        val cleaned = raw.orEmpty()
+            .replace(Regex("""[\r\n"`]+"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+        if (cleaned.isEmpty() || cleaned.lowercase() in genericMerchantPlaceholders) return null
+        return cleaned.take(maxLen).trim().takeIf { it.isNotEmpty() }
+    }
+
+    internal fun parseAiMood(raw: String?): ExpenseMood {
+        val v = raw?.trim().orEmpty()
+        if (v.isEmpty() || v.equals("null", ignoreCase = true)) return ExpenseMood.none
+        return ExpenseMood.entries.firstOrNull {
+            it.name.equals(v, ignoreCase = true) || it.label == v || v.contains(it.label)
+        } ?: ExpenseMood.none
+    }
+
+    internal fun jsonToAiCaptureFields(obj: JSONObject): AiCaptureFields? {
         val isTx = obj.optBoolean("tx", true)
         if (!isTx) {
             return AiCaptureFields(isRealTransaction = false, categoryConfidence = 0.99)
         }
-        val catName = obj.optString("c")
+        val catName = obj.optString("c").trim()
         val cat = AppCategories.byNameOrId(catName) ?: return null
         val tagsArr = obj.optJSONArray("g") ?: JSONArray()
         val tags = buildList {
             for (i in 0 until min(tagsArr.length(), 3)) {
-                val t = tagsArr.optString(i).trim()
-                if (t.isNotEmpty() && t.length <= 6) add(t)
+                val t = cleanAiField(tagsArr.optString(i), maxLen = 6)
+                if (t != null) add(t)
             }
         }
+        val title = cleanAiField(obj.optString("t"), maxLen = 24)
+        val merchant = cleanAiField(obj.optString("m"), maxLen = 20)
+        val rawCounterparty = cleanAiField(obj.optString("p"), maxLen = 16)
+        // 反编造（docs/02 §4 & docs/06 §5）：若模型把商家名/标题抄成付款方或含“商家/店铺/付款”，强制丢弃
+        val safeCounterparty = rawCounterparty?.takeUnless { p ->
+            (title != null && p.equals(title, ignoreCase = true)) ||
+                (merchant != null && (p.equals(merchant, ignoreCase = true) ||
+                    canonicalizeMerchant(p).equals(canonicalizeMerchant(merchant), ignoreCase = true) && canonicalizeMerchant(p).isNotBlank())) ||
+                invalidCounterpartyTokens.any { p.contains(it) }
+        }
+        val itemName = cleanAiField(obj.optString("i"), maxLen = 24)
+        val platform = cleanAiField(obj.optString("pf"), maxLen = 12)
+        val note = cleanAiField(obj.optString("n"), maxLen = 40)
+        val mood = parseAiMood(obj.optString("d"))
+        val rawCc = obj.opt("cc")
+        val parsedCc = when (rawCc) {
+            is Number -> rawCc.toDouble()
+            is String -> rawCc.trim().toDoubleOrNull() ?: 0.85
+            else -> 0.85
+        }.coerceIn(0.0, 1.0)
+
         return AiCaptureFields(
-            title = obj.optString("t").takeIf { it.isNotBlank() },
-            merchant = obj.optString("m").takeIf { it.isNotBlank() },
-            counterpartyName = obj.optString("p").takeIf { it.isNotBlank() },
-            itemName = obj.optString("i").takeIf { it.isNotBlank() },
-            platform = obj.optString("pf").takeIf { it.isNotBlank() },
+            title = title,
+            merchant = merchant,
+            counterpartyName = safeCounterparty,
+            itemName = itemName,
+            platform = platform,
             categoryId = cat.id,
-            categoryConfidence = obj.optDouble("cc", 0.85).coerceIn(0.1, 1.0),
+            categoryConfidence = parsedCc,
             tags = tags,
-            note = obj.optString("n").takeIf { it.isNotBlank() },
+            note = note,
+            mood = mood,
             isRealTransaction = true,
         )
     }
 
-    /** Tier 2 KV Salvage when LLM JSON has syntax truncation */
-    fun salvageSingleFromText(raw: String, index: Int): AiCaptureFields? {
-        val catHit = AppCategories.expenseCategories.firstOrNull { raw.contains(it.name) } ?: return null
-        val mMatch = Regex(""""m"\s*:\s*"([^"]{1,24})"""").find(raw)?.groupValues?.getOrNull(1)
-        val tMatch = Regex(""""t"\s*:\s*"([^"]{1,30})"""").find(raw)?.groupValues?.getOrNull(1)
+    /**
+     * Tier 2 槽位隔离文本抢救（修复原实现忽略 index 导致第 0 条商户/分类串入第 1 条的缺陷）：
+     * 仅在命中当前序号 `"$index"` 所属的 180 字局部窗口（或单条修复模式）内提取分类与商户，置信度固定为 0.50。
+     */
+    fun salvageSingleFromText(
+        raw: String,
+        index: Int,
+        singleObjectMode: Boolean = false,
+    ): AiCaptureFields? {
+        val window = if (singleObjectMode) {
+            raw.take(200)
+        } else {
+            val anchor = Regex(""""$index"\s*:\s*\{""").find(raw)
+                ?: if (index == 0 && !raw.contains("\"1\"")) Regex("""\{""").find(raw) else null
+            if (anchor == null) return null
+            val nextAnchor = Regex(""""${index + 1}"\s*:\s*\{""").find(raw, anchor.range.last + 1)
+            val endExclusive = min(raw.length, min(anchor.range.first + 180, nextAnchor?.range?.first ?: raw.length))
+            raw.substring(anchor.range.first, endExclusive)
+        }
+
+        // Require explicit `"c":` field prefix (even if closing quote/brace was truncated) so a category word inside `"m"`/`"t"` is never misread as `"c"`
+        val rawCat = Regex(""""c"\s*:\s*"?([^",}\r\n]{1,16})""").find(window)?.groupValues?.getOrNull(1)?.trim()
+        val catHit = (if (!rawCat.isNullOrBlank()) {
+            AppCategories.byNameOrId(rawCat)
+        } else if (singleObjectMode && !window.contains("\"m\"") && !window.contains("\"t\"")) {
+            AppCategories.all.sortedByDescending { it.name.length }.firstOrNull { window.contains(it.name) }
+        } else {
+            null
+        }) ?: return null
+        val mMatch = Regex(""""m"\s*:\s*"([^"]{1,24})"""").find(window)?.groupValues?.getOrNull(1)
+        val tMatch = Regex(""""t"\s*:\s*"([^"]{1,30})"""").find(window)?.groupValues?.getOrNull(1)
         return AiCaptureFields(
-            title = tMatch,
-            merchant = mMatch,
+            title = cleanAiField(tMatch, maxLen = 24),
+            merchant = cleanAiField(mMatch, maxLen = 20),
             categoryId = catHit.id,
-            categoryConfidence = 0.55, // Marks salvage tier cleanly
+            categoryConfidence = 0.50,
         )
     }
 
@@ -1031,6 +1131,7 @@ object AiNotificationBrain {
                 categoryConfidence = decision.categoryConfidence,
                 tags = decision.tags,
                 note = decision.note,
+                mood = decision.mood,
             )
         } else {
             AiCaptureFields(
@@ -1041,6 +1142,7 @@ object AiNotificationBrain {
                 categoryConfidence = decision.categoryConfidence,
                 tags = decision.tags,
                 note = decision.note,
+                mood = decision.mood,
             )
         }
         val ruleVerdict = ClassificationEngine.ruleVerdictForCapture(decision.capture, book)
@@ -1061,7 +1163,7 @@ object AiNotificationBrain {
         aiEngine: LocalAiEngine,
         settings: VaultSettings,
     ): Triple<Double?, String, String>? = withContext(Dispatchers.IO) {
-        val model = aiEngine.selectedModel(settings)
+        val model = aiEngine.captureModelFor(settings)
         if (!LlamaJniBridge.nativeLibAvailable || !aiEngine.isInstalled(model)) return@withContext null
         val catNames = AppCategories.expenseCategories.joinToString("|") { it.name }
         val reply = aiEngine.generateOnce(
@@ -1071,6 +1173,7 @@ object AiNotificationBrain {
             maxTokens = 64,
             temperature = 0.1,
             noThink = true,
+            stopOnCompleteJson = true,
         ) ?: return@withContext null
         val s = reply.indexOf('{')
         val e = reply.lastIndexOf('}')

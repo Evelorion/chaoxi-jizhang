@@ -263,7 +263,7 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         history: List<LedgerAiMessage>,
         onStreamChunk: ((String) -> Unit)?,
     ): ChatAnswerResult? {
-        val model = aiEngine.selectedModel(book.settings)
+        val model = aiEngine.activeChatModel(book.settings)
         val today = LocalDate.now()
         val preRuleSpec = parseQueryByRules(question)
         val preConcepts = SemanticConceptIndex.matchClusters(question)
@@ -291,7 +291,15 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
                 if (merchantCatalog.isNotBlank()) append("常见商户:$merchantCatalog")
             }
             val planPrompt = if (recentCtx.isNotBlank()) "上文($recentCtx)\n输入:$question" else question
-            val rawPlan = aiEngine.generateOnce(model, planSys, planPrompt, maxTokens = 96, temperature = 0.1, noThink = true)
+            val rawPlan = aiEngine.generateOnce(
+                model = model,
+                systemPrompt = planSys,
+                userPrompt = planPrompt,
+                maxTokens = 96,
+                temperature = 0.1,
+                noThink = true,
+                stopOnCompleteJson = true,
+            )
             rawPlan?.let { parseBrainPlanJson(it, today) }
         } else {
             null
@@ -407,6 +415,23 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
             it.isNotBlank() && it != question && !question.contains(it)
         }
 
+        // Fast short-circuit after Stage-A typo/intent planning:
+        // If this is a structured factual lookup (not deep saving/habit analysis) and Kotlin already computed
+        // the exact answer, return immediately without burning another 500+ tokens in an open-ended Stage-B pass!
+        if (!needsDeepAiReasoning(question) && exactResult != null && semanticClusters.isEmpty()) {
+            val perf = LlamaJniBridge.lastPerfSummary()
+            val note = buildString {
+                if (typoCorrected != null) append("Gemma纠偏「$question → $typoCorrected」")
+                else append("Gemma语义规划(${plan?.mode ?: "query"})")
+                if (perf.isNotBlank()) append(" · $perf")
+            }
+            return exactResult.copy(
+                usedRuleFastPath = false,
+                resolvedSpec = mergedSpec,
+                brainNote = note,
+            )
+        }
+
         val topicHint = handleSpecialTopicQuestion(effectiveQueryText, book)
             ?: handleSpecialTopicQuestion(question, book)
 
@@ -418,31 +443,43 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
             outsideRecentWindow = matchedOutsideRecentWindow,
         )
 
+        val deepAnalysisMode = needsDeepAiReasoning(question) && isAdviceOrAnalysisQuestion(question)
+
+        // Token budget discipline (docs/03 §7.4 & §8): hand at most Top 5 matched candidates to the model
         val groundingFacts = buildString {
-            appendLine("用户原话：$question")
-            if (typoCorrected != null) appendLine("大脑纠偏后理解：$typoCorrected")
-            if (!plan?.reasoning.isNullOrBlank()) appendLine("大脑关联思路：${plan?.reasoning}")
+            if (typoCorrected != null) appendLine("纠偏理解：$typoCorrected")
             if (semanticClusters.isNotEmpty()) {
-                val cNames = semanticClusters.joinToString("、") { "${it.name}(涵盖:${it.aliases.take(6).joinToString("/")})" }
-                appendLine("语义常识关联：$cNames")
+                val cNames = semanticClusters.joinToString("、") { it.name }
+                appendLine("关联场景：$cNames")
             }
-            if (matchedOutsideRecentWindow) appendLine("提示：近几天窗口内未找到，以下为更早历史中联想命中的关联流水")
+            if (matchedOutsideRecentWindow) appendLine("提示：近期窗口内无记录，以下为更早历史匹配")
             if (semanticHitsAll.isEmpty()) {
-                exactResult?.let { appendLine("精确统计库查询结果：${it.replyText}") }
+                exactResult?.let { appendLine("精确统计：${it.replyText}") }
             }
-            topicHint?.let { appendLine("专项统计参考：${it.replyText}") }
+            if (deepAnalysisMode) {
+                topicHint?.let { appendLine("专项参考：${it.replyText}") }
+            }
             if (matchedEntries.isNotEmpty()) {
-                appendLine("命中的真实明细（共${matchedEntries.size}条）：")
-                matchedEntries.take(10).forEach { e ->
+                val topMatches = matchedEntries.take(5)
+                val totalMatchedCny = matchedEntries
+                    .filter { it.type == EntryType.expense }
+                    .sumOf { Currencies.entryAmountInCny(it, book.settings) ?: 0.0 }
+                appendLine("命中流水（共${matchedEntries.size}笔，支出合计${Currencies.cny.format(totalMatchedCny)}，列前${topMatches.size}笔）：")
+                topMatches.forEach { e ->
                     val dt = e.occurredLocalDateTime().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
-                    val tagsHint = SemanticConceptIndex.conceptTagsForEntry(e).joinToString("/")
-                    val tagSuffix = if (tagsHint.isNotBlank()) " · 关联:$tagsHint" else ""
-                    appendLine("- $dt ${e.title.ifBlank { e.merchant }}（商户:${e.merchant}） ${Currencies.of(e.currency).format(e.amount)} (${AppCategories.byId(e.categoryId).name}$tagSuffix)")
+                    appendLine("- $dt ${entryDisplayName(e)} ${Currencies.of(e.currency).format(e.amount)} (${AppCategories.byId(e.categoryId).name})")
                 }
             } else {
-                appendLine("命中的真实明细：0条")
+                appendLine("命中流水：0笔")
             }
         }
+
+        val digestForValidation = buildLedgerDigest(
+            book = book,
+            matchedEntries = matchedEntries,
+            includeMatchedSection = false,
+            compactMode = !deepAnalysisMode && matchedEntries.isNotEmpty(),
+        )
 
         val llmReply = generateOpenEndedLlmReply(
             question = question,
@@ -451,7 +488,11 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
             onStreamChunk = onStreamChunk,
             matchedEntries = matchedEntries,
             extraGroundingFacts = groundingFacts,
-        )
+            compactDigest = !deepAnalysisMode && matchedEntries.isNotEmpty(),
+            enableThinking = deepAnalysisMode,
+        )?.takeIf { reply ->
+            isGroundedNumericReply("$digestForValidation\n$groundingFacts", reply)
+        }
 
         val finalReply = llmReply?.takeIf { it.isNotBlank() }
             ?: semanticFallbackAnswer?.replyText
@@ -652,23 +693,27 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         book: LedgerBook,
         matchedEntries: List<LedgerEntry> = emptyList(),
         includeMatchedSection: Boolean = true,
+        compactMode: Boolean = false,
     ): String {
         val today = LocalDate.now()
-        val yesterday = today.minusDays(1)
         val ym = YearMonth.from(today)
         val monthEntries = book.entries.filter {
             YearMonth.from(it.occurredLocalDateTime().toLocalDate()) == ym
         }
-        val todayExpenses = book.entries.filter {
-            it.type == EntryType.expense && it.occurredLocalDateTime().toLocalDate() == today
+        val monthExpense = monthEntries.filter { it.type == EntryType.expense }
+            .sumOf { Currencies.entryAmountInCny(it, book.settings) ?: 0.0 }
+        if (compactMode) {
+            return "今天${today}，本月总支出${Currencies.cny.format(monthExpense)}（共${monthEntries.size}笔）。"
         }
+        val yesterday = today.minusDays(1)
         val yesterdayExpenses = book.entries.filter {
             it.type == EntryType.expense && it.occurredLocalDateTime().toLocalDate() == yesterday
         }
+        val todayExpenses = book.entries.filter {
+            it.type == EntryType.expense && it.occurredLocalDateTime().toLocalDate() == today
+        }
         val todayExpSum = todayExpenses.sumOf { Currencies.entryAmountInCny(it, book.settings) ?: 0.0 }
         val yesterdayExpSum = yesterdayExpenses.sumOf { Currencies.entryAmountInCny(it, book.settings) ?: 0.0 }
-        val monthExpense = monthEntries.filter { it.type == EntryType.expense }
-            .sumOf { Currencies.entryAmountInCny(it, book.settings) ?: 0.0 }
         val monthIncome = monthEntries.filter { it.type == EntryType.income }
             .sumOf { Currencies.entryAmountInCny(it, book.settings) ?: 0.0 }
         val topCats = monthEntries.filter { it.type == EntryType.expense }
@@ -717,37 +762,41 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         onStreamChunk: ((String) -> Unit)? = null,
         matchedEntries: List<LedgerEntry> = emptyList(),
         extraGroundingFacts: String = "",
+        compactDigest: Boolean = false,
+        enableThinking: Boolean = false,
     ): String? {
-        val model = aiEngine.selectedModel(book.settings)
+        val model = aiEngine.activeChatModel(book.settings)
         val digest = buildLedgerDigest(
             book = book,
             matchedEntries = matchedEntries,
             includeMatchedSection = extraGroundingFacts.isBlank(),
+            compactMode = compactDigest,
         )
         val recentTurns = history.takeLast(2).joinToString("\n") {
             val who = if (it.role == "user") "用户" else "助手"
-            "$who：${it.text.take(70)}"
+            "$who：${it.text.take(60)}"
         }
         val sys = buildString {
-            appendLine("你是「潮汐」本地隐私记账助手。请基于以下真实账本数据简洁、准确地用中文回答，可做生活常识关联（如汉堡→麦当劳/肯德基，咖啡→星巴克/瑞幸），严禁编造未出现的交易：")
-            appendLine("账本摘要：$digest")
+            appendLine("你是「知账」本地隐私记账助手。请严格依据下方真实数据简洁准确作答，严禁编造或改动任何金额数字：")
+            appendLine("账本：$digest")
             if (extraGroundingFacts.isNotBlank()) {
-                appendLine(extraGroundingFacts)
+                appendLine(extraGroundingFacts.trim())
             }
         }
         val userPrompt = if (recentTurns.isNotBlank()) {
-            "最近对话：\n$recentTurns\n\n用户当前问题：$question"
+            "上文：\n$recentTurns\n\n问题：$question"
         } else {
             question
         }
+        val tokenBudget = if (enableThinking) 220 else 130
         if (onStreamChunk == null) {
             return aiEngine.generateOnce(
                 model = model,
                 systemPrompt = sys,
                 userPrompt = userPrompt,
-                maxTokens = 140,
-                temperature = 0.3,
-                noThink = true,
+                maxTokens = tokenBudget,
+                temperature = 0.25,
+                noThink = !enableThinking,
             )
         }
         val acc = StringBuilder()
@@ -755,9 +804,9 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
             model = model,
             systemPrompt = sys,
             userPrompt = userPrompt,
-            maxTokens = 140,
-            temperature = 0.3,
-            noThink = true,
+            maxTokens = tokenBudget,
+            temperature = 0.25,
+            noThink = !enableThinking,
         ).collect { token ->
             acc.append(token)
             val cleaned = LocalAiEngine.cleanVisibleOutput(acc.toString())
@@ -1246,13 +1295,13 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
     }
 
     private suspend fun parseQueryWithLlm(question: String, book: LedgerBook): LedgerQuerySpec? {
-        val model = aiEngine.selectedModel(book.settings)
+        val model = aiEngine.activeChatModel(book.settings)
         val today = LocalDate.now().toString()
         val sys = "你是记账查询解析器。把用户这句话转成一行 JSON，不要解释、不要多余文字：" +
             "{\"continue_context\":false,\"intent\":\"sum\",\"merchant\":null,\"category\":null,\"channel\":null,\"start_date\":null,\"end_date\":null,\"limit\":null}" +
             "\nintent 只能取：sum|count|average|compare|top_merchant|top_category|latest|monthly_summary|find|fuzzy" +
             "\n今天是 $today。日期写成 yyyy-MM-dd。"
-        val raw = aiEngine.generateOnce(model, sys, question, maxTokens = 90, temperature = 0.2) ?: return null
+        val raw = aiEngine.generateOnce(model, sys, question, maxTokens = 90, temperature = 0.1, stopOnCompleteJson = true) ?: return null
         val start = raw.indexOf('{')
         val end = raw.lastIndexOf('}')
         if (start < 0 || end <= start) return null
@@ -1479,7 +1528,7 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
 
                 val polished = if (allowModelPolish && aiEngine.isReady(book.settings)) {
                     aiEngine.generateOnce(
-                        model = aiEngine.selectedModel(book.settings),
+                        model = aiEngine.activeChatModel(book.settings),
                         systemPrompt = "你是潮汐账本助手。把给定统计事实润色成一句自然友好的中文回复，禁止改动任何数字。",
                         userPrompt = factLine,
                         maxTokens = 100,
@@ -1683,14 +1732,14 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         return tokens
     }
 
-    /** Batch classify auto-capture notifications using selected Gemma 4 model */
+    /** Batch classify auto-capture notifications using smallest installed Gemma 4 model */
     suspend fun classifyCapturesBatch(
         captures: List<LedgerCapture>,
         verdicts: List<RuleClassificationVerdict>,
         book: LedgerBook,
     ): List<AiCaptureFields?>? {
         if (captures.isEmpty()) return emptyList()
-        val model = aiEngine.selectedModel(book.settings)
+        val model = aiEngine.captureModelFor(book.settings)
         if (!LlamaJniBridge.nativeLibAvailable || !aiEngine.isInstalled(model)) return null
 
         val catList = AppCategories.expenseCategories.joinToString("|") { it.name }
