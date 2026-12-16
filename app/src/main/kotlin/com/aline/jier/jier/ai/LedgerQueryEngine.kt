@@ -963,7 +963,7 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         var bal = acc.initialBalance
         for (e in book.entries) {
             if (e.channel == acc.channel) {
-                val cny = Currencies.entryAmountInCny(e, book.settings) ?: 0.0
+                val cny = Currencies.entryAmountInCny(e, book.settings, useNetAmount = false) ?: 0.0
                 when (e.type) {
                     EntryType.income -> bal += cny
                     EntryType.expense -> bal -= cny

@@ -870,7 +870,13 @@ fun TransactionDetailSheet(
                         if (entry.tags.isNotEmpty()) {
                             add("标签" to entry.tags.joinToString(" · "))
                         }
-                        if (entry.linkedRefundEntryIds.isNotEmpty()) {
+                        if (entry.type == EntryType.expense && entry.refundedAmount > 0.0) {
+                            add(
+                                "退款净额核算" to "原实付 ${currency.format(entry.amount, masked = masked)} · 已退 ${currency.format(entry.refundedAmount, masked = masked)} · 净支出 ${currency.format(entry.netAmount, masked = masked)}（共 ${entry.linkedRefundEntryIds.size} 笔退款）"
+                            )
+                        } else if (entry.isLinkedRefund) {
+                            add("关联原单" to "已自动冲抵原支出流水（不重复计入月度总收入）")
+                        } else if (entry.linkedRefundEntryIds.isNotEmpty()) {
                             add("关联退款" to "已关联 ${entry.linkedRefundEntryIds.size} 笔退款/原单")
                         }
                         add("记录方式" to if (entry.autoCaptured) "通知自动记账（金额与时间事实锁定）" else "手动记账")

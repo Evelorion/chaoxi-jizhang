@@ -201,6 +201,7 @@ data class LedgerEntry(
     val occurredAt: String = Instant.now().toString(),
     val tags: List<String> = emptyList(),
     val linkedRefundEntryIds: List<String> = emptyList(),
+    val refundedAmount: Double = 0.0,
     val locationInfo: String = "",
     val latitude: Double? = null,
     val longitude: Double? = null,
@@ -215,6 +216,16 @@ data class LedgerEntry(
     val manualOverrideFields: List<String> = emptyList(),
 ) {
     fun occurredLocalDateTime(): LocalDateTime = parseIsoLocal(occurredAt)
+
+    /** 扣除已绑定退款后的真实净额（原始 amount 作为通知事实永不覆写） */
+    val netAmount: Double
+        get() = if (type == EntryType.expense) (amount - refundedAmount).coerceAtLeast(0.0) else amount
+
+    val isLinkedRefund: Boolean
+        get() = type == EntryType.income && linkedRefundEntryIds.isNotEmpty()
+
+    val isFullyRefunded: Boolean
+        get() = type == EntryType.expense && refundedAmount > 0.0 && netAmount < 0.005
 
     val needsReview: Boolean
         get() = NEEDS_REVIEW_TAG in tags

@@ -655,15 +655,54 @@ fun CleanTransactionRow(
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
                         )
                     }
+                } else if (entry.type == EntryType.expense && entry.refundedAmount > 0.0) {
+                    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.secondaryContainer) {
+                        Text(
+                            text = if (entry.isFullyRefunded) {
+                                tr("已全退", "Refunded", "全額返金")
+                            } else {
+                                tr(
+                                    "已退 ${currency.format(entry.refundedAmount, masked = masked)}",
+                                    "Refund ${currency.format(entry.refundedAmount, masked = masked)}",
+                                    "返金 ${currency.format(entry.refundedAmount, masked = masked)}",
+                                )
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                        )
+                    }
+                } else if (entry.isLinkedRefund) {
+                    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.tertiaryContainer) {
+                        Text(
+                            text = tr("已冲抵原单", "Offset", "相殺済"),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                        )
+                    }
                 }
             }
         }
-        Text(
-            text = currency.format(signedAmount, signed = entry.type != EntryType.transfer, masked = masked),
-            style = MaterialTheme.typography.titleMedium.tabular(),
-            color = amountColor,
-            fontWeight = FontWeight.Bold,
-        )
+        Column(horizontalAlignment = Alignment.End) {
+            Text(
+                text = currency.format(signedAmount, signed = entry.type != EntryType.transfer, masked = masked),
+                style = MaterialTheme.typography.titleMedium.tabular(),
+                color = amountColor,
+                fontWeight = FontWeight.Bold,
+            )
+            if (entry.type == EntryType.expense && entry.refundedAmount > 0.0) {
+                Text(
+                    text = tr(
+                        "实支 ${currency.format(entry.netAmount, masked = masked)}",
+                        "Net ${currency.format(entry.netAmount, masked = masked)}",
+                        "実質 ${currency.format(entry.netAmount, masked = masked)}",
+                    ),
+                    style = MaterialTheme.typography.labelSmall.tabular(),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }
 
@@ -821,6 +860,12 @@ fun TransactionRowItem(
         else if (entry.sourceLabel.isNotBlank()) add(entry.sourceLabel)
         add(timeText)
         if (entry.needsReview) add(tr("待确认", "Review", "要確認"))
+        else if (entry.type == EntryType.expense && entry.refundedAmount > 0.0) {
+            add(
+                if (entry.isFullyRefunded) tr("已全额退款", "Fully refunded", "全額返金")
+                else tr("实支 ${currency.format(entry.netAmount, masked = masked)}", "Net ${currency.format(entry.netAmount, masked = masked)}", "実質 ${currency.format(entry.netAmount, masked = masked)}")
+            )
+        } else if (entry.isLinkedRefund) add(tr("已冲抵原单", "Offset", "相殺済"))
         else if (entry.isAiTagged) add(tr("AI整理", "AI", "AI整理"))
     }.joinToString(" · ")
 

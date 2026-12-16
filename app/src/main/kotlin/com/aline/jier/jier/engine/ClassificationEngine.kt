@@ -455,28 +455,171 @@ object ClassificationEngine {
         return candidates.maxByOrNull { it.second }?.first ?: -1
     }
 
-    fun linkRefundBindings(entries: List<LedgerEntry>): List<LedgerEntry> {
-        val list = entries.toMutableList()
-        val ninetyDaysMs = 90L * 24 * 3600 * 1000
-        for (i in list.indices) {
-            val refund = list[i]
-            if (refund.type != EntryType.income || refund.linkedRefundEntryIds.isNotEmpty()) continue
-            val looksLikeRefund = refund.title.contains("退款") || refund.note.contains("退款") || refund.tags.any { it.contains("退款") }
-            if (!looksLikeRefund) continue
-            val refundMs = refund.autoPostedAtMillis.takeIf { it > 0 } ?: continue
-            val targetIdx = list.indexOfFirst { exp ->
-                exp.type == EntryType.expense &&
-                    exp.currency == refund.currency &&
-                    abs(exp.amount - refund.amount) < 0.01 &&
-                    (refundMs - (exp.autoPostedAtMillis.takeIf { it > 0 } ?: 0L)) in 0..ninetyDaysMs
+    private fun entryTimestampMillis(entry: LedgerEntry): Long {
+        if (entry.autoPostedAtMillis > 0L) return entry.autoPostedAtMillis
+        return runCatching { Instant.parse(entry.occurredAt).toEpochMilli() }
+            .getOrElse {
+                entry.occurredLocalDateTime().atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
             }
-            if (targetIdx >= 0) {
-                val target = list[targetIdx]
-                list[i] = refund.copy(linkedRefundEntryIds = listOf(target.id))
-                list[targetIdx] = target.copy(linkedRefundEntryIds = (target.linkedRefundEntryIds + refund.id).distinct())
+    }
+
+    private fun isRefundCandidate(entry: LedgerEntry): Boolean {
+        if (entry.type != EntryType.income || entry.amount <= 0.0) return false
+        return entry.title.contains("退款") ||
+            entry.title.contains("退货") ||
+            entry.title.contains("退回") ||
+            entry.note.contains("退款") ||
+            entry.note.contains("退货") ||
+            entry.tags.any { it.contains("退款") || it.contains("退货") }
+    }
+
+    private fun refundAffinityScore(expense: LedgerEntry, refund: LedgerEntry, deltaMs: Long): Int {
+        var score = 0
+        val expMerchant = MerchantCanonicalizer.groupKey(expense).lowercase()
+        val refMerchant = MerchantCanonicalizer.canonicalize(refund.merchant, "${refund.title} ${refund.note}").lowercase()
+        val genericChannels = setOf("微信", "微信支付", "支付宝", "银行", "银行卡", "钱包", "其他应用", "腾讯")
+
+        if (expMerchant.isNotBlank() && refMerchant.isNotBlank() &&
+            expMerchant !in genericChannels && refMerchant !in genericChannels &&
+            (expMerchant == refMerchant || expMerchant.contains(refMerchant) || refMerchant.contains(expMerchant))
+        ) {
+            score += 50
+        }
+
+        val platforms = listOf("淘宝", "天猫", "京东", "拼多多", "闲鱼", "美团", "饿了么", "抖音", "携程")
+        val expText = "${expense.title} ${expense.merchant} ${expense.note} ${expense.sourceLabel} ${expense.tags.joinToString(" ")}"
+        val refText = "${refund.title} ${refund.merchant} ${refund.note} ${refund.sourceLabel} ${refund.tags.joinToString(" ")}"
+        if (platforms.any { p -> expText.contains(p) && refText.contains(p) }) {
+            score += 35
+        }
+
+        if (expense.channel == refund.channel && expense.channel != PaymentChannel.other) {
+            score += 15
+        }
+        if (expense.fundingAccount.isNotBlank() && refund.fundingAccount.isNotBlank() &&
+            expense.fundingAccount.takeLast(4) == refund.fundingAccount.takeLast(4)
+        ) {
+            score += 20
+        }
+
+        score += when {
+            deltaMs <= 24L * 3600 * 1000 -> 15
+            deltaMs <= 7L * 24 * 3600 * 1000 -> 10
+            deltaMs <= 30L * 24 * 3600 * 1000 -> 5
+            else -> 0
+        }
+        return score
+    }
+
+    /**
+     * 绑定全额与部分退款，并幂等重算每笔原支出的 [LedgerEntry.refundedAmount]（从而驱动 [LedgerEntry.netAmount] 净额统计）。
+     * - 支持单笔订单的全额退款、单次部分退款与多次分批部分退款；
+     * - 若关联退款被删除或修改金额，会自动清理失效关联并重算净额。
+     */
+    fun linkRefundBindings(entries: List<LedgerEntry>): List<LedgerEntry> {
+        if (entries.isEmpty()) return entries
+        val list = entries.toMutableList()
+        val byId = list.associateBy { it.id }
+        val ninetyDaysMs = 90L * 24 * 3600 * 1000
+
+        // Map: refundId -> targetExpenseId
+        val refundToExpense = LinkedHashMap<String, String>()
+        val refundedSoFar = HashMap<String, Double>()
+
+        // 1. Preserve existing valid bindings first (respecting remaining refundable balance)
+        for (entry in list) {
+            if (entry.type != EntryType.income || entry.linkedRefundEntryIds.isEmpty()) continue
+            val targetId = entry.linkedRefundEntryIds.firstOrNull { id ->
+                val target = byId[id]
+                target != null && target.type == EntryType.expense && target.currency.equals(entry.currency, ignoreCase = true)
+            } ?: continue
+            val target = byId.getValue(targetId)
+            val already = refundedSoFar[targetId] ?: 0.0
+            if (already + entry.amount <= target.amount + 0.01) {
+                refundToExpense[entry.id] = targetId
+                refundedSoFar[targetId] = already + entry.amount
             }
         }
-        return list
+
+        // 2. Match unbound refund entries (chronologically so sequential partial refunds bind cleanly)
+        val unboundRefundIndices = list.indices
+            .filter { idx -> isRefundCandidate(list[idx]) && list[idx].id !in refundToExpense }
+            .sortedBy { idx -> entryTimestampMillis(list[idx]) }
+
+        for (refundIdx in unboundRefundIndices) {
+            val refund = list[refundIdx]
+            val refundMs = entryTimestampMillis(refund)
+
+            var bestExpenseId: String? = null
+            var bestScore = Int.MIN_VALUE
+
+            for (candidate in list) {
+                if (candidate.type != EntryType.expense) continue
+                if (!candidate.currency.equals(refund.currency, ignoreCase = true)) continue
+                val expMs = entryTimestampMillis(candidate)
+                val deltaMs = refundMs - expMs
+                if (deltaMs !in -60_000L..ninetyDaysMs) continue
+
+                val already = refundedSoFar[candidate.id] ?: 0.0
+                val remaining = candidate.amount - already
+                if (remaining < 0.01 || refund.amount > remaining + 0.01) continue
+
+                val isExactMatch = abs(candidate.amount - refund.amount) < 0.01 || abs(remaining - refund.amount) < 0.01
+                val affinity = refundAffinityScore(candidate, refund, deltaMs.coerceAtLeast(0L))
+
+                // Partial refunds require explicit merchant/platform/card affinity (>= 30) to prevent false binding
+                if (!isExactMatch && affinity < 30) continue
+
+                val totalScore = (if (isExactMatch) 60 else 0) + affinity
+                if (totalScore > bestScore) {
+                    bestScore = totalScore
+                    bestExpenseId = candidate.id
+                }
+            }
+
+            if (bestExpenseId != null) {
+                refundToExpense[refund.id] = bestExpenseId
+                refundedSoFar[bestExpenseId] = (refundedSoFar[bestExpenseId] ?: 0.0) + refund.amount
+            }
+        }
+
+        // 3. Rebuild deterministic bidirectional links and refundedAmount on every entry
+        val expenseToRefunds = HashMap<String, MutableList<String>>()
+        for ((refundId, expenseId) in refundToExpense) {
+            expenseToRefunds.getOrPut(expenseId) { mutableListOf() }.add(refundId)
+        }
+
+        return list.map { entry ->
+            when (entry.type) {
+                EntryType.expense -> {
+                    val refundIds = expenseToRefunds[entry.id].orEmpty().distinct()
+                    val totalRefunded = refundIds
+                        .sumOf { id -> byId[id]?.amount ?: 0.0 }
+                        .coerceIn(0.0, entry.amount)
+                    if (refundIds == entry.linkedRefundEntryIds && abs(totalRefunded - entry.refundedAmount) < 1e-6) {
+                        entry
+                    } else {
+                        entry.copy(
+                            linkedRefundEntryIds = refundIds,
+                            refundedAmount = totalRefunded,
+                        )
+                    }
+                }
+                EntryType.income -> {
+                    val boundTarget = refundToExpense[entry.id]
+                    val expectedLinks = if (boundTarget != null) listOf(boundTarget) else emptyList()
+                    if (expectedLinks == entry.linkedRefundEntryIds && entry.refundedAmount == 0.0) {
+                        entry
+                    } else {
+                        entry.copy(
+                            linkedRefundEntryIds = expectedLinks,
+                            refundedAmount = 0.0,
+                        )
+                    }
+                }
+                EntryType.transfer -> entry
+            }
+        }
     }
 
     fun learnFromUserCategoryEdit(book: LedgerBook, entry: LedgerEntry, newCategoryId: String): LedgerBook {

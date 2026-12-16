@@ -587,7 +587,8 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
 
     fun deleteEntry(entryId: String) {
         updateBook { book ->
-            book.copy(entries = book.entries.filterNot { it.id == entryId })
+            val remaining = book.entries.filterNot { it.id == entryId }
+            book.copy(entries = ClassificationEngine.linkRefundBindings(remaining))
         }
     }
 

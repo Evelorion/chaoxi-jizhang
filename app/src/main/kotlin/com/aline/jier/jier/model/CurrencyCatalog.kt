@@ -80,21 +80,45 @@ object Currencies {
         return (settings.currencyRates[code] ?: 0.0) > 0.0
     }
 
-    fun entryAmountInCny(entry: LedgerEntry, settings: VaultSettings): Double? {
+    fun entryAmountInCny(
+        entry: LedgerEntry,
+        settings: VaultSettings,
+        useNetAmount: Boolean = true,
+    ): Double? {
         val rate = rateToCny(settings, entry.currency) ?: return null
-        return entry.amount * rate
+        val effective = if (useNetAmount) {
+            when (entry.type) {
+                EntryType.expense -> entry.netAmount
+                EntryType.income -> if (entry.isLinkedRefund) 0.0 else entry.amount
+                EntryType.transfer -> entry.amount
+            }
+        } else {
+            entry.amount
+        }
+        return effective * rate
     }
 
     fun sumByCurrency(
         entries: Iterable<LedgerEntry>,
         type: EntryType? = null,
+        useNetAmount: Boolean = true,
     ): Map<String, Double> {
         val sums = linkedMapOf<String, Double>()
         for (entry in entries) {
             if (entry.type == EntryType.transfer) continue
             if (type != null && entry.type != type) continue
+            val effective = if (useNetAmount) {
+                when (entry.type) {
+                    EntryType.expense -> entry.netAmount
+                    EntryType.income -> if (entry.isLinkedRefund) 0.0 else entry.amount
+                    EntryType.transfer -> 0.0
+                }
+            } else {
+                entry.amount
+            }
+            if (useNetAmount && effective <= 0.0) continue
             val code = of(entry.currency).code
-            sums[code] = (sums[code] ?: 0.0) + entry.amount
+            sums[code] = (sums[code] ?: 0.0) + effective
         }
         return sums
     }

@@ -2,6 +2,7 @@ package com.aline.jier.jier.data
 
 import android.os.Build
 import com.aline.jier.jier.VaultCipher
+import com.aline.jier.jier.engine.ClassificationEngine
 import com.aline.jier.jier.model.LedgerBook
 import com.aline.jier.jier.model.LedgerEntry
 import com.aline.jier.jier.model.parseIsoLocal
@@ -454,7 +455,9 @@ class CloudSyncEngine(
                     }
                 }
             }
-            val mergedEntries = entryMap.values.sortedByDescending { entryEpochMillis(it) }
+            val mergedEntries = ClassificationEngine.linkRefundBindings(
+                entryMap.values.sortedByDescending { entryEpochMillis(it) }
+            )
 
             return local.copy(
                 updatedAt = Instant.now().toString(),
