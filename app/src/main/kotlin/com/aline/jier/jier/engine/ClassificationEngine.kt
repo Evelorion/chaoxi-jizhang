@@ -416,8 +416,9 @@ object ClassificationEngine {
         }
 
         val merchantCats = book.merchantCategories.toMutableMap()
-        if (resolvedMerchant.isNotBlank() && resolvedMerchant != "未识别商户" && !needsReview && type == EntryType.expense) {
-            merchantCats[resolvedMerchant] = resolvedCategoryId
+        if (resolvedMerchant.isNotBlank() && !isGenericEntryLabel(resolvedMerchant) && !needsReview && type == EntryType.expense) {
+            val canonicalKey = MerchantCanonicalizer.canonicalize(resolvedMerchant).ifBlank { resolvedMerchant }
+            merchantCats[canonicalKey] = resolvedCategoryId
         }
 
         val linked = linkRefundBindings(entries)
@@ -480,8 +481,12 @@ object ClassificationEngine {
 
     fun learnFromUserCategoryEdit(book: LedgerBook, entry: LedgerEntry, newCategoryId: String): LedgerBook {
         val merchantCats = book.merchantCategories.toMutableMap()
-        if (entry.merchant.isNotBlank() && entry.merchant != "未识别商户") {
-            merchantCats[entry.merchant] = newCategoryId
+        if (entry.merchant.isNotBlank() && !isGenericEntryLabel(entry.merchant)) {
+            val canonicalKey = MerchantCanonicalizer.canonicalize(entry.merchant, entry.title).ifBlank { entry.merchant.trim() }
+            merchantCats[canonicalKey] = newCategoryId
+            if (canonicalKey != entry.merchant.trim()) {
+                merchantCats[entry.merchant.trim()] = newCategoryId
+            }
         }
         return book.copy(merchantCategories = merchantCats)
     }

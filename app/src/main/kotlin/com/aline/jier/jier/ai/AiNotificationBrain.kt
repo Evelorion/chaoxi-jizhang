@@ -12,6 +12,7 @@ import com.aline.jier.jier.RawNotification
 import com.aline.jier.jier.SourceRegistry
 import com.aline.jier.jier.engine.AiCaptureFields
 import com.aline.jier.jier.engine.ClassificationEngine
+import com.aline.jier.jier.engine.MerchantCanonicalizer
 import com.aline.jier.jier.engine.RuleClassificationVerdict
 import com.aline.jier.jier.model.AppCategories
 import com.aline.jier.jier.model.CategorizationRule
@@ -295,42 +296,8 @@ object AiBrainStore {
  */
 object AiNotificationBrain {
 
-    private val merchantAliases: List<Pair<Regex, String>> = listOf(
-        Regex("""北京三快|三快在线|美团外卖|美团点评|美团""") to "美团",
-        Regex("""拉扎斯|饿了么""") to "饿了么",
-        Regex("""星巴克|STARBUCKS""", RegexOption.IGNORE_CASE) to "星巴克",
-        Regex("""瑞幸|luckin""", RegexOption.IGNORE_CASE) to "瑞幸咖啡",
-        Regex("""麦当劳|金拱门|McDonald""", RegexOption.IGNORE_CASE) to "麦当劳",
-        Regex("""肯德基|百胜|KFC""", RegexOption.IGNORE_CASE) to "肯德基",
-        Regex("""滴滴出行|滴滴|小桔科技""") to "滴滴出行",
-        Regex("""拼多多|寻梦信息""") to "拼多多",
-        Regex("""淘宝|浙江天猫|阿里巴巴""") to "淘宝",
-        Regex("""京东|京东世纪|网银在线""") to "京东",
-        Regex("""盒马|上海盒马""") to "盒马",
-        Regex("""山姆|沃尔玛""") to "山姆/沃尔玛",
-        Regex("""Apple\s*Store|iTunes|苹果公司""", RegexOption.IGNORE_CASE) to "Apple",
-        Regex("""中国移动|移动通信""") to "中国移动",
-        Regex("""中国联通|联通""") to "中国联通",
-        Regex("""中国电信|电信""") to "中国电信",
-        // 支付/收单主体放最后，避免盖掉真实消费商户（如“财付通-拼多多平台商户”）
-        Regex("""支付宝\(中国\)|蚂蚁集团|花呗""") to "支付宝",
-        Regex("""财付通|腾讯科技|腾讯计算机""") to "腾讯",
-    )
-
-    private val merchantNoiseRegex = Regex("""^(?:财付通[-—]?|支付宝[-—]?|微信支付[-—]?|银联[-—]?)|(?:有限责任公司|股份有限公司|有限公司|分公司|平台商户|特约商户)$""")
-
-    fun canonicalizeMerchant(rawMerchant: String, rawBody: String = ""): String {
-        val cleaned = rawMerchant.trim().replace(merchantNoiseRegex, "").trim()
-        val candidate = cleaned.ifBlank { rawMerchant.trim() }
-        val combined = "$candidate $rawBody"
-        for ((pattern, canonical) in merchantAliases) {
-            if (pattern.containsMatchIn(candidate) || ((candidate.isBlank() || candidate == "未识别商户") && pattern.containsMatchIn(combined))) {
-                return canonical
-            }
-        }
-        if (candidate.isBlank() || candidate == "未识别商户" || candidate == "未识别对象") return ""
-        return candidate
-    }
+    fun canonicalizeMerchant(rawMerchant: String, rawBody: String = ""): String =
+        MerchantCanonicalizer.canonicalize(rawMerchant, rawBody)
 
     fun timePeriodCue(postedAtMillis: Long): String {
         val hour = runCatching {
@@ -748,7 +715,8 @@ object AiNotificationBrain {
                 resolvedPlatform.ifBlank { ClassificationEngine.sourceLabel(cap.source, cap.channel) }
             }
 
-            val cachedCategory = ctx.merchantCategories[resolvedMerchant] ?: ctx.merchantCategories[normMerchant]
+            val cachedCategory = MerchantCanonicalizer.lookupMerchantCategory(ctx.merchantCategories, resolvedMerchant, cap.rawBody)
+                ?: MerchantCanonicalizer.lookupMerchantCategory(ctx.merchantCategories, normMerchant)
             val finalCatId: String
             val confidence: Double
             val fixedRule: Boolean

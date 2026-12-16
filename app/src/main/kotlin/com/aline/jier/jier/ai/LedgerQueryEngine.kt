@@ -3,6 +3,7 @@ package com.aline.jier.jier.ai
 import com.aline.jier.jier.LedgerCapture
 import com.aline.jier.jier.engine.AiCaptureFields
 import com.aline.jier.jier.engine.LedgerStatsEngine
+import com.aline.jier.jier.engine.MerchantCanonicalizer
 import com.aline.jier.jier.engine.NlpParser
 import com.aline.jier.jier.engine.RuleClassificationVerdict
 import com.aline.jier.jier.model.AppCategories
@@ -1102,10 +1103,11 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         entries: List<LedgerEntry>,
     ): LedgerEntry? {
         return entries.sortedByDescending { it.occurredAt }.firstOrNull { e ->
-            val merchantHit = merchant.isNotBlank() &&
-                (e.merchant.contains(merchant, true) || e.title.contains(merchant, true))
+            val merchantHit = merchant.isNotBlank() && MerchantCanonicalizer.matchesMerchantFilter(e, merchant)
             val amountHit = amount != null && abs(e.amount - amount) < 0.01
-            val textHit = e.merchant.isNotBlank() && text.contains(e.merchant, true)
+            val canonicalEntryMerchant = MerchantCanonicalizer.groupKey(e)
+            val textHit = (e.merchant.isNotBlank() && text.contains(e.merchant, true)) ||
+                (canonicalEntryMerchant.isNotBlank() && text.contains(canonicalEntryMerchant, true))
             (merchantHit || textHit) && (amount == null || amountHit) || (amount != null && amountHit && text.contains("刚才"))
         }
     }
@@ -1188,17 +1190,30 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         val amountTarget = Regex("""(?:有个|一笔|金额)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:元|块|的消费|的记录)""")
             .find(text)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
 
-        // Merchant extraction if "在X花了" or "X呢" or "X有消费吗"
-        val merchant = Regex("""(?:我在|在|去)([^\s花了多少几笔最近有]{2,10}?)(?:花了|消费|买|吃)""").find(text)
-            ?.groupValues?.getOrNull(1)
-            ?.takeIf { m -> AppCategories.all.none { it.name == m } }
-            ?: if (isPeriodFollowUp && !hasExplicitDate) text.removeSuffix("呢").trim().takeIf { it.length in 2..10 } else null
-
         val isCheckSpendingPhrase = text.contains("有消费") || text.contains("消费了吗") ||
             text.contains("有花钱") || text.contains("花钱了吗") ||
             text.contains("买了什么") || text.contains("花了什么") ||
             text.contains("有支出") || text.contains("记录吗") ||
             text.contains("最近有什么消费")
+
+        // Merchant extraction if "在X花了" or "这个月X花了多少" or "X呢"
+        val nonMerchantWords = setOf(
+            "一共", "总共", "累计", "合计", "总计", "我", "自己", "咱们",
+            "微信", "支付宝", "银行卡", "现金", "今天", "昨天", "前天",
+            "本周", "这周", "上周", "本月", "这个月", "上个月", "上月", "今年",
+        )
+        val bareMerchantCandidate = if (!isCheckSpendingPhrase) {
+            Regex(
+                """^(?:今天|今日|昨天|昨日|前天|本周|这周|上周|本月|这个月|上个月|上月|今年|最近\d{1,3}天)?(?:我在|在|去)?([A-Za-z0-9\u4e00-\u9fa5\-]{2,12}?)(?:一共|总共|累计)?(?:花了|消费了|买了|吃了|喝了)""",
+            ).find(text)?.groupValues?.getOrNull(1)?.trim()
+                ?.takeIf { m -> m !in nonMerchantWords && !m.endsWith("有") && AppCategories.all.none { it.name == m } }
+        } else null
+
+        val merchant = Regex("""(?:我在|在|去)([^\s花了多少几笔最近有]{2,10}?)(?:花了|消费|买|吃)""").find(text)
+            ?.groupValues?.getOrNull(1)
+            ?.takeIf { m -> m !in nonMerchantWords && AppCategories.all.none { it.name == m } }
+            ?: bareMerchantCandidate
+            ?: if (isPeriodFollowUp && !hasExplicitDate) text.removeSuffix("呢").trim().takeIf { it.length in 2..10 && it !in nonMerchantWords && AppCategories.all.none { c -> c.name == it } } else null
 
         val intent = when {
             text.contains("对比") || text.contains("相比") -> QueryIntent.compare
@@ -1374,7 +1389,8 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
             QueryIntent.top_merchant -> {
                 val expenses = filtered.filter { it.type == EntryType.expense && it.merchant.isNotBlank() }
                 if (expenses.isEmpty()) return ChatAnswerResult("在 $rangeLabel 暂无可统计的商户消费。")
-                val top = expenses.groupBy { it.merchant }
+                val top = expenses.groupBy { MerchantCanonicalizer.groupKey(it) }
+                    .filterKeys { it.isNotBlank() }
                     .mapValues { (_, list) -> list.sumOf { Currencies.entryAmountInCny(it, book.settings) ?: 0.0 } }
                     .entries.sortedByDescending { it.value }.take(3)
                 val desc = top.joinToString("、") { "${it.key} ${Currencies.cny.format(it.value)}" }
@@ -1491,12 +1507,7 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
             if (spec.channel != null && e.channel != spec.channel) return@filter false
             if (spec.amountTarget != null && abs(e.amount - spec.amountTarget) > 0.01) return@filter false
             if (spec.merchant != null) {
-                val m = spec.merchant.lowercase()
-                val hit = e.merchant.lowercase().contains(m) ||
-                    e.title.lowercase().contains(m) ||
-                    e.note.lowercase().contains(m) ||
-                    e.counterpartyName.lowercase().contains(m)
-                if (!hit) return@filter false
+                if (!MerchantCanonicalizer.matchesMerchantFilter(e, spec.merchant)) return@filter false
             }
             true
         }.sortedByDescending { it.occurredAt }
@@ -1605,7 +1616,9 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         val catList = AppCategories.expenseCategories.joinToString("|") { it.name }
         val rows = captures.mapIndexed { idx, cap ->
             val ruleName = AppCategories.byId(verdicts[idx].categoryId).name
-            val hist = book.merchantCategories[cap.merchant]?.let { AppCategories.byId(it).name }.orEmpty()
+            val hist = MerchantCanonicalizer.lookupMerchantCategory(book.merchantCategories, cap.merchant, cap.rawBody)
+                ?.let { AppCategories.byId(it).name }
+                .orEmpty()
             "$idx|${cap.entryType}|${cap.title}|${cap.merchant}|${cap.counterpartyName}|${cap.itemName}|${cap.source}|$ruleName|$hist|${cap.rawBody.take(100)}"
         }.joinToString("\n")
 

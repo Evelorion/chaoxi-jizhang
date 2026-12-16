@@ -230,11 +230,12 @@ object LedgerStatsEngine {
                 it.merchant.isNotBlank() &&
                 !it.occurredLocalDateTime().toLocalDate().isBefore(cutoff)
         }
-        val grouped = recent.groupBy { "${it.merchant}|${"%.2f".format(it.amount)}|${it.currency}" }
+        val grouped = recent.groupBy { "${MerchantCanonicalizer.groupKey(it)}|${"%.2f".format(it.amount)}|${it.currency}" }
         for ((_, list) in grouped) {
             if (list.size < 2) continue
             val sorted = list.sortedByDescending { it.occurredAt }
             val latest = sorted.first()
+            val canonicalMerchant = MerchantCanonicalizer.groupKey(latest)
             val prev = sorted[1]
             val gapDays = ChronoUnit.DAYS.between(
                 prev.occurredLocalDateTime().toLocalDate(),
@@ -243,9 +244,9 @@ object LedgerStatsEngine {
             if (gapDays in 25..35) {
                 val nextDue = latest.occurredLocalDateTime().toLocalDate().plusMonths(1)
                 val diff = ChronoUnit.DAYS.between(today, nextDue).toInt()
-                if (diff in 0..5 && results.none { it.merchant == latest.merchant }) {
+                if (diff in 0..5 && results.none { MerchantCanonicalizer.canonicalize(it.merchant).ifBlank { it.merchant } == canonicalMerchant }) {
                     results += SubscriptionRadarItem(
-                        merchant = latest.merchant,
+                        merchant = canonicalMerchant,
                         amount = latest.amount,
                         currency = latest.currency,
                         expectedDate = nextDue,
@@ -269,11 +270,13 @@ object LedgerStatsEngine {
         val anomalies = mutableListOf<LedgerAnomaly>()
         val seenIds = mutableSetOf<String>()
 
-        // 1. Duplicate charges: same merchant & amount within 10 minutes
+        // 1. Duplicate charges: same canonical merchant & amount within 10 minutes
         for (i in 0 until expenses.size - 1) {
             val a = expenses[i]
             val b = expenses[i + 1]
-            if (a.merchant.isNotBlank() && a.merchant == b.merchant &&
+            val merchantA = MerchantCanonicalizer.groupKey(a)
+            val merchantB = MerchantCanonicalizer.groupKey(b)
+            if (merchantA.isNotBlank() && merchantA == merchantB &&
                 a.currency == b.currency && abs(a.amount - b.amount) < 0.01
             ) {
                 val mins = abs(ChronoUnit.MINUTES.between(a.occurredLocalDateTime(), b.occurredLocalDateTime()))
@@ -282,14 +285,14 @@ object LedgerStatsEngine {
                     anomalies += LedgerAnomaly(
                         entry = a,
                         kind = AnomalyKind.duplicate,
-                        summary = "${a.merchant} 在 $mins 分钟内连续扣款 ${Currencies.of(a.currency).format(a.amount)}",
+                        summary = "$merchantA 在 $mins 分钟内连续扣款 ${Currencies.of(a.currency).format(a.amount)}",
                     )
                 }
             }
         }
 
-        // 2. Price jump per merchant
-        val byMerchant = expenses.filter { it.merchant.isNotBlank() }.groupBy { it.merchant }
+        // 2. Price jump per canonical merchant
+        val byMerchant = expenses.filter { it.merchant.isNotBlank() }.groupBy { MerchantCanonicalizer.groupKey(it) }
         for ((merchant, list) in byMerchant) {
             if (list.size < 4) continue
             val latest = list.first()
@@ -380,6 +383,7 @@ object LedgerStatsEngine {
         }?.name.orEmpty().lowercase()
         return entry.title.lowercase().contains(q) ||
             entry.merchant.lowercase().contains(q) ||
+            MerchantCanonicalizer.matchesMerchantFilter(entry, query) ||
             entry.counterpartyName.lowercase().contains(q) ||
             entry.note.lowercase().contains(q) ||
             entry.fundingAccount.lowercase().contains(q) ||
