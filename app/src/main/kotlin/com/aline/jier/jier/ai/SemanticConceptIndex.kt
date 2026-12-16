@@ -1,6 +1,8 @@
 package com.aline.jier.jier.ai
 
+import com.aline.jier.jier.engine.MerchantCanonicalizer
 import com.aline.jier.jier.model.LedgerEntry
+import kotlin.math.sqrt
 
 /**
  * 生活消费常识与语义联想图谱。
@@ -16,6 +18,7 @@ object SemanticConceptIndex {
         val categoryId: String,
         val triggers: List<String>,
         val aliases: List<String>,
+        val allowCategoryFallback: Boolean = false,
     ) {
         val allTerms: List<String> by lazy { (triggers + aliases).distinct() }
     }
@@ -98,8 +101,9 @@ object SemanticConceptIndex {
         ConceptCluster(
             name = "打车/网约车/的士",
             categoryId = "mobility",
-            triggers = listOf("打车", "打的", "网约车", "出租车", "专车", "快车", "叫车", "的士"),
+            triggers = listOf("打车", "打的", "网约车", "出租车", "专车", "快车", "叫车", "的士", "客运", "巡游车"),
             aliases = listOf("滴滴", "高德", "曹操", "t3", "如祺", "花小猪", "嘀嗒", "uber", "grab", "hk taxi", "flytaxi"),
+            allowCategoryFallback = true,
         ),
         ConceptCluster(
             name = "地铁/公交/铁路通勤",
@@ -173,10 +177,32 @@ object SemanticConceptIndex {
             aliases = listOf("淘宝", "天猫", "京东", "拼多多", "闲鱼", "得物", "唯品会", "amazon", "亚马逊", "hktvmall", "抖音", "小红书"),
         ),
         ConceptCluster(
+            name = "数码配件/3C周边",
+            categoryId = "digital",
+            triggers = listOf(
+                "手机配件", "数码配件", "配件", "手机壳", "保护壳", "钢化膜", "贴膜",
+                "充电器", "充电头", "数据线", "充电线", "充电宝", "移动电源", "耳机", "蓝牙耳机",
+                "鼠标", "键盘", "拓展坞", "内存卡", "u盘", "硬盘", "修手机", "修电脑",
+            ),
+            aliases = listOf(
+                "绿联", "ugreen", "安克", "anker", "倍思", "baseus", "品胜", "图拉斯", "torras",
+                "闪魔", "罗马仕", "紫米", "贝尔金", "belkin", "罗技", "logitech", "数码配件店", "数码专营",
+            ),
+        ),
+        ConceptCluster(
             name = "宠物/养猫养狗",
             categoryId = "pets",
-            triggers = listOf("宠物", "猫", "狗", "猫粮", "狗粮", "猫砂", "绝育", "驱虫", "疫苗", "洗护"),
-            aliases = listOf("瑞鹏", "瑞派", "宠物医院", "皇家", "渴望", "波奇"),
+            triggers = listOf(
+                "宠物", "猫", "狗", "猫粮", "狗粮", "猫砂", "猫条", "罐头", "主子", "毛孩子",
+                "喵星人", "汪星人", "铲屎", "逗猫", "绝育", "驱虫", "疫苗", "洗护", "宠物用品",
+            ),
+            aliases = listOf("瑞鹏", "瑞派", "宠物医院", "皇家", "渴望", "爱肯拿", "波奇", "pidan", "麦富迪"),
+        ),
+        ConceptCluster(
+            name = "鲜花/礼物/人情往来",
+            categoryId = "family",
+            triggers = listOf("鲜花", "买花", "花束", "礼物", "礼品", "红包", "随礼", "份子钱", "孝敬", "爸妈", "父母"),
+            aliases = listOf("花点时间", "野兽派", "roseonly", "花店", "礼品店"),
         ),
         ConceptCluster(
             name = "理发/美容/个人护理",
@@ -223,15 +249,104 @@ object SemanticConceptIndex {
             .take(2)
     }
 
-    /** 计算某条账单与用户查询在常识语义层面的相关分。 */
+    private val categoryIdsIndex: List<String> by lazy {
+        clusters.map { it.categoryId }.distinct()
+    }
+
+    val embeddingDimension: Int
+        get() = clusters.size + categoryIdsIndex.size
+
+    /**
+     * 将自然语言问句或账本条目映射到 L2 归一化的稠密消费概念嵌入向量空间：
+     * - 前 [clusters.size] 维表征细粒度消费场景聚类激活强度（餐饮子品类严格正交隔离，防止汉堡/咖啡/日料串味）；
+     * - 后 [categoryIdsIndex.size] 维仅在标记了 [ConceptCluster.allowCategoryFallback] 且条目未归属其他互斥聚类时做分类兜底对齐。
+     */
+    fun embedText(text: String, fallbackCategoryId: String? = null): DoubleArray {
+        val vec = DoubleArray(embeddingDimension)
+        val lower = text.lowercase().trim()
+        if (lower.isEmpty() && fallbackCategoryId.isNullOrBlank()) return vec
+
+        var anyClusterHit = false
+        clusters.forEachIndexed { idx, cluster ->
+            var activation = 0.0
+            for (trigger in cluster.triggers) {
+                val t = trigger.lowercase()
+                if (lower.contains(t)) {
+                    activation = maxOf(activation, if (t.length >= 2) 1.0 else 0.88)
+                }
+            }
+            for (alias in cluster.aliases) {
+                val a = alias.lowercase()
+                if (lower.contains(a)) {
+                    activation = maxOf(activation, 1.0)
+                }
+            }
+            if (activation > 0.0) {
+                anyClusterHit = true
+                vec[idx] += activation
+                if (cluster.allowCategoryFallback) {
+                    val catDim = categoryIdsIndex.indexOf(cluster.categoryId)
+                    if (catDim >= 0) {
+                        vec[clusters.size + catDim] = maxOf(vec[clusters.size + catDim], activation * 0.68)
+                    }
+                }
+            }
+        }
+
+        // Only populate fallback category dimension when entry has no specific conflicting cluster
+        if (!anyClusterHit && !fallbackCategoryId.isNullOrBlank()) {
+            val catDim = categoryIdsIndex.indexOf(fallbackCategoryId)
+            if (catDim >= 0) {
+                vec[clusters.size + catDim] = 0.85
+            }
+        }
+
+        val norm = sqrt(vec.sumOf { it * it })
+        if (norm > 1e-9) {
+            for (i in vec.indices) vec[i] /= norm
+        }
+        return vec
+    }
+
+    fun embedEntry(entry: LedgerEntry): DoubleArray {
+        val canonicalMerchant = MerchantCanonicalizer.groupKey(entry)
+        val composite = listOf(
+            entry.title,
+            entry.merchant,
+            canonicalMerchant,
+            entry.counterpartyName,
+            entry.note,
+            entry.tags.joinToString(" "),
+        ).joinToString(" ")
+        return embedText(composite, fallbackCategoryId = entry.categoryId)
+    }
+
+    fun denseCosine(a: DoubleArray, b: DoubleArray): Double {
+        if (a.size != b.size || a.isEmpty()) return 0.0
+        var dot = 0.0
+        var hasA = false
+        var hasB = false
+        for (i in a.indices) {
+            if (a[i] != 0.0) hasA = true
+            if (b[i] != 0.0) hasB = true
+            dot += a[i] * b[i]
+        }
+        return if (hasA && hasB) dot.coerceIn(0.0, 1.0) else 0.0
+    }
+
+    /** 计算某条账单与用户查询在常识语义层面的相关分（严格防止同属餐饮的汉堡/咖啡/日料互相串扰）。 */
     fun semanticMatchScore(entry: LedgerEntry, matchedClusters: List<ConceptCluster>): Double {
         if (matchedClusters.isEmpty()) return 0.0
-        val hay = "${entry.merchant} ${entry.title} ${entry.counterpartyName} ${entry.note} ${entry.tags.joinToString(" ")}".lowercase()
+        val canonicalMerchant = MerchantCanonicalizer.groupKey(entry)
+        val hay = "${entry.merchant} $canonicalMerchant ${entry.title} ${entry.counterpartyName} ${entry.note} ${entry.tags.joinToString(" ")}".lowercase()
+        val entryClusters = matchClusters(hay)
         var best = 0.0
         for (cluster in matchedClusters) {
             val hitTerm = cluster.allTerms.any { term -> hay.contains(term.lowercase()) }
             if (hitTerm) {
                 best = maxOf(best, 2.2)
+            } else if (cluster.allowCategoryFallback && entryClusters.isEmpty() && entry.categoryId == cluster.categoryId) {
+                best = maxOf(best, 1.35)
             }
         }
         return best

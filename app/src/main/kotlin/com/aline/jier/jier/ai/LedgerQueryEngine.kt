@@ -1513,15 +1513,24 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
         }.sortedByDescending { it.occurredAt }
     }
 
-    /** Semantic Concept Graph + Bigram FTS + TF-IDF cosine rerank + recency bonus */
+    /**
+     * 两段式混合检索引擎（对应 docs/03 §7 与 docs/06 向量升级点）：
+     * - 第一段：规范化分词（单字/数字整块/中文 bigram/≤4字短词整词）全文召回 + 稠密消费概念向量召回，筛出 Top 24；
+     * - 第二段：TF-IDF 稀疏余弦（词形精度） × 稠密概念嵌入向量余弦（跨词语义泛化，如“给猫买的东西→猫粮”、“打车→出行分类”）+ 时间近度重排，输出 Top K。
+     */
     fun searchFuzzy(
         query: String,
         book: LedgerBook,
         limit: Int = 5,
         extraTerms: List<String> = emptyList(),
     ): List<LedgerEntry> {
-        if (book.entries.isEmpty()) return emptyList()
+        if (book.entries.isEmpty() || query.isBlank()) return emptyList()
         val matchedClusters = SemanticConceptIndex.matchClusters(query)
+        val queryDenseVec = SemanticConceptIndex.embedText(
+            (listOf(query) + extraTerms).joinToString(" ")
+        )
+        val hasQueryDense = queryDenseVec.any { it > 0.0 }
+
         val expandedText = (listOf(query) + extraTerms + matchedClusters.flatMap { it.allTerms })
             .filter { it.isNotBlank() }
             .distinct()
@@ -1529,62 +1538,96 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
 
         val qTokens = tokenize(query)
         val expandedTokens = tokenize(expandedText)
-        if (expandedTokens.isEmpty() && matchedClusters.isEmpty() && extraTerms.isEmpty()) return emptyList()
+        if (qTokens.isEmpty() && expandedTokens.isEmpty() && !hasQueryDense && extraTerms.isEmpty()) {
+            return emptyList()
+        }
 
-        val docs = book.entries.map { entry ->
+        val normalizedExtra = extraTerms.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        val hasConceptContext = matchedClusters.isNotEmpty() || normalizedExtra.isNotEmpty() || hasQueryDense
+
+        data class DocCandidate(
+            val entry: LedgerEntry,
+            val tokens: List<String>,
+            val tokenSet: Set<String>,
+            val lexicalRecall: Double,
+            val denseCosine: Double,
+            val stage1Score: Double,
+        )
+
+        val shortlisted = book.entries.mapNotNull { entry ->
             val conceptTags = SemanticConceptIndex.conceptTagsForEntry(entry)
+            val canonicalMerchant = MerchantCanonicalizer.groupKey(entry)
             val docText = listOf(
                 entry.title,
                 entry.merchant,
+                canonicalMerchant,
                 entry.counterpartyName,
                 entry.note,
                 AppCategories.byId(entry.categoryId).name,
+                entry.channel.label,
+                entry.sourceLabel,
+                entry.fundingAccount,
+                "%.2f".format(entry.amount),
                 conceptTags.joinToString(" "),
                 entry.tags.joinToString(" "),
                 entry.locationInfo,
             ).joinToString(" ")
-            entry to tokenize(docText)
-        }
+            val tokens = tokenize(docText)
+            val tokenSet = tokens.toSet()
 
-        val normalizedExtra = extraTerms.map { it.trim().lowercase() }.filter { it.length >= 2 }
-        val hasConceptContext = matchedClusters.isNotEmpty() || normalizedExtra.isNotEmpty()
+            val exactHits = qTokens.count { qTok ->
+                qTok in tokenSet || (qTok.length == 1 && tokenSet.any { it.contains(qTok) })
+            }
+            val lexicalRecall = if (qTokens.isNotEmpty() && exactHits > 0) {
+                exactHits.toDouble() / (tokenSet.size + 1).coerceAtLeast(2)
+            } else 0.0
 
-        val shortlisted = docs.mapNotNull { (entry, tokens) ->
-            val semanticScore = SemanticConceptIndex.semanticMatchScore(entry, matchedClusters)
+            val semanticClusterScore = SemanticConceptIndex.semanticMatchScore(entry, matchedClusters)
+            val denseCos = if (hasQueryDense) {
+                SemanticConceptIndex.denseCosine(queryDenseVec, SemanticConceptIndex.embedEntry(entry))
+            } else 0.0
             val extraHits = normalizedExtra.count { term -> entryContainsTerm(entry, term) }
-            val exactOverlap = qTokens.count { it in tokens }
-            val weight = semanticScore + extraHits * 1.5 + exactOverlap * 0.6
-            if (weight <= 0.0) null else Triple(entry, tokens, weight)
-        }.sortedByDescending { it.third }.take(24)
+
+            val stage1 = exactHits * 0.65 + lexicalRecall * 1.4 + semanticClusterScore + denseCos * 1.8 + extraHits * 1.5
+            if (exactHits == 0 && semanticClusterScore <= 0.0 && denseCos < 0.35 && extraHits == 0) {
+                null
+            } else {
+                DocCandidate(entry, tokens, tokenSet, lexicalRecall, denseCos, stage1)
+            }
+        }.sortedByDescending { it.stage1Score }.take(24)
 
         if (shortlisted.isEmpty()) return emptyList()
 
-        // TF-IDF cosine on shortlist
+        // Stage 2: TF-IDF sparse cosine + Dense Concept Embedding cosine + recency bonus
         val n = shortlisted.size.toDouble()
-        val df = mutableMapOf<String, Int>()
-        shortlisted.forEach { (_, tokens, _) ->
-            tokens.distinct().forEach { t -> df[t] = (df[t] ?: 0) + 1 }
+        val df = HashMap<String, Int>()
+        shortlisted.forEach { cand ->
+            cand.tokenSet.forEach { t -> df[t] = (df[t] ?: 0) + 1 }
         }
         fun idf(term: String): Double = ln((n + 1.0) / ((df[term] ?: 0) + 1.0)) + 1.0
 
-        val qVec = expandedTokens.groupingBy { it }.eachCount().mapValues { (t, c) -> c * idf(t) }
+        val qVecTokens = if (expandedTokens.isNotEmpty()) expandedTokens else qTokens
+        val qVec = qVecTokens.groupingBy { it }.eachCount().mapValues { (t, c) -> (1.0 + ln(c.toDouble())) * idf(t) }
         val qNorm = sqrt(qVec.values.sumOf { it * it }).coerceAtLeast(1e-9)
         val today = LocalDate.now()
 
-        val ranked = shortlisted.map { (entry, tokens, baseWeight) ->
-            val dVec = tokens.groupingBy { it }.eachCount().mapValues { (t, c) -> c * idf(t) }
+        val ranked = shortlisted.map { cand ->
+            val dVec = cand.tokens.groupingBy { it }.eachCount().mapValues { (t, c) -> (1.0 + ln(c.toDouble())) * idf(t) }
             val dNorm = sqrt(dVec.values.sumOf { it * it }).coerceAtLeast(1e-9)
             val dot = qVec.entries.sumOf { (t, w) -> w * (dVec[t] ?: 0.0) }
-            val cosine = dot / (qNorm * dNorm)
-            val daysAgo = ChronoUnit.DAYS.between(entry.occurredLocalDateTime().toLocalDate(), today)
+            val tfIdfCosine = (dot / (qNorm * dNorm)).coerceIn(0.0, 1.0)
+
+            val daysAgo = ChronoUnit.DAYS.between(cand.entry.occurredLocalDateTime().toLocalDate(), today)
             val recency = when {
-                daysAgo <= 7 -> 0.18
-                daysAgo <= 30 -> 0.08
+                daysAgo in 0..7 -> 0.12
+                daysAgo in 8..30 -> 0.06
                 else -> 0.0
             }
-            entry to (baseWeight + cosine + recency)
+            val finalScore = cand.stage1Score * 0.45 + tfIdfCosine * 0.6 + cand.denseCosine * 0.85 + recency
+            cand.entry to finalScore
         }
-        val minScore = if (hasConceptContext) 1.0 else 0.15
+
+        val minScore = if (hasConceptContext) 0.75 else 0.25
         return ranked
             .filter { it.second >= minScore }
             .sortedByDescending { it.second }
@@ -1592,14 +1635,51 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
             .map { it.first }
     }
 
-    private fun tokenize(text: String): List<String> {
-        val cleaned = text.lowercase().replace(Regex("""[^\p{L}\p{N}]"""), "")
-        if (cleaned.isEmpty()) return emptyList()
+    private val cjkStopParticles = Regex("""[的了呢吗啊吧呀哦嘛在去给把被和与或]""")
+    private val tokenChunkRegex = Regex("""\d+(?:\.\d+)?|[a-z0-9]+|[\p{IsHan}]+""")
+
+    /**
+     * 规范化分词（严格对齐 docs/03 §7.1）：
+     * - 纯数字块：整块保留（同时保留整数部分，如 39.00 → 39.00, 39）
+     * - 英文/数字混合块：整词保留
+     * - 中文块：剔除虚词切分后，长度 ≤1 整字保留（支持“猫”“药”“书”单字检索）；长度 ≥2 生成全部相邻两字 bigram，且长度 ≤4 时额外保留整词。
+     */
+    internal fun tokenize(text: String): List<String> {
+        val lower = text.lowercase().trim()
+        if (lower.isEmpty()) return emptyList()
         val tokens = mutableListOf<String>()
-        for (i in 0 until cleaned.length - 1) {
-            tokens += cleaned.substring(i, i + 2)
+        for (match in tokenChunkRegex.findAll(lower)) {
+            val chunk = match.value
+            when {
+                chunk[0].isDigit() && chunk.all { it.isDigit() || it == '.' } -> {
+                    tokens += chunk
+                    val intPart = chunk.substringBefore('.')
+                    if (intPart.isNotEmpty() && intPart != chunk) tokens += intPart
+                }
+                chunk[0] in 'a'..'z' || chunk[0].isDigit() -> {
+                    tokens += chunk
+                }
+                else -> {
+                    val subSegments = if (chunk.length > 1) {
+                        chunk.split(cjkStopParticles).filter { it.isNotEmpty() }
+                    } else {
+                        listOf(chunk)
+                    }
+                    for (seg in subSegments) {
+                        if (seg.length == 1) {
+                            if (!cjkStopParticles.matches(seg)) tokens += seg
+                        } else {
+                            for (i in 0 until seg.length - 1) {
+                                tokens += seg.substring(i, i + 2)
+                            }
+                            if (seg.length <= 4) {
+                                tokens += seg
+                            }
+                        }
+                    }
+                }
+            }
         }
-        Regex("""[a-z0-9]{2,}""").findAll(text.lowercase()).forEach { tokens += it.value }
         return tokens
     }
 
