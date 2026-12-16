@@ -12,6 +12,8 @@ import com.aline.jier.jier.RawNotification
 import com.aline.jier.jier.SourceRegistry
 import com.aline.jier.jier.engine.AiCaptureFields
 import com.aline.jier.jier.engine.ClassificationEngine
+import com.aline.jier.jier.engine.DevicePowerPolicy
+import com.aline.jier.jier.engine.DrainExecutionPlan
 import com.aline.jier.jier.engine.MerchantCanonicalizer
 import com.aline.jier.jier.engine.RuleClassificationVerdict
 import com.aline.jier.jier.model.AppCategories
@@ -434,28 +436,27 @@ object AiNotificationBrain {
 
     /**
      * 核心调度入口：消化 [AutoCaptureStore] 中的待处理通知队列，全部经由本地大脑决策并暂存到 [AiBrainStore]。
-     * 可在后台服务 `CaptureDrainService` 或前台 `ChaoxiViewModel` 中直接运行。
+     * 自动结合 [DevicePowerPolicy] 执行实时通知插队与温度/电量自适应节流。
      */
     suspend fun digestPendingQueue(
         context: Context,
         aiEngine: LocalAiEngine,
-        maxItems: Int = 8,
+        maxItems: Int? = null,
+        manualInteractive: Boolean = false,
+        powerPlanOverride: DrainExecutionPlan? = null,
     ): List<BrainDecision> = withContext(Dispatchers.IO) {
         val ctx = AiBrainStore.loadContext(context)
         if (!ctx.autoCaptureEnabled) return@withContext emptyList()
 
+        val plan = powerPlanOverride ?: DevicePowerPolicy.currentPlan(context, manualInteractive = manualInteractive)
         val allPending = AutoCaptureStore.peek(context)
         val stagedById = AiBrainStore.peekStagedDecisions(context).associateBy { it.capture.id }
-        val candidates = allPending
-            .filter { cap ->
-                val staged = stagedById[cap.id]
-                staged == null ||
-                    cap.rawBody.length > staged.capture.rawBody.length ||
-                    (cap.itemName.isNotBlank() && staged.capture.itemName.isBlank()) ||
-                    cap.relatedSources.size > staged.capture.relatedSources.size
-            }
-            .sortedByDescending { it.postedAtMillis } // 优先处理最新实时通知
-            .take(maxItems)
+        val candidates = DevicePowerPolicy.selectPrioritizedBatch(
+            allPending = allPending,
+            stagedById = stagedById,
+            plan = plan,
+            maxItemsOverride = maxItems,
+        )
 
         val skipped = mutableListOf<LedgerCapture>()
         val active = mutableListOf<LedgerCapture>()
@@ -531,9 +532,11 @@ object AiNotificationBrain {
             }
         }
 
-        // Non-transfers go through the Brain in micro-batches of 4
+        // Non-transfers go through the Brain in micro-batches
         val model = aiEngine.selectedModel(virtualBook.settings)
-        val llmAvailable = LlamaJniBridge.nativeLibAvailable && aiEngine.isInstalled(model)
+        val llmAvailable = LlamaJniBridge.nativeLibAvailable &&
+            aiEngine.isInstalled(model) &&
+            !plan.preferFastPathWithoutLlm
 
         nonTransfers.chunked(2).forEach { batch ->
             val batchDecisions = processBatchThroughBrain(
@@ -549,8 +552,8 @@ object AiNotificationBrain {
         }
 
         val rescuedIds = mutableSetOf<String>()
-        // Also let local Gemma 4 Brain autonomously examine ambiguous "needs_amount" notifications
-        if (llmAvailable) {
+        // Also let local Gemma 4 Brain autonomously examine ambiguous "needs_amount" notifications (skipped under thermal/low-battery throttle)
+        if (llmAvailable && plan.allowAmbiguousLlmRescue) {
             val ambiguousRaws = com.aline.jier.jier.RawNotificationStore.peek(context, 10)
                 .filter { it.status == "needs_amount" && it.id !in stagedById }
                 .take(3)

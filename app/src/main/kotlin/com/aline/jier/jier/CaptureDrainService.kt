@@ -16,6 +16,7 @@ import androidx.core.app.ServiceCompat
 import com.aline.jier.jier.ai.AiBrainStore
 import com.aline.jier.jier.ai.AiNotificationBrain
 import com.aline.jier.jier.ai.LocalAiEngine
+import com.aline.jier.jier.engine.DevicePowerPolicy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -70,10 +71,11 @@ class CaptureDrainService : Service() {
         drainJob = serviceScope.launch {
             try {
                 while (true) {
+                    val plan = DevicePowerPolicy.currentPlan(applicationContext, manualInteractive = false)
                     val digested = AiNotificationBrain.digestPendingQueue(
                         context = applicationContext,
                         aiEngine = aiEngine,
-                        maxItems = 8,
+                        powerPlanOverride = plan,
                     )
                     if (digested.isNotEmpty()) {
                         sendBroadcast(
@@ -81,7 +83,7 @@ class CaptureDrainService : Service() {
                         )
                     }
                     val remainingAfter = AutoCaptureStore.pendingCount(applicationContext)
-                    if (remainingAfter <= 0 || digested.isEmpty()) break
+                    if (remainingAfter <= 0 || digested.isEmpty() || !plan.allowContinuousLoop) break
                     updateNotification(remainingAfter)
                 }
             } catch (t: Throwable) {

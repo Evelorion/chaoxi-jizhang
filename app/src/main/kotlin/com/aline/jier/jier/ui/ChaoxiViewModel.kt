@@ -847,11 +847,11 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
 
                 AiBrainStore.syncContextFromBook(app, initial)
 
-                // 1. 先运行本地 AI 大脑消化队列中尚未消化的通知（全部通知必须经由大脑）
+                // 1. 先运行本地 AI 大脑消化队列中尚未消化的通知（全部通知必须经由大脑；用户手动点击时不受后台温控延后限制）
                 AiNotificationBrain.digestPendingQueue(
                     context = app,
                     aiEngine = aiEngine,
-                    maxItems = 8,
+                    manualInteractive = !silent,
                 )
 
                 // 2. 取出大脑暂存决策（包括应用锁屏期间在后台由大脑先行处理好的通知）
