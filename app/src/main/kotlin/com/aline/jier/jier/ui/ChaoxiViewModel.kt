@@ -573,7 +573,12 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
                 if (old.categoryId != next.categoryId || old.merchant != next.merchant) {
                     AiBrainStore.recordUserCorrection(getApplication(), next, next.categoryId)
                 }
-                ClassificationEngine.learnFromUserCategoryEdit(book.copy(entries = list), next, next.categoryId)
+                ClassificationEngine.learnFromUserCategoryEdit(
+                    book = book.copy(entries = list),
+                    entry = next,
+                    newCategoryId = next.categoryId,
+                    previousCategoryId = old.categoryId,
+                )
             } else {
                 list.add(0, entry)
                 book.copy(entries = list)

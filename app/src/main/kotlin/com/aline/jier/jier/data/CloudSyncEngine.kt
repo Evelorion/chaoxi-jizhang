@@ -469,6 +469,11 @@ class CloudSyncEngine(
                 customRules = mergeByKey(local.customRules, remote.customRules) { it.id },
                 favoriteLocations = mergeByKey(local.favoriteLocations, remote.favoriteLocations) { it.id },
                 merchantCategories = remote.merchantCategories + local.merchantCategories,
+                captureDelayProfile = (remote.captureDelayProfile.keys + local.captureDelayProfile.keys)
+                    .associateWith { k -> maxOf(remote.captureDelayProfile[k] ?: 0, local.captureDelayProfile[k] ?: 0) },
+                captureSequence = (remote.captureSequence.keys + local.captureSequence.keys)
+                    .associateWith { k -> maxOf(remote.captureSequence[k] ?: 0, local.captureSequence[k] ?: 0) },
+                captureTemplates = remote.captureTemplates + local.captureTemplates,
                 settings = local.settings.copy(
                     customCategories = mergeByKey(
                         local.settings.customCategories,

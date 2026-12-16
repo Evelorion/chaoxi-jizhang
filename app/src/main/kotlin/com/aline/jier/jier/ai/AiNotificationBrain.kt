@@ -15,6 +15,7 @@ import com.aline.jier.jier.engine.ClassificationEngine
 import com.aline.jier.jier.engine.MerchantCanonicalizer
 import com.aline.jier.jier.engine.RuleClassificationVerdict
 import com.aline.jier.jier.model.AppCategories
+import com.aline.jier.jier.model.CaptureTemplate
 import com.aline.jier.jier.model.CategorizationRule
 import com.aline.jier.jier.model.DEFAULT_AI_CAPTURE_SPEC
 import com.aline.jier.jier.model.EntryType
@@ -43,6 +44,7 @@ data class BrainContextSnapshot(
     val defaultExpenseCategoryId: String = "daily",
     val customRules: List<CategorizationRule> = emptyList(),
     val merchantCategories: Map<String, String> = emptyMap(),
+    val captureTemplates: Map<String, CaptureTemplate> = emptyMap(),
     val correctionSamples: List<BrainCorrectionSample> = emptyList(),
     val disabledSources: Set<String> = emptySet(),
 )
@@ -71,6 +73,7 @@ data class BrainDecision(
     val usedLlm: Boolean,
     val fixedRule: Boolean,
     val usedCorrectionMemory: Boolean,
+    val usedTemplate: Boolean = false,
     val reasoning: String,
     val latencyMs: Long,
     val decidedAtMillis: Long = System.currentTimeMillis(),
@@ -157,6 +160,7 @@ object AiBrainStore {
                 defaultExpenseCategoryId = book.settings.defaultExpenseCategoryId,
                 customRules = book.customRules,
                 merchantCategories = book.merchantCategories,
+                captureTemplates = book.captureTemplates,
                 correctionSamples = prev.correctionSamples,
                 disabledSources = disabled,
             )
@@ -717,10 +721,12 @@ object AiNotificationBrain {
 
             val cachedCategory = MerchantCanonicalizer.lookupMerchantCategory(ctx.merchantCategories, resolvedMerchant, cap.rawBody)
                 ?: MerchantCanonicalizer.lookupMerchantCategory(ctx.merchantCategories, normMerchant)
+            val trustedTemplate = ctx.captureTemplates[ClassificationEngine.captureSkeleton(cap)]?.takeIf { it.trusted }
             val finalCatId: String
             val confidence: Double
             val fixedRule: Boolean
             val usedMem: Boolean
+            var usedTpl = false
             val reasoning: String
 
             when {
@@ -754,6 +760,14 @@ object AiNotificationBrain {
                     fixedRule = false
                     usedMem = false
                     reasoning = "商户记忆缓存(${resolvedMerchant}→${AppCategories.byId(finalCatId).name})"
+                }
+                trustedTemplate != null -> {
+                    finalCatId = trustedTemplate.categoryId
+                    confidence = 0.84
+                    fixedRule = false
+                    usedMem = false
+                    usedTpl = true
+                    reasoning = "可信通知模板快路径(命中${trustedTemplate.hits}次→${AppCategories.byId(finalCatId).name})"
                 }
                 else -> {
                     finalCatId = if (resolvedPlatform.isNotBlank() && verdict.categoryId == "daily" && resolvedItem.isBlank()) "shopping" else verdict.categoryId
@@ -835,7 +849,8 @@ object AiNotificationBrain {
                 isSubscriptionHint = cap.rawBody.contains("自动续费") || cap.rawBody.contains("会员"),
                 usedLlm = ai != null,
                 fixedRule = fixedRule,
-                usedCorrectionMemory = usedMem,
+                usedCorrectionMemory = usedMem || !cachedCategory.isNullOrBlank(),
+                usedTemplate = usedTpl,
                 reasoning = reasoning,
                 latencyMs = elapsedPerItem,
             )
@@ -1004,22 +1019,35 @@ object AiNotificationBrain {
 
     /** 将暂存的大脑决策提交为正式账本流水（保持 FACT 字段绝对不可变） */
     fun commitDecisionToBook(book: LedgerBook, decision: BrainDecision): LedgerBook {
-        val aiFields = AiCaptureFields(
-            title = decision.resolvedTitle,
-            merchant = decision.normalizedMerchant,
-            counterpartyName = decision.counterpartyName,
-            categoryId = decision.categoryId,
-            categoryConfidence = decision.categoryConfidence,
-            tags = decision.tags,
-            note = decision.note,
-        )
+        val aiFields = if (decision.usedLlm) {
+            AiCaptureFields(
+                title = decision.resolvedTitle,
+                merchant = decision.normalizedMerchant,
+                counterpartyName = decision.counterpartyName,
+                categoryId = decision.categoryId,
+                categoryConfidence = decision.categoryConfidence,
+                tags = decision.tags,
+                note = decision.note,
+            )
+        } else {
+            AiCaptureFields(
+                title = decision.resolvedTitle,
+                merchant = decision.normalizedMerchant,
+                counterpartyName = decision.counterpartyName,
+                categoryId = null,
+                categoryConfidence = decision.categoryConfidence,
+                tags = decision.tags,
+                note = decision.note,
+            )
+        }
         val ruleVerdict = ClassificationEngine.ruleVerdictForCapture(decision.capture, book)
+            .copy(categoryId = decision.categoryId)
         return ClassificationEngine.applyCaptureToBook(
             book = book,
             capture = decision.capture,
             aiFields = aiFields,
             ruleVerdict = ruleVerdict,
-            usedTemplate = false,
+            usedTemplate = decision.usedTemplate,
             usedCache = decision.usedCorrectionMemory,
         )
     }

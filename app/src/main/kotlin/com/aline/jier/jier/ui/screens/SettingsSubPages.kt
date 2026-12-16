@@ -972,6 +972,17 @@ fun AiBrainConsolePage(
                     Text("纠错规则：${telemetry.ruleFixedCount} 次", style = MaterialTheme.typography.labelMedium)
                     Text("记忆命中：${telemetry.memoryHitCount} 次", style = MaterialTheme.typography.labelMedium)
                 }
+                val learnedSummary = remember(uiState.book.capturePathStats, uiState.book.captureDelayProfile, uiState.book.captureSequence) {
+                    com.aline.jier.jier.engine.ClassificationEngine.formatPipelineLearningSummary(uiState.book)
+                }
+                if (learnedSummary.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = learnedSummary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 Spacer(Modifier.height(10.dp))
                 Button(onClick = onDigestNow, modifier = Modifier.fillMaxWidth(), shape = CircleShape) {
                     Text("立即触发大脑消化（待处理 $pending · 暂存 ${uiState.stagedBrainCount}）")

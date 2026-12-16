@@ -48,8 +48,20 @@ data class AiCaptureFields(
 
 object ClassificationEngine {
 
+    const val AUTO_MERGE_THRESHOLD = 90
+    const val BASE_MERGE_WINDOW_MS = 180_000L
+    const val MAX_LEARNED_DELAY_MS = 300_000L
+
     private val shoppingSources = setOf("taobao", "jd", "pinduoduo", "xianyu")
     private val channelSources = setOf("wechat", "alipay", "googlePay", "wallet")
+    private val platformOrAcquirerBrands = setOf(
+        "淘宝", "京东", "拼多多", "闲鱼", "美团", "饿了么", "支付宝", "腾讯", "微信", "微信支付",
+    )
+
+    fun effectiveMergeWindowMs(book: LedgerBook, source: String): Long {
+        val learned = (book.captureDelayProfile[source] ?: 0).toLong().coerceIn(0L, MAX_LEARNED_DELAY_MS)
+        return maxOf(BASE_MERGE_WINDOW_MS, learned)
+    }
 
     private val categoryKeywords = mapOf(
         "food" to listOf("餐", "饭", "奶茶", "咖啡", "麦当劳", "肯德基", "星巴克", "瑞幸", "喜茶", "奈雪", "美团", "饿了么", "海底捞", "食堂", "水果", "外卖", "超市", "盒马"),
@@ -193,10 +205,27 @@ object ClassificationEngine {
     fun mapEntryType(raw: String): EntryType =
         EntryType.entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: EntryType.expense
 
-    fun captureCorrelationScore(entry: LedgerEntry, capture: LedgerCapture): Int {
+    fun captureCorrelationScore(
+        entry: LedgerEntry,
+        capture: LedgerCapture,
+        learnedWindowMs: Long = BASE_MERGE_WINDOW_MS,
+    ): Int {
         if (entry.autoProfileId >= 0 && capture.profileId >= 0 && entry.autoProfileId != capture.profileId) return 0
         if (!entry.currency.equals(capture.currency, ignoreCase = true)) return 0
         if (abs(entry.amount - capture.amount) >= 0.01) return 0
+
+        // 防“同价不同店”误并：若两边都有明确且互斥的具体消费品牌名（如 19:20 麦当劳 ¥20 vs 19:20:25 罗森 ¥20），绝不合并
+        val entryBrand = MerchantCanonicalizer.canonicalize(entry.merchant)
+            .takeIf { it.isNotBlank() && !isGenericEntryLabel(it) && it !in platformOrAcquirerBrands }
+        val captureBrand = MerchantCanonicalizer.canonicalize(capture.merchant)
+            .takeIf { it.isNotBlank() && !isGenericEntryLabel(it) && it !in platformOrAcquirerBrands }
+        if (entryBrand != null && captureBrand != null &&
+            !entryBrand.equals(captureBrand, ignoreCase = true) &&
+            !entryBrand.contains(captureBrand, ignoreCase = true) &&
+            !captureBrand.contains(entryBrand, ignoreCase = true)
+        ) {
+            return 0
+        }
 
         val entrySource = sourceFromEntry(entry)
         val complementaryBankWallet =
@@ -226,7 +255,7 @@ object ClassificationEngine {
         val diffMs = abs(entry.autoPostedAtMillis - capture.postedAtMillis)
         score += when {
             diffMs <= 60_000L -> 30
-            diffMs <= 300_000L -> 25
+            diffMs <= maxOf(180_000L, learnedWindowMs) -> 25
             diffMs <= 600_000L -> 15
             else -> 0
         }
@@ -402,7 +431,7 @@ object ClassificationEngine {
             entries.add(0, newEntry)
         }
 
-        // Update learning stats
+        // Update learning stats: path share, template trust, merchant cache, delay profile & sequence
         val pathStats = book.capturePathStats.toMutableMap()
         pathStats[usedPathKey] = (pathStats[usedPathKey] ?: 0) + 1
 
@@ -411,8 +440,10 @@ object ClassificationEngine {
         val prevTpl = templates[skel]
         templates[skel] = if (prevTpl == null) {
             CaptureTemplate(categoryId = resolvedCategoryId, hits = 1, misses = 0)
-        } else {
+        } else if (prevTpl.categoryId == resolvedCategoryId) {
             prevTpl.copy(hits = prevTpl.hits + 1)
+        } else {
+            prevTpl.copy(categoryId = resolvedCategoryId, hits = prevTpl.hits + 1, misses = prevTpl.misses + 1)
         }
 
         val merchantCats = book.merchantCategories.toMutableMap()
@@ -421,12 +452,38 @@ object ClassificationEngine {
             merchantCats[canonicalKey] = resolvedCategoryId
         }
 
+        val delayProfile = book.captureDelayProfile.toMutableMap()
+        val captureSeq = book.captureSequence.toMutableMap()
+        if (mergeIdx >= 0 && existingIdx < 0) {
+            val previousEntry = book.entries[mergeIdx]
+            if (previousEntry.autoPostedAtMillis > 0L && capture.postedAtMillis > 0L) {
+                val deltaMs = abs(capture.postedAtMillis - previousEntry.autoPostedAtMillis)
+                    .coerceAtMost(MAX_LEARNED_DELAY_MS)
+                    .toInt()
+                val prevSource = sourceFromEntry(previousEntry)
+                val (earlierSource, laterSource) = if (previousEntry.autoPostedAtMillis <= capture.postedAtMillis) {
+                    prevSource to capture.source
+                } else {
+                    capture.source to prevSource
+                }
+                if (deltaMs > 0) {
+                    delayProfile[laterSource] = maxOf(delayProfile[laterSource] ?: 0, deltaMs)
+                }
+                if (earlierSource != laterSource && earlierSource.isNotBlank() && laterSource.isNotBlank()) {
+                    val seqKey = "$earlierSource>$laterSource"
+                    captureSeq[seqKey] = (captureSeq[seqKey] ?: 0) + 1
+                }
+            }
+        }
+
         val linked = linkRefundBindings(entries)
         return book.copy(
             entries = linked,
             capturePathStats = pathStats,
             captureTemplates = templates,
             merchantCategories = merchantCats,
+            captureDelayProfile = delayProfile,
+            captureSequence = captureSeq,
         )
     }
 
@@ -445,14 +502,34 @@ object ClassificationEngine {
         capture: LedgerCapture,
         book: LedgerBook,
     ): Int {
-        val windowMs = 10 * 60 * 1000L
+        val windowMs = effectiveMergeWindowMs(book, capture.source)
+
+        // Strategy 1: Unique exact mergeKey + currency + amount match within 10 minutes
+        if (capture.mergeKey.isNotBlank()) {
+            val exactMatches = entries.mapIndexedNotNull { idx, entry ->
+                if (!entry.autoCaptured) return@mapIndexedNotNull null
+                if (entry.autoMergeKey != capture.mergeKey) return@mapIndexedNotNull null
+                if (!entry.currency.equals(capture.currency, ignoreCase = true)) return@mapIndexedNotNull null
+                if (abs(entry.amount - capture.amount) >= 0.01) return@mapIndexedNotNull null
+                if (abs(entry.autoPostedAtMillis - capture.postedAtMillis) > maxOf(windowMs, 10 * 60 * 1000L)) return@mapIndexedNotNull null
+                idx
+            }
+            if (exactMatches.size == 1) return exactMatches.single()
+        }
+
+        // Strategy 1.5 & 2: Correlation score >= 90; refuse to merge if multiple candidates tie at top score (宁可不合并，不要错合并)
         val candidates = entries.mapIndexedNotNull { idx, entry ->
             if (!entry.autoCaptured) return@mapIndexedNotNull null
             if (abs(entry.autoPostedAtMillis - capture.postedAtMillis) > windowMs) return@mapIndexedNotNull null
-            val score = captureCorrelationScore(entry, capture)
-            if (score >= 90) idx to score else null
+            val score = captureCorrelationScore(entry, capture, learnedWindowMs = windowMs)
+            if (score >= AUTO_MERGE_THRESHOLD) idx to score else null
         }
-        return candidates.maxByOrNull { it.second }?.first ?: -1
+        if (candidates.isEmpty()) return -1
+        if (candidates.size == 1) return candidates.single().first
+
+        val maxScore = candidates.maxOf { it.second }
+        val topCandidates = candidates.filter { it.second == maxScore }
+        return if (topCandidates.size == 1) topCandidates.single().first else -1
     }
 
     private fun entryTimestampMillis(entry: LedgerEntry): Long {
@@ -622,7 +699,15 @@ object ClassificationEngine {
         }
     }
 
-    fun learnFromUserCategoryEdit(book: LedgerBook, entry: LedgerEntry, newCategoryId: String): LedgerBook {
+    fun learnFromUserCategoryEdit(
+        book: LedgerBook,
+        entry: LedgerEntry,
+        newCategoryId: String,
+        previousCategoryId: String? = null,
+    ): LedgerBook {
+        val oldCategory = previousCategoryId
+            ?: book.entries.firstOrNull { it.id == entry.id }?.categoryId
+            ?: entry.categoryId
         val merchantCats = book.merchantCategories.toMutableMap()
         if (entry.merchant.isNotBlank() && !isGenericEntryLabel(entry.merchant)) {
             val canonicalKey = MerchantCanonicalizer.canonicalize(entry.merchant, entry.title).ifBlank { entry.merchant.trim() }
@@ -631,7 +716,57 @@ object ClassificationEngine {
                 merchantCats[entry.merchant.trim()] = newCategoryId
             }
         }
-        return book.copy(merchantCategories = merchantCats)
+
+        // 若用户修正了自动记账分类，对应来源下原分类模板记一次 miss，立即解除错误可信状态（防“学歪”）
+        val templates = book.captureTemplates.toMutableMap()
+        if (entry.autoCaptured && oldCategory != newCategoryId) {
+            val entrySource = sourceFromEntry(entry)
+            val prefix = "$entrySource|${entry.type.name}|"
+            for ((skel, tpl) in book.captureTemplates) {
+                if (skel.startsWith(prefix) && tpl.categoryId == oldCategory) {
+                    templates[skel] = tpl.copy(misses = tpl.misses + 1)
+                }
+            }
+        }
+
+        val updatedEntries = book.entries.map { existing ->
+            if (existing.id == entry.id) {
+                existing.copy(
+                    categoryId = newCategoryId,
+                    tags = existing.tags.filterNot { it == NEEDS_REVIEW_TAG },
+                )
+            } else existing
+        }
+
+        return book.copy(
+            entries = updatedEntries,
+            merchantCategories = merchantCats,
+            captureTemplates = templates,
+        )
+    }
+
+    fun formatPipelineLearningSummary(book: LedgerBook): String {
+        val parts = mutableListOf<String>()
+        val stats = book.capturePathStats
+        val total = stats.values.sum()
+        if (total > 0) {
+            val fastCount = (stats["template"] ?: 0) + (stats["cache"] ?: 0) + (stats["rule"] ?: 0)
+            val pct = ((fastCount * 100.0) / total).toInt()
+            parts += "已处理 $total 条：免模型快路径 $pct%"
+        }
+        val maxDelay = book.captureDelayProfile.maxByOrNull { it.value }
+        if (maxDelay != null && maxDelay.value >= 1_000) {
+            val sec = (maxDelay.value / 1000).coerceAtLeast(1)
+            parts += "${sourceLabel(maxDelay.key, "")}通知最晚延迟 ${sec} 秒"
+        }
+        val topSeq = book.captureSequence.filter { it.value >= 2 }.maxByOrNull { it.value }
+        if (topSeq != null) {
+            val tokens = topSeq.key.split('>')
+            if (tokens.size == 2) {
+                parts += "常见顺序：${sourceLabel(tokens[0], "")} → ${sourceLabel(tokens[1], "")}（已见 ${topSeq.value} 次）"
+            }
+        }
+        return parts.joinToString(" · ")
     }
 }
 
