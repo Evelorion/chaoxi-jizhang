@@ -127,7 +127,7 @@ export const UnlockView: React.FC<Props> = ({ lang, onChangeLang, onUnlock }) =>
     localStorage.setItem("zz_server_url", conn.serverUrl);
     localStorage.setItem("zz_vault_id", conn.vaultId);
     if (conn.user) localStorage.setItem("zz_username", conn.user.username);
-    if (conn.sessionToken) localStorage.setItem("zz_session_token", conn.sessionToken);
+    localStorage.removeItem("zz_session_token");
     if (conn.passphrase) sessionStorage.setItem("zz_e2ee_pass", conn.passphrase);
 
     try {

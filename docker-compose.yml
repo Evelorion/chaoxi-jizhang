@@ -6,11 +6,12 @@ services:
     container_name: zhizhang-cloud
     restart: unless-stopped
     ports:
-      - "8787:8787"
+      - "127.0.0.1:8787:8787"
     environment:
       - PORT=8787
       - DATA_DIR=/data
       - WEB_DIST_DIR=/app/web-dist
+      - TRUST_PROXY=true
     volumes:
       - zhizhang_data:/data
 

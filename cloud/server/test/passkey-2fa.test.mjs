@@ -69,6 +69,13 @@ test("TOTP 2FA + recovery codes + EC2 P-256 WebAuthn Passkey lifecycle", async (
   const { recoveryCodes } = await enable2faRes.json();
   assert.equal(recoveryCodes.length, 8);
 
+  // Re-running /me/2fa/setup while 2FA is active must be rejected (409) without disabling 2FA
+  const overwrite2faTry = await fetch(`${baseUrl}/api/v1/me/2fa/setup`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${sessionToken}` },
+  });
+  assert.equal(overwrite2faTry.status, 409);
+
   // 3. Password login now triggers requires2fa challenge
   const login1 = await (
     await fetch(`${baseUrl}/api/v1/auth/login`, {

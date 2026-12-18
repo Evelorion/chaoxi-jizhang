@@ -71,19 +71,36 @@ test("security headers, login brute-force lockout, and active session revocation
   });
   assert.equal(token2After.status, 200);
 
-  // 5 consecutive failed logins trigger 429 cooldown
+  // 5 consecutive failed logins trigger 429 cooldown (even if X-Forwarded-For is spoofed!)
   for (let i = 0; i < 5; i++) {
     const failRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-Forwarded-For": `203.0.113.${10 + i}`,
+      },
       body: JSON.stringify({ username: "guardadmin", password: "wrong-password" }),
     });
     assert.equal(failRes.status, 401);
   }
   const lockedRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Forwarded-For": "198.51.100.99",
+    },
     body: JSON.stringify({ username: "guardadmin", password: "correct-password-1" }),
   });
   assert.equal(lockedRes.status, 429);
+
+  // Short sync token (< 8 chars) rejected when creating unowned vault
+  const weakVaultRes = await fetch(`${baseUrl}/api/v1/vaults/weak-token-vault`, {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer 1234",
+    },
+    body: JSON.stringify({ cipherText: "cx2:" + "Z".repeat(64) }),
+  });
+  assert.equal(weakVaultRes.status, 400);
 });

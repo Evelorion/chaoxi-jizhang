@@ -24,10 +24,10 @@ COPY --from=server-builder /build/server/package.json ./
 COPY --from=server-builder /build/server/dist ./dist
 COPY --from=web-builder /build/web/dist ./web-dist
 
-RUN mkdir -p /data
+RUN apk add --no-cache su-exec && mkdir -p /data && chown -R node:node /data /app
 EXPOSE 8787
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD wget -qO- http://127.0.0.1:8787/api/v1/health || exit 1
 
-CMD ["node", "dist/index.js"]
+CMD ["sh", "-c", "chown -R node:node /data && exec su-exec node node dist/index.js"]

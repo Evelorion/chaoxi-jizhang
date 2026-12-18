@@ -174,6 +174,7 @@ export const App: React.FC = () => {
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
         sessionStorage.removeItem("zz_e2ee_pass");
+        localStorage.removeItem("zz_session_token");
         setBook(null);
         setConn(null);
         setCloudVersion(null);
