@@ -27,8 +27,8 @@ android {
         applicationId = "com.aline.jier.jier"
         minSdk = 26
         targetSdk = 36
-        versionCode = 30801
-        versionName = "3.8.1"
+        versionCode = 30900
+        versionName = "3.9.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
