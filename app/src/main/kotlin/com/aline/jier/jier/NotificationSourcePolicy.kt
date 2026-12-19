@@ -1,6 +1,7 @@
 package com.aline.jier.jier
 
 import android.content.Context
+import android.provider.Telephony
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -259,20 +260,22 @@ object NotificationSourcePolicy {
         if (NotificationPromoFilter.isPromoOrAd(text)) {
             return Decision(false, SourceRegistry.SOURCE_OTHER_PAY, packageName, label, known, "广告/营销推广通知，已过滤")
         }
+        val defaultSmsPkg = runCatching { Telephony.Sms.getDefaultSmsPackage(context) }.getOrNull()
+        val isDefaultSms = !defaultSmsPkg.isNullOrBlank() && packageName == defaultSmsPkg
         val registered = SourceRegistry.lookup(packageName)
-        if (registered != null) {
-            // 微信 / QQ / 短信平时包含日常聊天，必须具备支付/银行动账措辞才收；
+        if (registered != null || isDefaultSms) {
+            // 微信 / QQ / 短信（含用户自设默认短信应用）平时包含日常聊天，必须具备支付/银行动账措辞才收；
             // 专属支付/银行/钱包类应用只要像交易或带有金额线索即交由规则+Gemma大脑辨识，避免规则过严漏单。
-            val accepted = when (packageName) {
-                in messagingPackages, in smsPackages -> looksLikeChatPayment(text)
-                in shoppingContextPackages -> looksLikePayment(text) || looksLikeShoppingOrderContext(text)
+            val accepted = when {
+                isDefaultSms || packageName in messagingPackages || packageName in smsPackages -> looksLikeChatPayment(text)
+                packageName in shoppingContextPackages -> looksLikePayment(text) || looksLikeShoppingOrderContext(text)
                 else -> looksLikePayment(text) || looksLikeCandidateForAiBrain(text)
             }
             return Decision(
                 accepted = accepted,
-                source = registered.source,
+                source = registered?.source ?: SourceRegistry.SOURCE_BANK,
                 packageName = packageName,
-                label = registered.label,
+                label = registered?.label ?: "默认短信",
                 known = true,
                 reason = if (accepted) "已登记来源" else "已登记来源，但不像支付通知",
             )
@@ -325,6 +328,8 @@ object NotificationSourcePolicy {
         "com.oplus.mms",
         "com.oneplus.mms",
         "com.vivo.message",
+        "com.evelorion.messages",
+        "org.fossify.messages",
     )
 
     private val shoppingContextPackages = setOf(

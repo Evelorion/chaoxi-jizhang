@@ -73,6 +73,8 @@ object SourceRegistry {
         register("com.oplus.mms", "系统信息", SOURCE_BANK)
         register("com.oneplus.mms", "一加信息", SOURCE_BANK)
         register("com.vivo.message", "vivo 信息", SOURCE_BANK)
+        register("com.evelorion.messages", "短信", SOURCE_BANK)
+        register("org.fossify.messages", "短信", SOURCE_BANK)
 
         // 香港银行与电子钱包
         register("com.bochk.app.aos", "中银香港 (BOCHK)", SOURCE_BANK)

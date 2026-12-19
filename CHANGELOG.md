@@ -5,6 +5,14 @@
 
 ---
 
+## [v3.9.2] — 2026-12-19
+
+### 真机联调修复（基于真机 Logcat 崩溃栈与自定义短信应用检测）
+- **修复权限/文件选择器 `Can only use lower 16 bits for requestCode` 闪退**：显式引入 `androidx.fragment:fragment-ktx:1.8.6`，覆盖 `androidx.biometric` 传递依赖的旧版 `fragment:1.2.5`，彻底解决 `MainActivity (FragmentActivity)` 在触发 `rememberLauncherForActivityResult`（麦克风语音权限、定位权限、备份导入导出选文件）时因 32 位 `requestCode` 抛 `IllegalArgumentException` 闪退的问题。
+- **动态兼容任意默认短信应用与自定义短信包名**：通过 `Telephony.Sms.getDefaultSmsPackage(context)` 自动识别用户手机上的当前默认短信应用（并内置 `com.evelorion.messages` / `org.fossify.messages`），无缝捕获银行动账短信并过滤私人短信。
+
+---
+
 ## [v3.9.1] — 2026-12-19
 
 ### 一、本地 Gemma 4 真机推理解锁满血速度（修复 `4 tok/s → 17+ tok/s` 性能瓶颈）

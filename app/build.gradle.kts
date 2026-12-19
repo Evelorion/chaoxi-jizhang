@@ -27,8 +27,8 @@ android {
         applicationId = "com.aline.jier.jier"
         minSdk = 26
         targetSdk = 36
-        versionCode = 30901
-        versionName = "3.9.1"
+        versionCode = 30902
+        versionName = "3.9.2"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -130,6 +130,7 @@ android {
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.fragment.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
 
