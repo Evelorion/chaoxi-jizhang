@@ -35,7 +35,7 @@ object SourceRegistry {
             put(packageName, SourceApp(packageName, label, source))
         }
 
-        // 国内支付 / 电商
+        // 国内支付 / 电商 / 生活出行
         register("com.tencent.mm", "微信", SOURCE_WECHAT)
         register("com.tencent.mobileqq", "QQ", SOURCE_WALLET)
         register("com.eg.android.AlipayGphone", "支付宝", SOURCE_ALIPAY)
@@ -47,10 +47,32 @@ object SourceRegistry {
         register("com.taobao.idlefish", "闲鱼", SOURCE_XIANYU)
         register("com.unionpay", "云闪付", SOURCE_WALLET)
         register("com.unionpay.uppay", "云闪付", SOURCE_WALLET)
+        register("cn.gov.pbc.dcep", "数字人民币", SOURCE_WALLET)
         register("com.chinatelecom.bestpayclient", "翼支付", SOURCE_WALLET)
         register("com.sankuai.meituan", "美团", SOURCE_WALLET)
+        register("com.sankuai.meituan.takeoutnew", "美团外卖", SOURCE_WALLET)
+        register("me.ele", "饿了么", SOURCE_WALLET)
+        register("com.wudaokou.hippo", "盒马", SOURCE_WALLET)
+        register("com.pupumall.customer", "朴朴超市", SOURCE_WALLET)
+        register("com.yaya.zone", "叮咚买菜", SOURCE_WALLET)
+        register("com.sdu.didi.psnger", "滴滴出行", SOURCE_WALLET)
+        register("com.MobileTicket", "铁路12306", SOURCE_WALLET)
+        register("ctrip.android.view", "携程旅行", SOURCE_WALLET)
+        register("com.Qunar", "去哪儿旅行", SOURCE_WALLET)
+        register("com.taobao.trip", "飞猪旅行", SOURCE_WALLET)
         register("com.ss.android.ugc.aweme", "抖音", SOURCE_WALLET)
         register("com.xingin.xhs", "小红书", SOURCE_WALLET)
+
+        // 系统与主流国产 ROM 短信应用（用于捕获银行动账短信）
+        register("com.android.mms", "短信通知", SOURCE_BANK)
+        register("com.google.android.apps.messaging", "Google 信息", SOURCE_BANK)
+        register("com.samsung.android.messaging", "三星信息", SOURCE_BANK)
+        register("com.huawei.message", "华为信息", SOURCE_BANK)
+        register("com.hihonor.mms", "荣耀信息", SOURCE_BANK)
+        register("com.coloros.mms", "OPPO 信息", SOURCE_BANK)
+        register("com.oplus.mms", "系统信息", SOURCE_BANK)
+        register("com.oneplus.mms", "一加信息", SOURCE_BANK)
+        register("com.vivo.message", "vivo 信息", SOURCE_BANK)
 
         // 香港银行与电子钱包
         register("com.bochk.app.aos", "中银香港 (BOCHK)", SOURCE_BANK)
@@ -103,6 +125,10 @@ object SourceRegistry {
         register("com.shbosc.mobilebank", "上海银行", SOURCE_BANK)
         register("com.csii.zjrcu", "农商银行", SOURCE_BANK)
         register("com.creditcard.chinamworld", "银行信用卡", SOURCE_BANK)
+        register("com.cmbchina.ccd.pluto.cmbActivity", "掌上生活", SOURCE_BANK)
+        register("com.bankcomm.maidanba", "买单吧", SOURCE_BANK)
+        register("com.citiccard.mobilebank", "动卡空间", SOURCE_BANK)
+        register("com.ccb.longjiLife", "建行生活", SOURCE_BANK)
         register("com.unionpay.tsmservice", "银联", SOURCE_BANK)
     }
 

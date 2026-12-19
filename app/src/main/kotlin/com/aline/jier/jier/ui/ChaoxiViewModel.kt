@@ -330,6 +330,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
     fun onAppResumed(activity: FragmentActivity?) {
         AppVisibility.setForeground(getApplication(), true)
         lockGraceJob?.cancel()
+        autoCapture.ensureListenerActiveAndSweep()
         refreshSystemStatus()
         activity?.let { applyScreenshotPrivacy(it) }
         if (_uiState.value.authState == VaultAuthState.Unlocked) {
@@ -849,6 +850,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
                 val initial = _uiState.value.book
                 if (!initial.settings.autoCaptureEnabled) return@launch
 
+                autoCapture.ensureListenerActiveAndSweep()
                 AiBrainStore.syncContextFromBook(app, initial)
 
                 // 1. 先运行本地 AI 大脑消化队列中尚未消化的通知（全部通知必须经由大脑；用户手动点击时不受后台温控延后限制）
@@ -900,13 +902,33 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val book = _uiState.value.book
             val rescued = AiNotificationBrain.rescueRawNotification(raw, aiEngine, book.settings)
-            if (rescued == null || rescued.first == null) {
-                showBanner("本地Gemma模型未就绪或未能识别出有效金额，可手动补记", isError = true)
+            if (rescued == null) {
+                showBanner("本地Gemma模型未就绪或判定非真实交易，可手动补记", isError = true)
                 return@launch
             }
-            val (amt, merchant, catId) = rescued
-            backfillRawNotification(raw, amt!!, EntryType.expense, catId)
-            showBanner("AI 大脑已抢救识别：$merchant · ¥${"%.2f".format(amt)}")
+            val src = com.aline.jier.jier.SourceRegistry.lookup(raw.packageName)?.source ?: "otherPay"
+            val entry = LedgerEntry(
+                title = rescued.title,
+                merchant = rescued.merchant,
+                counterpartyName = if (rescued.entryType == EntryType.transfer) rescued.merchant else "",
+                note = buildString {
+                    if (rescued.isRefund) append("退款 · ")
+                    append(raw.body.take(120))
+                },
+                amount = rescued.amount,
+                currency = rescued.currency,
+                type = rescued.entryType,
+                categoryId = rescued.categoryId,
+                channel = ClassificationEngine.mapChannel(src),
+                occurredAt = Instant.ofEpochMilli(raw.postedAtMillis.takeIf { it > 0 } ?: System.currentTimeMillis()).toString(),
+                tags = listOf(raw.sourceLabel, com.aline.jier.jier.model.AI_TAG),
+                autoCaptured = true,
+                sourceLabel = raw.sourceLabel,
+            )
+            upsertEntry(entry)
+            autoCapture.markRawStatus(raw.id, "parsed", "AI 大脑已识别入账")
+            refreshSystemStatus()
+            showBanner("AI 大脑已识别：${rescued.title} · ${Currencies.of(rescued.currency).format(rescued.amount)}")
         }
     }
 

@@ -782,6 +782,12 @@ class AutoCaptureBridge(private val context: Context) {
         return flat.split(':').any { it.contains(context.packageName) }
     }
 
+    fun ensureListenerActiveAndSweep() {
+        if (isNotificationAccessEnabled()) {
+            com.aline.jier.jier.LedgerNotificationListenerService.ensureBoundAndSweep(context)
+        }
+    }
+
     fun openNotificationAccessSettings() {
         context.startActivity(
             Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

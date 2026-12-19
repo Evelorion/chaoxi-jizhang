@@ -6,6 +6,7 @@ import androidx.security.crypto.MasterKey
 import com.aline.jier.jier.AutoCaptureStore
 import com.aline.jier.jier.CaptureLinking
 import com.aline.jier.jier.LedgerCapture
+import com.aline.jier.jier.MoneyParser
 import com.aline.jier.jier.NotificationParser
 import com.aline.jier.jier.NotificationPromoFilter
 import com.aline.jier.jier.RawNotification
@@ -302,6 +303,16 @@ object AiBrainStore {
  */
 object AiNotificationBrain {
 
+    data class RescuedRawTransaction(
+        val amount: Double,
+        val currency: String,
+        val entryType: EntryType,
+        val isRefund: Boolean,
+        val merchant: String,
+        val title: String,
+        val categoryId: String,
+    )
+
     fun canonicalizeMerchant(rawMerchant: String, rawBody: String = ""): String =
         MerchantCanonicalizer.canonicalize(rawMerchant, rawBody)
 
@@ -554,9 +565,9 @@ object AiNotificationBrain {
         val rescuedIds = mutableSetOf<String>()
         // Also let local Gemma 4 Brain autonomously examine ambiguous "needs_amount" notifications (skipped under thermal/low-battery throttle)
         if (llmAvailable && plan.allowAmbiguousLlmRescue) {
-            val ambiguousRaws = com.aline.jier.jier.RawNotificationStore.peek(context, 10)
+            val ambiguousRaws = com.aline.jier.jier.RawNotificationStore.peek(context, 15)
                 .filter { it.status == "needs_amount" && it.id !in stagedById }
-                .take(3)
+                .take(4)
             for (raw in ambiguousRaws) {
                 val rescued = rescueOrRejectAmbiguousRaw(raw, aiEngine, model)
                 if (rescued == null) {
@@ -564,47 +575,57 @@ object AiNotificationBrain {
                         context,
                         raw.id,
                         "unparsed",
-                        "无法核实人民币支出，请查看原文并手动补记",
+                        "Gemma 大脑判定非真实交易或未能锁定结算金额，需要时可手动补记",
                     )
                 } else {
-                    val (amt, merch, catId) = rescued
                     rescuedIds += raw.id
+                    val src = com.aline.jier.jier.SourceRegistry.lookup(raw.packageName)?.source ?: "otherPay"
+                    val capChannel = ClassificationEngine.mapChannel(src).name
+                    val scenario = when {
+                        rescued.isRefund -> "refund"
+                        rescued.entryType == EntryType.transfer -> "transferPayment"
+                        rescued.entryType == EntryType.income -> "merchantReceipt"
+                        else -> "merchantPayment"
+                    }
                     val cap = LedgerCapture(
                         id = raw.id,
-                        title = merch,
-                        merchant = merch,
-                        counterpartyName = "",
+                        title = rescued.title,
+                        merchant = rescued.merchant,
+                        counterpartyName = if (rescued.entryType == EntryType.transfer) rescued.merchant else "",
                         itemName = "",
                         rawBody = "${raw.title} ${raw.body}".trim().take(360),
-                        scenario = "merchantPayment",
-                        detailSummary = "${raw.sourceLabel} · ${raw.title}".take(120),
-                        amount = amt,
-                        currency = "CNY",
-                        entryType = "expense",
-                        channel = "other",
-                        source = com.aline.jier.jier.SourceRegistry.lookup(raw.packageName)?.source ?: "otherPay",
+                        scenario = scenario,
+                        detailSummary = buildString {
+                            if (rescued.isRefund) append("退款成功 · ")
+                            append("${raw.sourceLabel} · ${raw.title}")
+                        }.take(120),
+                        amount = rescued.amount,
+                        currency = rescued.currency,
+                        entryType = rescued.entryType.name,
+                        channel = capChannel,
+                        source = src,
                         capturedAt = Instant.ofEpochMilli(raw.postedAtMillis.takeIf { it > 0 } ?: System.currentTimeMillis()).toString(),
                         postedAtMillis = raw.postedAtMillis,
-                        confidence = 0.78,
-                        defaultCategoryId = catId,
+                        confidence = 0.84,
+                        defaultCategoryId = rescued.categoryId,
                         profileId = raw.profileId,
                         mergeKey = "",
                         relatedSources = emptyList(),
                     )
                     decisions += BrainDecision(
                         capture = cap,
-                        resolvedTitle = "$merch ${AppCategories.byId(catId).name}".trim(),
-                        normalizedMerchant = merch,
-                        counterpartyName = "",
-                        categoryId = catId,
-                        categoryConfidence = 0.78,
+                        resolvedTitle = rescued.title,
+                        normalizedMerchant = rescued.merchant,
+                        counterpartyName = if (rescued.entryType == EntryType.transfer) rescued.merchant else "",
+                        categoryId = rescued.categoryId,
+                        categoryConfidence = 0.84,
                         tags = listOf(raw.sourceLabel, com.aline.jier.jier.model.AI_TAG),
-                        note = "Gemma大脑从模糊通知中提取入账",
+                        note = if (rescued.isRefund) "退款 · Gemma大脑从模糊通知自动辨识冲抵" else "Gemma大脑从非标通知自动提取入账",
                         usedLlm = true,
                         fixedRule = false,
                         usedCorrectionMemory = false,
-                        reasoning = "Gemma大脑从非标准通知自动辨识金额并入账",
-                        latencyMs = 120L,
+                        reasoning = "Gemma大脑全场景辨识(${rescued.entryType.name}/${rescued.currency})并锁定结算金额入账",
+                        latencyMs = 95L,
                     )
                 }
             }
@@ -625,27 +646,68 @@ object AiNotificationBrain {
         raw: RawNotification,
         aiEngine: LocalAiEngine,
         model: LocalAiModel,
-    ): Triple<Double, String, String>? {
-        val catNames = AppCategories.expenseCategories.joinToString("|") { it.name }
+    ): RescuedRawTransaction? {
+        val expCatNames = AppCategories.expenseCategories.joinToString("|") { it.name }
+        val incCatNames = AppCategories.incomeCategories.joinToString("|") { it.name }
+        val fullText = "${raw.title} ${raw.body}".trim()
         val reply = aiEngine.generateOnce(
             model = model,
-            systemPrompt = "你是潮汐大脑通知审核器。只识别已完成的人民币支出，a只填实付金额，不能填余额、原价、积分或尾号。退款、收入、转账和不确定的通知均拒绝。先判断通知是否为已实际发生的付款，广告/任务/额度提醒填 \"tx\":false。只输出一行JSON：{\"tx\":true|false,\"a\":0.0,\"m\":\"商户\",\"c\":\"分类\"}。分类：$catNames",
-            userPrompt = "${raw.sourceLabel} | ${raw.title} | ${raw.body.take(180)}",
-            maxTokens = 72,
-            temperature = 0.1,
+            systemPrompt = "你是知账本地AI大脑。阅读通知原文，判断是否为已实际完成的真实资金变动（支出expense、收入income、退款refund、转账transfer）。广告促销、优惠券、授信额度、未支付、扣款失败、验证码、普通聊天一律填\"tx\":false。a只填本次实际结算金额（若有原价/立减/余额/卡尾号，严禁填原价、优惠额、余额或4位卡尾号）。只输出一行JSON：{\"tx\":true|false,\"k\":\"expense|income|refund|transfer\",\"a\":0.0,\"cur\":\"CNY\",\"m\":\"品牌或对方\",\"t\":\"简短标题\",\"c\":\"分类\"}。支出分类：$expCatNames；收入分类：$incCatNames",
+            userPrompt = "${raw.sourceLabel} | ${raw.title} | ${raw.body.take(220)}",
+            maxTokens = 88,
+            temperature = 0.0,
             noThink = true,
             stopOnCompleteJson = true,
         ) ?: return null
+        return parseRescuedRawJson(reply, raw, fullText)
+    }
+
+    internal fun parseRescuedRawJson(
+        reply: String,
+        raw: RawNotification,
+        fullText: String = "${raw.title} ${raw.body}".trim(),
+    ): RescuedRawTransaction? {
         val s = reply.indexOf('{')
         val e = reply.lastIndexOf('}')
         if (s < 0 || e <= s) return null
         return runCatching {
             val obj = JSONObject(reply.substring(s, e + 1))
             if (!obj.optBoolean("tx", false)) return null
-            val amt = obj.optDouble("a", 0.0).takeIf { confirmedExpense(it, raw.title + " " + raw.body) } ?: return null
-            val merchant = canonicalizeMerchant(obj.optString("m"), raw.body).ifBlank { raw.sourceLabel }
-            val catId = AppCategories.byNameOrId(obj.optString("c"))?.id ?: "daily"
-            Triple(amt, merchant, catId)
+            val amt = obj.optDouble("a", 0.0).takeIf { validateBrainRescuedAmount(it, fullText) } ?: return null
+            val kind = obj.optString("k", "expense").trim().lowercase()
+            val isRefund = kind == "refund" || fullText.contains("退款")
+            val entryType = when {
+                isRefund -> EntryType.income
+                kind == "income" -> EntryType.income
+                kind == "transfer" -> EntryType.transfer
+                else -> EntryType.expense
+            }
+            // Ground currency against the notification text so the model never invents foreign currency codes
+            val groundedCurrency = MoneyParser.currencyFromWholeText(fullText) ?: MoneyParser.DEFAULT_CURRENCY
+            val merchant = canonicalizeMerchant(obj.optString("m"), fullText)
+                .takeIf { it.isNotBlank() && it != "未识别商户" }
+                ?: raw.sourceLabel
+            val fallbackType = if (entryType == EntryType.income && !isRefund) EntryType.income else EntryType.expense
+            val catId = when (entryType) {
+                EntryType.transfer -> "transfer"
+                else -> AppCategories.byNameOrId(obj.optString("c"), fallbackType = fallbackType)?.id
+                    ?: if (entryType == EntryType.income && !isRefund) "salary" else "daily"
+            }
+            val rawTitle = cleanAiField(obj.optString("t"), maxLen = 24)
+            val resolvedTitle = when {
+                isRefund -> rawTitle?.let { if (it.contains("退款")) it else "$it 退款" } ?: "$merchant 退款"
+                !rawTitle.isNullOrBlank() -> rawTitle
+                else -> "$merchant ${AppCategories.byId(catId).name}".trim()
+            }
+            RescuedRawTransaction(
+                amount = amt,
+                currency = groundedCurrency,
+                entryType = entryType,
+                isRefund = isRefund,
+                merchant = merchant,
+                title = resolvedTitle,
+                categoryId = catId,
+            )
         }.getOrNull()
     }
 
@@ -957,7 +1019,7 @@ object AiNotificationBrain {
             systemPrompt = sys,
             userPrompt = rows,
             maxTokens = 320,
-            temperature = 0.1,
+            temperature = 0.0,
             noThink = true,
             stopOnCompleteJson = true,
         ) ?: return null
@@ -1157,33 +1219,14 @@ object AiNotificationBrain {
         )
     }
 
-    /** 为「通知原文收件箱」里未识别金额的模糊通知提供 AI 大脑二次抢救 */
+    /** 为「通知原文收件箱」里未识别金额的模糊通知提供 AI 大脑二次抢救（支持支出/收入/退款/转账与多币种） */
     suspend fun rescueRawNotification(
         raw: RawNotification,
         aiEngine: LocalAiEngine,
         settings: VaultSettings,
-    ): Triple<Double?, String, String>? = withContext(Dispatchers.IO) {
+    ): RescuedRawTransaction? = withContext(Dispatchers.IO) {
         val model = aiEngine.captureModelFor(settings)
         if (!LlamaJniBridge.nativeLibAvailable || !aiEngine.isInstalled(model)) return@withContext null
-        val catNames = AppCategories.expenseCategories.joinToString("|") { it.name }
-        val reply = aiEngine.generateOnce(
-            model = model,
-            systemPrompt = "从支付通知原文中提取金额、商户和分类，只输出一行JSON：{\"a\":0.0,\"m\":\"商户\",\"c\":\"分类\"}。分类可选：$catNames",
-            userPrompt = "${raw.sourceLabel} ${raw.title} ${raw.body}",
-            maxTokens = 64,
-            temperature = 0.1,
-            noThink = true,
-            stopOnCompleteJson = true,
-        ) ?: return@withContext null
-        val s = reply.indexOf('{')
-        val e = reply.lastIndexOf('}')
-        if (s < 0 || e <= s) return@withContext null
-        runCatching {
-            val obj = JSONObject(reply.substring(s, e + 1))
-            val amt = obj.optDouble("a", 0.0).takeIf { confirmedExpense(it, raw.title + " " + raw.body) }
-            val merchant = canonicalizeMerchant(obj.optString("m"), raw.body).ifBlank { raw.sourceLabel }
-            val catId = AppCategories.byNameOrId(obj.optString("c"))?.id ?: "daily"
-            Triple(amt, merchant, catId)
-        }.getOrNull()
+        rescueOrRejectAmbiguousRaw(raw, aiEngine, model)
     }
 }

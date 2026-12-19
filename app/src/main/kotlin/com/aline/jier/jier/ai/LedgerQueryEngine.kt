@@ -299,7 +299,7 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
                 systemPrompt = planSys,
                 userPrompt = planPrompt,
                 maxTokens = 96,
-                temperature = 0.1,
+                temperature = 0.0,
                 noThink = true,
                 stopOnCompleteJson = true,
             )
@@ -1321,7 +1321,7 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
             "{\"continue_context\":false,\"intent\":\"sum\",\"merchant\":null,\"category\":null,\"channel\":null,\"start_date\":null,\"end_date\":null,\"limit\":null}" +
             "\nintent 只能取：sum|count|average|compare|top_merchant|top_category|latest|monthly_summary|find|fuzzy" +
             "\n今天是 $today。日期写成 yyyy-MM-dd。"
-        val raw = aiEngine.generateOnce(model, sys, question, maxTokens = 90, temperature = 0.1, stopOnCompleteJson = true) ?: return null
+        val raw = aiEngine.generateOnce(model, sys, question, maxTokens = 90, temperature = 0.0, stopOnCompleteJson = true) ?: return null
         val start = raw.indexOf('{')
         val end = raw.lastIndexOf('}')
         if (start < 0 || end <= start) return null

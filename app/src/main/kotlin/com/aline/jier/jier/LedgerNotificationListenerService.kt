@@ -2,9 +2,15 @@ package com.aline.jier.jier
 
 import android.app.Notification
 import android.content.ComponentName
+import android.content.Context
+import android.os.Build
+import android.os.Bundle
+import android.os.Parcelable
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
+import android.widget.RemoteViews
+import java.lang.ref.WeakReference
 
 /**
  * 通知监听。
@@ -19,21 +25,43 @@ import android.util.Log
  * 3. 同一条通知被系统重复投递时按指纹去重，避免同一笔记两次。
  */
 class LedgerNotificationListenerService : NotificationListenerService() {
-    private companion object {
-        const val TAG = "JierAutoCapture"
+    companion object {
+        private const val TAG = "JierAutoCapture"
 
-        /** 重连时只补捞最近半小时内的通知，太久远的宁可不猜。 */
-        const val CATCH_UP_WINDOW_MS = 30 * 60 * 1000L
+        /** 重连与主动扫描时补捞最近 6 小时内仍挂在状态栏的通知（由 NotificationDedupe 幂等去重，不会重复记账）。 */
+        private const val CATCH_UP_WINDOW_MS = 6 * 60 * 60 * 1000L
+
+        @Volatile
+        private var activeRef: WeakReference<LedgerNotificationListenerService>? = null
+
+        /**
+         * 国产 ROM（HyperOS/MIUI、ColorOS、OriginOS、HarmonyOS 等）切后台久了可能冻结或解绑通知监听服务。
+         * 每次回到前台、轮询或手动点“同步”时主动触发：若已连接则立即扫一遍状态栏补漏，若断连则请求系统重绑。
+         */
+        fun ensureBoundAndSweep(context: Context) {
+            val inst = activeRef?.get()
+            if (inst != null) {
+                runCatching { inst.catchUpMissedNotifications() }
+            } else {
+                runCatching {
+                    requestRebind(ComponentName(context, LedgerNotificationListenerService::class.java))
+                }
+            }
+        }
     }
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        activeRef = WeakReference(this)
         Log.d(TAG, "listener connected")
         runCatching { catchUpMissedNotifications() }
             .onFailure { Log.w(TAG, "catchUp failed", it) }
     }
 
     override fun onListenerDisconnected() {
+        if (activeRef?.get() === this) {
+            activeRef = null
+        }
         super.onListenerDisconnected()
         Log.w(TAG, "listener disconnected, requesting rebind")
         // 有些系统会把监听服务停掉，但不会自动重连；这里主动要一次。
@@ -117,19 +145,20 @@ class LedgerNotificationListenerService : NotificationListenerService() {
         )
 
         if (capture == null) {
-            val paymentish = NotificationSourcePolicy.looksLikePayment(texts.merged)
+            val sendToBrain = NotificationSourcePolicy.looksLikePayment(texts.merged) ||
+                NotificationSourcePolicy.looksLikeCandidateForAiBrain(texts.merged)
             RawNotificationStore.markStatus(
                 applicationContext,
                 rawId,
-                if (paymentish) "needs_amount" else "unparsed",
-                if (paymentish) {
-                    "格式较模糊，交由本地 AI 大脑后台深度辨识"
+                if (sendToBrain) "needs_amount" else "unparsed",
+                if (sendToBrain) {
+                    "格式非标或含多数字，已转交本地 Gemma 大脑深度辨识"
                 } else {
                     "非真实交易或营销通知，已忽略"
                 },
             )
-            if (paymentish) {
-                Log.d(TAG, "needs amount -> waking AI Brain rescue package=${sbn.packageName} profile=$profileId")
+            if (sendToBrain) {
+                Log.d(TAG, "ambiguous financial notification -> waking Gemma Brain package=${sbn.packageName} profile=$profileId")
                 val ctx = com.aline.jier.jier.ai.AiBrainStore.loadContext(applicationContext)
                 if (ctx.autoCaptureEnabled) {
                     CaptureDrainService.start(applicationContext, 1)
@@ -228,6 +257,7 @@ class LedgerNotificationListenerService : NotificationListenerService() {
             ?.map { it?.toString().orEmpty().trim() }
             ?.filter { it.isNotBlank() }
             .orEmpty()
+        val messagingLines = extractMessagingStyleLines(extras)
 
         val body = buildString {
             append(extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty())
@@ -242,10 +272,25 @@ class LedgerNotificationListenerService : NotificationListenerService() {
                     append(line)
                 }
             }
+            messagingLines.forEach { line ->
+                if (!contains(line)) {
+                    append(' ')
+                    append(line)
+                }
+            }
             listOf(subText, summaryText, infoText, tickerText).forEach { extra ->
                 if (extra.isNotBlank() && !contains(extra)) {
                     append(' ')
                     append(extra)
+                }
+            }
+            // Fallback for custom RemoteViews cards (some bank/wallet/OEM SMS cards omit EXTRA_TEXT)
+            if (isBlank() || (length < 12 && MoneyParser.extract(this.toString()) == null)) {
+                extractRemoteViewsStrings(notification).forEach { rvText ->
+                    if (rvText.isNotBlank() && !contains(rvText)) {
+                        append(' ')
+                        append(rvText)
+                    }
                 }
             }
         }.trim()
@@ -258,6 +303,55 @@ class LedgerNotificationListenerService : NotificationListenerService() {
             summaryText = summaryText.replace('\n', ' ').trim(),
             body = body,
         )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractMessagingStyleLines(extras: Bundle?): List<String> {
+        if (extras == null) return emptyList()
+        val result = mutableListOf<String>()
+        for (key in listOf(Notification.EXTRA_MESSAGES, Notification.EXTRA_HISTORIC_MESSAGES)) {
+            val rawArr: Array<Parcelable>? = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    extras.getParcelableArray(key, Parcelable::class.java)
+                } else {
+                    extras.getParcelableArray(key)
+                }
+            }.getOrNull()
+            rawArr?.forEach { item ->
+                val b = item as? Bundle ?: return@forEach
+                val sender = b.getCharSequence("sender")?.toString()?.trim().orEmpty()
+                val text = b.getCharSequence("text")?.toString()?.trim().orEmpty()
+                if (text.isNotBlank()) {
+                    result += if (sender.isNotBlank() && !text.contains(sender)) "$sender: $text" else text
+                }
+            }
+        }
+        return result
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractRemoteViewsStrings(notification: Notification): List<String> {
+        val views = listOfNotNull(notification.bigContentView, notification.contentView)
+        if (views.isEmpty()) return emptyList()
+        val extracted = mutableListOf<String>()
+        for (rv in views) {
+            runCatching {
+                val actionsField = RemoteViews::class.java.getDeclaredField("mActions").apply { isAccessible = true }
+                val actions = actionsField.get(rv) as? Iterable<*> ?: return@runCatching
+                for (action in actions) {
+                    if (action == null) continue
+                    for (field in action.javaClass.declaredFields) {
+                        field.isAccessible = true
+                        val v = runCatching { field.get(action) }.getOrNull()
+                        if (v is CharSequence) {
+                            val s = v.toString().replace('\n', ' ').trim()
+                            if (s.length in 2..200) extracted += s
+                        }
+                    }
+                }
+            }
+        }
+        return extracted.distinct()
     }
 
     private fun resolveProfileId(sbn: StatusBarNotification): Int {

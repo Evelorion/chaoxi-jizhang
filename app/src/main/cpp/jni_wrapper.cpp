@@ -8,7 +8,12 @@
 #include <ctime>
 #include <cstring>
 #include <chrono>
+#include <algorithm>
+#include <fstream>
 #include <dlfcn.h>
+#include <unistd.h>
+#include <sched.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <android/log.h>
 #include "llama.cpp/include/llama.h"
@@ -24,10 +29,153 @@ static llama_model* g_model = nullptr;
 static llama_context* g_ctx = nullptr;
 static const llama_vocab* g_vocab = nullptr;
 static llama_sampler* g_sampler = nullptr;
+static ggml_threadpool_t g_threadpool = nullptr;
+static ggml_threadpool_t g_threadpool_batch = nullptr;
 static std::atomic<bool> g_stop_flag{false};
 static int g_n_past = 0;  // Track the number of tokens already in KV cache
 static std::vector<llama_token> g_cached_tokens;
+static std::vector<int> g_ranked_perf_cpus;
+static int g_detected_big_core_count = 0;
 static std::mutex g_jni_mutex;
+
+using ggml_threadpool_new_fn_t = ggml_threadpool_t (*)(struct ggml_threadpool_params * params);
+using ggml_threadpool_free_fn_t = void (*)(ggml_threadpool_t threadpool);
+static ggml_threadpool_new_fn_t g_threadpool_new_fn = nullptr;
+static ggml_threadpool_free_fn_t g_threadpool_free_fn = nullptr;
+
+struct CpuCoreMetric {
+    int id;
+    long long max_freq_khz;
+    long long capacity;
+    bool is_little_part;
+};
+
+static long long readSysfsLong(const char* path) {
+    FILE* f = fopen(path, "r");
+    if (!f) return -1;
+    char buf[64] = {0};
+    long long val = -1;
+    if (fgets(buf, sizeof(buf), f)) {
+        val = atoll(buf);
+    }
+    fclose(f);
+    return val;
+}
+
+static void detectRankedBigLittleCores() {
+    if (!g_ranked_perf_cpus.empty()) return;
+    int n_cpus = static_cast<int>(sysconf(_SC_NPROCESSORS_CONF));
+    if (n_cpus <= 0) n_cpus = static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN));
+    if (n_cpus <= 0 || n_cpus > GGML_MAX_N_THREADS) n_cpus = 8;
+
+    std::vector<bool> little_by_part(static_cast<size_t>(n_cpus), false);
+    FILE* cpuinfo = fopen("/proc/cpuinfo", "r");
+    if (cpuinfo) {
+        char line[256];
+        int cur_proc = -1;
+        while (fgets(line, sizeof(line), cpuinfo)) {
+            if (strncmp(line, "processor", 9) == 0) {
+                const char* colon = strchr(line, ':');
+                if (colon) cur_proc = atoi(colon + 1);
+            } else if (strncmp(line, "CPU part", 8) == 0 && cur_proc >= 0 && cur_proc < n_cpus) {
+                const char* colon = strchr(line, ':');
+                if (colon) {
+                    long part = strtol(colon + 1, nullptr, 0);
+                    // ARM Cortex-A53(0xd03), A55(0xd05), A510(0xd46), A520(0xd80)
+                    if (part == 0xd03 || part == 0xd05 || part == 0xd46 || part == 0xd80) {
+                        little_by_part[static_cast<size_t>(cur_proc)] = true;
+                    }
+                }
+            }
+        }
+        fclose(cpuinfo);
+    }
+
+    std::vector<CpuCoreMetric> cores;
+    cores.reserve(static_cast<size_t>(n_cpus));
+    long long min_freq = -1;
+    long long max_freq = -1;
+    long long min_cap = -1;
+    long long max_cap = -1;
+
+    for (int i = 0; i < n_cpus; i++) {
+        char path[128];
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+        long long freq = readSysfsLong(path);
+        if (freq <= 0) {
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", i);
+            freq = readSysfsLong(path);
+        }
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", i);
+        long long cap = readSysfsLong(path);
+
+        if (freq > 0) {
+            if (min_freq < 0 || freq < min_freq) min_freq = freq;
+            if (freq > max_freq) max_freq = freq;
+        }
+        if (cap > 0) {
+            if (min_cap < 0 || cap < min_cap) min_cap = cap;
+            if (cap > max_cap) max_cap = cap;
+        }
+        cores.push_back({i, freq, cap, little_by_part[static_cast<size_t>(i)]});
+    }
+
+    // Sort cores descending: non-little first -> higher max_freq -> higher cpu_capacity -> higher core index (ARM big cores usually cpu4..cpu7)
+    std::sort(cores.begin(), cores.end(), [](const CpuCoreMetric& a, const CpuCoreMetric& b) {
+        if (a.is_little_part != b.is_little_part) return !a.is_little_part;
+        if (a.max_freq_khz != b.max_freq_khz) return a.max_freq_khz > b.max_freq_khz;
+        if (a.capacity != b.capacity) return a.capacity > b.capacity;
+        return a.id > b.id;
+    });
+
+    int big_count = 0;
+    const bool has_heterogeneous_freq = (min_freq > 0 && max_freq > (min_freq * 115LL) / 100LL && min_freq < 2700000LL);
+    const bool has_heterogeneous_cap = (min_cap > 0 && max_cap > (min_cap * 125LL) / 100LL && min_cap < 600LL);
+    for (const auto& c : cores) {
+        g_ranked_perf_cpus.push_back(c.id);
+        bool is_big = !c.is_little_part;
+        if (has_heterogeneous_freq && c.max_freq_khz <= (min_freq * 112LL) / 100LL) {
+            is_big = false;
+        } else if (!has_heterogeneous_freq && has_heterogeneous_cap && c.capacity <= (min_cap * 120LL) / 100LL) {
+            is_big = false;
+        }
+        if (is_big) big_count++;
+    }
+    if (big_count < 2) {
+        // Fallback when sysfs/cpuinfo are restricted: upper half of cores on ARM big.LITTLE are performance cores
+        big_count = std::max(2, std::min(6, n_cpus >= 8 ? (n_cpus - 4) : (n_cpus - 1)));
+    }
+    g_detected_big_core_count = big_count;
+    LOGI("Detected %d total CPUs, %d Big/Prime cores; top order: [%d, %d, %d, %d]",
+         n_cpus, g_detected_big_core_count,
+         g_ranked_perf_cpus.size() > 0 ? g_ranked_perf_cpus[0] : -1,
+         g_ranked_perf_cpus.size() > 1 ? g_ranked_perf_cpus[1] : -1,
+         g_ranked_perf_cpus.size() > 2 ? g_ranked_perf_cpus[2] : -1,
+         g_ranked_perf_cpus.size() > 3 ? g_ranked_perf_cpus[3] : -1);
+}
+
+static long long detectTotalDeviceRamBytes() {
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page_size > 0) {
+        return static_cast<long long>(pages) * static_cast<long long>(page_size);
+    }
+    return 8LL * 1024LL * 1024LL * 1024LL;
+}
+
+static void destroyPersistentThreadpools() {
+    if (g_ctx != nullptr) {
+        llama_detach_threadpool(g_ctx);
+    }
+    if (g_threadpool_batch != nullptr && g_threadpool_batch != g_threadpool && g_threadpool_free_fn != nullptr) {
+        g_threadpool_free_fn(g_threadpool_batch);
+    }
+    if (g_threadpool != nullptr && g_threadpool_free_fn != nullptr) {
+        g_threadpool_free_fn(g_threadpool);
+    }
+    g_threadpool = nullptr;
+    g_threadpool_batch = nullptr;
+}
 
 // Helper function to validate UTF-8 strings
 static bool isValidUTF8(const char* str, size_t len) {
@@ -374,8 +522,17 @@ static void ensureGgmlBackendsLoaded() {
     if (cpu_dev) {
         const char* desc = ggml_backend_dev_description(cpu_dev);
         g_active_backend_desc = desc ? desc : "";
-        LOGI("Active CPU backend: %s", g_active_backend_desc.c_str());
+        ggml_backend_reg_t cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
+        if (cpu_reg) {
+            g_threadpool_new_fn = reinterpret_cast<ggml_threadpool_new_fn_t>(
+                ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_new"));
+            g_threadpool_free_fn = reinterpret_cast<ggml_threadpool_free_fn_t>(
+                ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_free"));
+        }
+        LOGI("Active CPU backend: %s (threadpool_api=%d)",
+             g_active_backend_desc.c_str(), g_threadpool_new_fn != nullptr ? 1 : 0);
     }
+    detectRankedBigLittleCores();
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -401,6 +558,7 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeLoadModel(
     
     std::lock_guard<std::mutex> lock(g_jni_mutex);
     ensureGgmlBackendsLoaded();
+    destroyPersistentThreadpools();
     if (g_sampler) { llama_sampler_free(g_sampler); g_sampler = nullptr; }
     if (g_ctx) { llama_free(g_ctx); g_ctx = nullptr; }
     if (g_model) { llama_model_free(g_model); g_model = nullptr; }
@@ -410,18 +568,32 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeLoadModel(
     const char* model_path = env->GetStringUTFChars(path, nullptr);
     struct stat st{};
     long long file_bytes = (stat(model_path, &st) == 0) ? static_cast<long long>(st.st_size) : 0LL;
-    const bool is_large_model = file_bytes >= 1800000000LL;
+    const long long total_ram = detectTotalDeviceRamBytes();
+    // Enable CPU_REPACK / KleidiAI extra buffer types (ARM64 i8mm/dotprod interleaved GEMM/GEMV)
+    // whenever device RAM comfortably holds repacked matmul weights (~1.1GB for E2B, ~2.2GB for E4B;
+    // Gemma 4's ~1.7GB PLE lookup tables remain zero-copy mmap-ed on disk).
+    const long long min_ram_for_repack = (file_bytes >= 4000000000LL)
+        ? (7200LL * 1024LL * 1024LL)
+        : (5000LL * 1024LL * 1024LL);
+    const bool enable_repack_bufts = total_ram >= min_ram_for_repack;
 
-    LOGI("Loading model: %s (size=%lld, decodeThreads=%lld, batchThreads=%lld, extraBufts=%d)",
-         model_path, file_bytes, static_cast<long long>(n_threads), static_cast<long long>(n_threads_batch),
-         is_large_model ? 0 : 1);
+    const int32_t effective_decode_threads = (g_detected_big_core_count >= 2)
+        ? std::max(static_cast<int32_t>(n_threads), std::min(6, g_detected_big_core_count))
+        : static_cast<int32_t>(n_threads);
+    const int32_t effective_batch_threads = std::max(
+        effective_decode_threads,
+        static_cast<int32_t>(n_threads_batch > 0 ? n_threads_batch : effective_decode_threads)
+    );
 
-    // Model parameters: keep mmap enabled; disable CPU_REPACK extra heap copy on >=1.8GB (4B)
-    // models so Android avoids duplicating 2.4GB+ into anonymous heap & triggering zRAM swapping.
+    LOGI("Loading model: %s (size=%lld, ram=%lldMB, decodeThreads=%d, batchThreads=%d, extraBufts=%d)",
+         model_path, file_bytes, total_ram / (1024LL * 1024LL),
+         effective_decode_threads, effective_batch_threads,
+         enable_repack_bufts ? 1 : 0);
+
     llama_model_params model_params = llama_model_default_params();
     model_params.n_gpu_layers = n_gpu_layers;
     model_params.use_mmap = true;
-    model_params.use_extra_bufts = !is_large_model;
+    model_params.use_extra_bufts = enable_repack_bufts;
     
     // Load model
     g_model = llama_model_load_from_file(model_path, model_params);
@@ -435,12 +607,11 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeLoadModel(
     }
 
     // Context parameters tuned for ARM64 big.LITTLE:
-    // - n_threads targets high-clock Prime/Performance cores for memory-bound decode
-    // - n_threads_batch uses additional cores for compute-bound prompt prefill
+    // - persistent threadpool keeps worker threads warm on Big + Prime cores (zero per-token pthread_create/join!)
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = static_cast<uint32_t>(ctx_size);
-    ctx_params.n_threads = static_cast<int32_t>(n_threads);
-    ctx_params.n_threads_batch = static_cast<int32_t>(n_threads_batch > 0 ? n_threads_batch : n_threads);
+    ctx_params.n_threads = effective_decode_threads;
+    ctx_params.n_threads_batch = effective_batch_threads;
     ctx_params.n_batch = 512;
     ctx_params.n_ubatch = 512;
     ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
@@ -454,6 +625,49 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeLoadModel(
         jclass exception = env->FindClass("java/lang/RuntimeException");
         env->ThrowNew(exception, "Failed to create context");
         return;
+    }
+
+    // Attach persistent Big/Prime-pinned ggml threadpools so ggml never falls back to disposable_threadpool per token!
+    if (g_threadpool_new_fn != nullptr) {
+        struct ggml_threadpool_params tp_decode = ggml_threadpool_params_default(effective_decode_threads);
+        tp_decode.prio = GGML_SCHED_PRIO_HIGH;
+        tp_decode.poll = 50;
+        if (static_cast<int>(g_ranked_perf_cpus.size()) >= effective_decode_threads) {
+            memset(tp_decode.cpumask, 0, sizeof(tp_decode.cpumask));
+            for (int i = 0; i < effective_decode_threads; i++) {
+                int core_id = g_ranked_perf_cpus[static_cast<size_t>(i)];
+                if (core_id >= 0 && core_id < GGML_MAX_N_THREADS) {
+                    tp_decode.cpumask[core_id] = true;
+                }
+            }
+            tp_decode.strict_cpu = true;
+        }
+        g_threadpool = g_threadpool_new_fn(&tp_decode);
+
+        if (effective_batch_threads != effective_decode_threads) {
+            struct ggml_threadpool_params tp_batch = ggml_threadpool_params_default(effective_batch_threads);
+            tp_batch.prio = GGML_SCHED_PRIO_HIGH;
+            tp_batch.poll = 50;
+            if (static_cast<int>(g_ranked_perf_cpus.size()) >= effective_batch_threads) {
+                memset(tp_batch.cpumask, 0, sizeof(tp_batch.cpumask));
+                for (int i = 0; i < effective_batch_threads; i++) {
+                    int core_id = g_ranked_perf_cpus[static_cast<size_t>(i)];
+                    if (core_id >= 0 && core_id < GGML_MAX_N_THREADS) {
+                        tp_batch.cpumask[core_id] = true;
+                    }
+                }
+                tp_batch.strict_cpu = true;
+            }
+            g_threadpool_batch = g_threadpool_new_fn(&tp_batch);
+        } else {
+            g_threadpool_batch = g_threadpool;
+        }
+
+        if (g_threadpool != nullptr) {
+            llama_attach_threadpool(g_ctx, g_threadpool, g_threadpool_batch ? g_threadpool_batch : g_threadpool);
+            LOGI("Attached persistent big-core threadpool (decode=%d, batch=%d, strict_cpu=%d)",
+                 effective_decode_threads, effective_batch_threads, tp_decode.strict_cpu ? 1 : 0);
+        }
     }
 
     // Get vocab for tokenization
@@ -505,6 +719,33 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeGenerate(
     jobject token_callback) {
     
     std::lock_guard<std::mutex> lock(g_jni_mutex);
+    // Pin Thread 0 (the calling Dispatchers.IO / Service thread) onto the Big/Prime cluster during active inference
+    // so it never stalls the ggml barrier on a Little core, and restore its original mask on scope exit.
+#if defined(__linux__)
+    cpu_set_t prev_cpu_mask;
+    CPU_ZERO(&prev_cpu_mask);
+    const bool saved_prev_affinity = (sched_getaffinity(0, sizeof(cpu_set_t), &prev_cpu_mask) == 0);
+    if (!g_ranked_perf_cpus.empty()) {
+        cpu_set_t perf_mask;
+        CPU_ZERO(&perf_mask);
+        const int pin_count = std::min(static_cast<int>(g_ranked_perf_cpus.size()), std::max(2, g_detected_big_core_count));
+        for (int i = 0; i < pin_count; i++) {
+            CPU_SET(g_ranked_perf_cpus[static_cast<size_t>(i)], &perf_mask);
+        }
+        sched_setaffinity(0, sizeof(cpu_set_t), &perf_mask);
+        setpriority(PRIO_PROCESS, 0, -8);
+    }
+    struct ThreadAffinityRestoreGuard {
+        bool active;
+        cpu_set_t mask;
+        ~ThreadAffinityRestoreGuard() {
+            if (active) {
+                sched_setaffinity(0, sizeof(cpu_set_t), &mask);
+            }
+        }
+    } affinity_guard{saved_prev_affinity, prev_cpu_mask};
+#endif
+
     if (g_token_callback != nullptr) {
         env->DeleteGlobalRef(g_token_callback);
         g_token_callback = nullptr;
@@ -647,22 +888,26 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeGenerate(
     
     llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
     g_sampler = llama_sampler_chain_init(sparams);
-    
-    // Add penalties first (applied to logits before sampling)
-    if (repeat_penalty != 1.0f || frequency_penalty != 0.0f || presence_penalty != 0.0f) {
-        llama_sampler_chain_add(g_sampler, llama_sampler_init_penalties(
-            repeat_last_n,              // penalty_last_n
-            repeat_penalty,             // penalty_repeat
-            frequency_penalty,          // penalty_freq
-            presence_penalty            // penalty_present
-        ));
-    }
-    
-    // Standard vs greedy sampling chain (penalties -> filters -> temp -> dist/greedy)
-    if (temperature <= 0.0f) {
+
+    // IMPORTANT for Gemma 4's 262,144-token vocabulary (see llama.h warning on llama_sampler_init_penalties):
+    // Apply top-k truncation FIRST so penalties/top-p/min-p/softmax operate on ~40 candidates instead of 262,144!
+    if (temperature <= 0.05f) {
+        if (repeat_penalty != 1.0f || frequency_penalty != 0.0f || presence_penalty != 0.0f) {
+            llama_sampler_chain_add(g_sampler, llama_sampler_init_top_k(top_k > 0 ? static_cast<int32_t>(top_k) : 32));
+            llama_sampler_chain_add(g_sampler, llama_sampler_init_penalties(
+                repeat_last_n,
+                repeat_penalty,
+                frequency_penalty,
+                presence_penalty
+            ));
+        }
         llama_sampler_chain_add(g_sampler, llama_sampler_init_greedy());
     } else {
         if (mirostat == 1) {
+            if (repeat_penalty != 1.0f || frequency_penalty != 0.0f || presence_penalty != 0.0f) {
+                llama_sampler_chain_add(g_sampler, llama_sampler_init_penalties(
+                    repeat_last_n, repeat_penalty, frequency_penalty, presence_penalty));
+            }
             llama_sampler_chain_add(g_sampler, llama_sampler_init_mirostat(
                 llama_vocab_n_tokens(g_vocab),
                 sampler_seed,
@@ -671,14 +916,25 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeGenerate(
                 100
             ));
         } else if (mirostat == 2) {
+            if (repeat_penalty != 1.0f || frequency_penalty != 0.0f || presence_penalty != 0.0f) {
+                llama_sampler_chain_add(g_sampler, llama_sampler_init_penalties(
+                    repeat_last_n, repeat_penalty, frequency_penalty, presence_penalty));
+            }
             llama_sampler_chain_add(g_sampler, llama_sampler_init_mirostat_v2(
                 sampler_seed,
                 mirostat_tau,
                 mirostat_eta
             ));
         } else {
-            if (top_k > 0) {
-                llama_sampler_chain_add(g_sampler, llama_sampler_init_top_k(top_k));
+            const int32_t effective_top_k = (top_k > 0) ? static_cast<int32_t>(top_k) : 64;
+            llama_sampler_chain_add(g_sampler, llama_sampler_init_top_k(effective_top_k));
+            if (repeat_penalty != 1.0f || frequency_penalty != 0.0f || presence_penalty != 0.0f) {
+                llama_sampler_chain_add(g_sampler, llama_sampler_init_penalties(
+                    repeat_last_n,
+                    repeat_penalty,
+                    frequency_penalty,
+                    presence_penalty
+                ));
             }
             if (typical_p < 1.0f) {
                 llama_sampler_chain_add(g_sampler, llama_sampler_init_typical(typical_p, 1));
@@ -689,9 +945,9 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeGenerate(
             if (min_p > 0.0f && min_p < 1.0f) {
                 llama_sampler_chain_add(g_sampler, llama_sampler_init_min_p(min_p, 1));
             }
+            llama_sampler_chain_add(g_sampler, llama_sampler_init_temp(temperature));
+            llama_sampler_chain_add(g_sampler, llama_sampler_init_dist(sampler_seed));
         }
-        llama_sampler_chain_add(g_sampler, llama_sampler_init_temp(temperature));
-        llama_sampler_chain_add(g_sampler, llama_sampler_init_dist(sampler_seed));
     }
 
     // Get callback method
@@ -805,6 +1061,7 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeFreeModel(
     JNIEnv* env, jobject thiz) {
     
     std::lock_guard<std::mutex> lock(g_jni_mutex);
+    destroyPersistentThreadpools();
     if (g_sampler) {
         llama_sampler_free(g_sampler);
         g_sampler = nullptr;

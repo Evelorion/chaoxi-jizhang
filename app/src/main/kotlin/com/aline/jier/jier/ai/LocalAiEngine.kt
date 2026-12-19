@@ -379,11 +379,18 @@ class LocalAiEngine(private val context: Context) {
         }.getOrDefault(emptyList())
 
         if (freqs.size >= 4) {
+            val minFreq = freqs.minOrNull() ?: 0L
             val topFreq = freqs.maxOrNull() ?: 0L
-            // Performance + Prime cores (ignore efficiency cores <70% of peak clock so decode barriers never stall)
-            val perfCores = freqs.count { it >= (topFreq * 70L) / 100L }
-            val decodeThreads = perfCores.coerceIn(2, 4).toLong()
-            val batchThreads = max(perfCores, cores - 2).coerceIn(4, 6).toLong()
+            // Exclude only the lowest-frequency efficiency cluster (Cortex-A55/A510/A520 typically ~1.8-2.27 GHz),
+            // keeping ALL middle Performance + Prime cores (including 6-big-core & all-big-core flagship SoCs).
+            val hasLittleCluster = minFreq in 1..2_650_000L && topFreq > (minFreq * 115L) / 100L
+            val perfCores = if (hasLittleCluster) {
+                freqs.count { it > (minFreq * 112L) / 100L }
+            } else {
+                min(6, freqs.size)
+            }
+            val decodeThreads = perfCores.coerceIn(2, 6).toLong()
+            val batchThreads = max(perfCores, cores - 2).coerceIn(4, 8).toLong()
             return decodeThreads to batchThreads
         }
 
@@ -396,20 +403,26 @@ class LocalAiEngine(private val context: Context) {
         }.getOrDefault(emptyList())
 
         if (capacities.size >= 4) {
+            val minCap = capacities.minOrNull() ?: 0L
             val topCap = capacities.maxOrNull() ?: 0L
-            val perfCores = capacities.count { it >= (topCap * 65L) / 100L }
-            val decodeThreads = perfCores.coerceIn(2, 4).toLong()
-            val batchThreads = max(perfCores, cores - 2).coerceIn(4, 6).toLong()
+            val hasLittleCluster = minCap in 1..599L && topCap > (minCap * 125L) / 100L
+            val perfCores = if (hasLittleCluster) {
+                capacities.count { it > (minCap * 120L) / 100L }
+            } else {
+                min(6, capacities.size)
+            }
+            val decodeThreads = perfCores.coerceIn(2, 6).toLong()
+            val batchThreads = max(perfCores, cores - 2).coerceIn(4, 8).toLong()
             return decodeThreads to batchThreads
         }
 
-        // Fallback 2: /proc/cpuinfo CPU part (exclude ARM efficiency cores A55/A510/A520)
+        // Fallback 2: /proc/cpuinfo CPU part (exclude ARM efficiency cores A53/A55/A510/A520)
         val perfByPart = runCatching {
             val file = File("/proc/cpuinfo")
             if (!file.canRead()) {
                 0
             } else {
-                val littleParts = setOf("0xd05", "0xd46", "0xd80")
+                val littleParts = setOf("0xd03", "0xd05", "0xd46", "0xd80")
                 file.readLines()
                     .asSequence()
                     .filter { it.startsWith("CPU part", ignoreCase = true) }
@@ -419,13 +432,13 @@ class LocalAiEngine(private val context: Context) {
         }.getOrDefault(0)
 
         if (perfByPart in 2..cores) {
-            val decodeThreads = perfByPart.coerceIn(2, 4).toLong()
-            val batchThreads = max(perfByPart, cores - 2).coerceIn(4, 6).toLong()
+            val decodeThreads = perfByPart.coerceIn(2, 6).toLong()
+            val batchThreads = max(perfByPart, cores - 2).coerceIn(4, 8).toLong()
             return decodeThreads to batchThreads
         }
 
-        val decodeThreads = if (cores <= 4) max(2, cores - 1).toLong() else min(4, cores - 2).toLong()
-        val batchThreads = if (cores <= 4) max(2, cores).toLong() else min(6, max(4, cores - 2)).toLong()
+        val decodeThreads = if (cores <= 4) max(2, cores - 1).toLong() else min(6, max(4, cores - 4)).toLong()
+        val batchThreads = if (cores <= 4) max(2, cores).toLong() else min(8, max(4, cores - 2)).toLong()
         return decodeThreads to batchThreads
     }
 

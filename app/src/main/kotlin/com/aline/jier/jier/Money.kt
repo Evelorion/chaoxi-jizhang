@@ -144,10 +144,16 @@ object MoneyParser {
     )
 
     /**
-     * 金额候选。带币种标记的写法优先，其次是"金额：12.34"这类只有标签的，
-     * 最后才是紧跟在动作词后面的裸数字。
+     * 金额候选。明确标记“实付/实际支付/扣款金额/退款金额”的结算金额最高优先（防止多数字通知误抓原价或立减优惠），
+     * 其次是带币种标记的写法，再次是"金额：12.34"，最后是紧跟在动作词后面的裸数字。
      */
+    private val settledAmountAnchorRegex = Regex(
+        """(?:实付(?:金额|款)?|实际支付|实扣|实收|扣款金额|支付金额|消费金额|交易金额|支出金额|入账金额|到账金额|退款金额)\s*[：:为]?\s*(?:人民币|人民幣|RMB|CNY|HK\$|US\$|NT\$|MOP\$|[¥￥$€£])?\s*(?<amount>$NUMBER)""",
+        RegexOption.IGNORE_CASE,
+    )
+
     private val amountRegexes: List<Regex> = buildList {
+        add(settledAmountAnchorRegex)
         // 注意：标记本身是 A|B|C 这种写法，必须用 (?:…) 包起来，
         // 否则拼接后 `\s*金额` 只会跟到最后一个分支上（US$|USD 就只有 USD 能带金额）。
         prefixMarkers.forEach { marker ->

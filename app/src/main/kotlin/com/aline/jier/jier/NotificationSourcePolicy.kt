@@ -22,6 +22,20 @@ object NotificationPromoFilter {
         "已扣費",
         "已扣賬",
         "已扣账",
+        "自动扣款",
+        "自动扣费",
+        "免密支付",
+        "实付",
+        "实际支付",
+        "实扣",
+        "扣款金额",
+        "支付金额",
+        "消费金额",
+        "交易金额",
+        "退款金额",
+        "到账金额",
+        "消费提醒",
+        "动账提醒",
         "過數成功",
         "过数成功",
         "轉賬成功",
@@ -70,7 +84,7 @@ object NotificationPromoFilter {
     )
 
     private val confirmedExecutionRegex = Regex(
-        """(尾号|尾號|ending|尾數)\s*[*\s]*\d{4}.{0,18}(消费|消費|支出|转入|轉入|转出|轉出|入账|入帳|扣款|扣賬|扣账|spent|charged|debited|credited|transaction)""",
+        """(尾号|尾號|ending|尾數)\s*[*\s]*\d{4}.{0,24}(消费|消費|支出|转入|轉入|转出|轉出|入账|入帳|扣款|扣賬|扣账|退款|spent|charged|debited|credited|transaction)|(?<!最高|高达|至高|可领|满|立减|減|返现|抽奖)(?:消费|消費|支出|扣款|实付|实际支付|已支付|已付款)\s*[：:]?\s*(?:人民币|人民幣|RMB|CNY|HK\$|US\$|[¥￥$])?\s*\d+(?:,\d{3})*(?:\.\d{1,2})\s*(?:元|港币|港元|美元)?""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -155,7 +169,17 @@ object NotificationSourcePolicy {
         "微信支付",
         "消费",
         "消費",
+        "支出",
         "扣款",
+        "扣费",
+        "扣費",
+        "动账",
+        "動賬",
+        "实付",
+        "自动扣款",
+        "免密支付",
+        "消费提醒",
+        "交易提醒",
         "交易成功",
         "转账",
         "轉帳",
@@ -237,12 +261,12 @@ object NotificationSourcePolicy {
         }
         val registered = SourceRegistry.lookup(packageName)
         if (registered != null) {
-            // 微信 / QQ 平时全是聊天，光有金额不能说明是付款（"老板转了200元"）。
-            // 这两个 App 必须出现支付类措辞才收，避免把聊天记成账单。
+            // 微信 / QQ / 短信平时包含日常聊天，必须具备支付/银行动账措辞才收；
+            // 专属支付/银行/钱包类应用只要像交易或带有金额线索即交由规则+Gemma大脑辨识，避免规则过严漏单。
             val accepted = when (packageName) {
-                in messagingPackages -> looksLikeChatPayment(text)
+                in messagingPackages, in smsPackages -> looksLikeChatPayment(text)
                 in shoppingContextPackages -> looksLikePayment(text) || looksLikeShoppingOrderContext(text)
-                else -> looksLikePayment(text)
+                else -> looksLikePayment(text) || looksLikeCandidateForAiBrain(text)
             }
             return Decision(
                 accepted = accepted,
@@ -255,7 +279,7 @@ object NotificationSourcePolicy {
         }
         if (trusted) {
             return Decision(
-                accepted = looksLikePayment(text),
+                accepted = looksLikePayment(text) || looksLikeCandidateForAiBrain(text),
                 source = SourceRegistry.SOURCE_OTHER_PAY,
                 packageName = packageName,
                 label = label,
@@ -291,6 +315,18 @@ object NotificationSourcePolicy {
 
     private val messagingPackages = setOf("com.tencent.mm", "com.tencent.mobileqq")
 
+    private val smsPackages = setOf(
+        "com.android.mms",
+        "com.google.android.apps.messaging",
+        "com.samsung.android.messaging",
+        "com.huawei.message",
+        "com.hihonor.mms",
+        "com.coloros.mms",
+        "com.oplus.mms",
+        "com.oneplus.mms",
+        "com.vivo.message",
+    )
+
     private val shoppingContextPackages = setOf(
         "com.taobao.taobao",
         "com.tmall.wireless",
@@ -323,6 +359,29 @@ object NotificationSourcePolicy {
         "付款成功",
         "支付成功",
         "已支付",
+        "扣款成功",
+        "已扣款",
+        "自动扣款",
+        "自动扣费",
+        "免密支付",
+        "交易提醒",
+        "消费提醒",
+        "动账提醒",
+        "账户变动",
+        "消费人民币",
+        "支出人民币",
+        "储蓄卡",
+        "信用卡",
+        "借记卡",
+        "尾号",
+        "尾號",
+        "消费金额",
+        "扣款金额",
+        "交易金额",
+        "实付",
+        "退款成功",
+        "退款到账",
+        "退款到帳",
         "转账",
         "轉帳",
         "轉賬",
@@ -330,6 +389,8 @@ object NotificationSourcePolicy {
         "零钱",
         "到账",
         "到帳",
+        "入账",
+        "入帳",
         "收款码",
         "收款碼",
         "向你转账",
@@ -340,14 +401,24 @@ object NotificationSourcePolicy {
         "已被领取",
     )
 
+    private val bankSmsBracketRegex = Regex("""【[^】]{2,16}(?:银行|銀行|信用卡|支付|银联|銀聯|金融|钱包)】""")
+    private val decimalMoneyHintRegex = Regex("""(?:[¥￥$€£]|HK\$|US\$|RMB|CNY|USD|HKD)\s*\d+(?:\.\d{1,2})?|\d+\.\d{2}\s*(?:元|圆|港币|港元|美元)?""")
+
     private val chatTransferConfirmations = listOf("已被接收", "对方已收款", "對方已收款", "已被领取", "已被領取")
 
-    /** 聊天类 App 专用：必须有支付措辞，且有金额（或属于转账确认）。 */
+    /** 聊天与短信类 App 专用：必须有支付/银行动账措辞（或银行签名头）且有金额（或属于转账确认）。 */
     fun looksLikeChatPayment(text: String): Boolean {
-        if (text.isBlank()) return false
-        if (chatPaymentPhrases.none { text.contains(it) }) return false
-        if (MoneyParser.extract(text) != null) return true
+        if (text.isBlank() || NotificationPromoFilter.isPromoOrAd(text)) return false
+        val hasPhrase = chatPaymentPhrases.any { text.contains(it) } || bankSmsBracketRegex.containsMatchIn(text)
+        if (!hasPhrase) return false
+        if (MoneyParser.extract(text) != null || decimalMoneyHintRegex.containsMatchIn(text)) return true
         return chatTransferConfirmations.any { text.contains(it) }
+    }
+
+    /** 专属金融/钱包/银行应用的宽进候选：只要非广告且含金额线索，允许进入收件箱交由本地 Gemma 大脑判定。 */
+    fun looksLikeCandidateForAiBrain(text: String): Boolean {
+        if (text.isBlank() || NotificationPromoFilter.isPromoOrAd(text)) return false
+        return MoneyParser.extract(text) != null || decimalMoneyHintRegex.containsMatchIn(text)
     }
 
     fun looksLikePayment(text: String): Boolean {
@@ -436,8 +507,8 @@ object NotificationSourcePolicy {
         }
     }
 
-    private fun stringSet(prefs: android.content.SharedPreferences, key: String): Set<String> {
-        val raw = prefs.getStringSet(key, emptySet()).orEmpty()
+    private fun stringSet(prefs: android.content.SharedPreferences?, key: String): Set<String> {
+        val raw = prefs?.getStringSet(key, emptySet()).orEmpty()
         return raw.filter { it.isNotBlank() }.toSet()
     }
 }

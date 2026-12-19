@@ -5,6 +5,26 @@
 
 ---
 
+## [v3.9.1] — 2026-12-19
+
+### 一、本地 Gemma 4 真机推理解锁满血速度（修复 `4 tok/s → 17+ tok/s` 性能瓶颈）
+- **恢复 ARM64 `CPU_REPACK` 交错矩阵内核（`jni_wrapper.cpp`）**：根除旧版 `file_bytes >= 1.8 GB` 阈值在 Gemma 4 E2B（`3.11 GB`，其中约 `1.7 GB` 为零拷贝 `mmap` 的 PLE 词表）与 E4B 上错误关闭 `model_params.use_extra_bufts` 的严重问题；现改为按物理内存动态开启 `use_extra_bufts = true`，完整激活 ARM64 `i8mm` / `dotprod` `Q4_K_8x8` / `Q8_0_4x8` 权重重排 SIMD 矩阵加速与 ARM 官方 **KleidiAI** 汇编微内核。
+- **持久大核/超大核绑定线程池（根治每 Token 反复创建销毁线程与跑小核问题）**：通过 `ggml_threadpool_new` + `llama_attach_threadpool` 创建常驻线程池，彻底消除原先 `threadpool == NULL` 触发 `disposable_threadpool` 导致每生成 1 个 Token 就执行一次 `pthread_create` + `pthread_join` 的巨大系统开销；自动按 `/sys/devices/system/cpu` 频率/算力与 `/proc/cpuinfo` 核心架构剔除 `A53/A55/A510/A520` 能效小核，将工作线程与主计算线程（`sched_setaffinity` + 高优先级）严格绑定在 Performance + Prime 大核集群（最高解锁 6 大核解码 / 8 核预填）。
+- **262K 超大词表采样链重排与结构化贪心早停**：针对 Gemma 4 的 `262,144` 词表，按 `llama.h` 规范将 `top_k` 置于 `penalties` 之前，使重复惩罚与概率归一化仅扫描 Top-40 候选而非 26 万全词表；结构化 JSON 规划与通知解析统一采用 `temperature = 0.0` 极速贪心解码。
+
+### 二、通知捕获漏单修复与 Gemma 大脑全场景接管
+- **多样式通知提取与主动防冻结补捞（`LedgerNotificationListenerService`）**：
+  - 新增 `Notification.MessagingStyle`（`EXTRA_MESSAGES` / `EXTRA_HISTORIC_MESSAGES`）消息包提取与自定义 `RemoteViews` 卡片文本反射兜底，解决折叠通知、会话样式与自定义银行/钱包卡片读不到正文的问题。
+  - 每次回到前台、轮询或手动点击「同步」时主动调用 `ensureBoundAndSweep`：若国产 ROM 后台冻结/解绑监听服务则自动 `requestRebind`，若在线则立即补扫最近 6 小时状态栏留存通知（幂等去重不重记）。
+- **打通微信公众号动账、系统/各厂商短信与带优惠实付账单**：
+  - `SourceRegistry` 补齐原生与小米/华为/荣耀/OPPO/vivo/三星等系统短信包名，以及饿了么、美团外卖、滴滴、12306、盒马、数字人民币、掌上生活、买单吧、动卡空间、建行生活等高频来源。
+  - 修复微信内银行公众号动账/自动扣费/退款提醒被聊天过滤器误拦的问题；修复带「立减/优惠券」字样的真实已付款账单被广告过滤器误杀的问题；`MoneyParser` 新增 `实付/实际支付/扣款金额/退款金额` 锚点最高优先级，防止多数字通知误抓原价或立减金额。
+- **Gemma 大脑真正接管非标模糊通知（`AiNotificationBrain` + `GemmaAmounts`）**：
+  - 凡支付/银行/钱包/短信来源中带金额线索但规则无法直接拆解的通知，不再静默丢弃，统一转交本地 Gemma 4 大脑后台辨识。
+  - 解除旧版“仅限人民币支出”的死板限制，升级为支持 **支出 / 收入 / 退款（自动冲抵原支出）/ 转账** 及 **多币种** 的全场景语义提取，配合 `validateBrainRescuedAmount` 严格锁定原文真实结算数字（自动排斥 4 位卡尾号、账户余额、原价与优惠立减额）。
+
+---
+
 ## [v3.9.0] — 2026-12-18
 
 ### 一、本地 Gemma 4 AI 推理引擎与 JNI 深度优化

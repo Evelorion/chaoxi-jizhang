@@ -18,11 +18,55 @@ private val paidAmount = Regex(
     RegexOption.IGNORE_CASE,
 )
 
-// Only the ambiguous notification rescue path constructs CNY expenses directly.
+// Only the legacy strict single-CNY-paid-amount check (kept for GemmaLedgerTest invariants).
 internal fun confirmedExpense(amount: Double, source: String): Boolean {
     if (!supportedAmount(amount, source) || unsafeExpense.containsMatchIn(source)) return false
     val paid = paidAmount.findAll(source).map { it.groupValues[1].replace(",", "").toDouble() }.toList()
     return paid.singleOrNull() == amount
+}
+
+private val unexecutedOrPromoStateRegex = Regex(
+    """待支付|未支付|支付失败|扣款失败|交易关闭|订单取消|已撤销|预授权撤销|最高可[领减返省赚]|赢取高达|可借额度|授信额度""",
+    RegexOption.IGNORE_CASE,
+)
+
+private val nonTransactionNumberRegex = Regex(
+    """(?:尾号|尾號|ending|尾數|余额|餘額|可用额度|原价|总额|立减|立減|满减|优惠|優惠|抵扣|减免|返现|积分)\s*[：:为]?\s*(?:人民币|人民幣|CNY|RMB|HK\$|US\$|[¥￥$€£])?\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)(?![\d.])""",
+    RegexOption.IGNORE_CASE,
+)
+
+private val settledTransactionNumberRegex = Regex(
+    """(?:实付(?:金额|款)?|实际支付|实扣|实收|支付成功|付款成功|已支付|扣款(?:金额|成功)?|消费(?:金额|人民币)?|支出(?:金额|人民币)?|入账(?:金额)?|到账(?:金额)?|退款(?:金额|成功|到账)?|转账|收款)\s*[：:为]?\s*(?:人民币|人民幣|CNY|RMB|HK\$|US\$|[¥￥$€£])?\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)(?![\d.])""",
+    RegexOption.IGNORE_CASE,
+)
+
+/**
+ * 全场景 AI 大脑通知金额防幻觉校验（支持支出 / 收入 / 退款 / 转账 及多币种）：
+ * 1. 模型提取的金额必须原原本本出现在通知文本中（`supportedAmount == true`，零编造）；
+ * 2. 拦截未支付/失败/授信广告状态；
+ * 3. 拦截把卡尾号（如 `尾号1234`）、账户余额（`余额900`）、原价（`原价30`）或优惠抵扣额（`立减5`）误当成实付金额的情况。
+ */
+internal fun validateBrainRescuedAmount(amount: Double, source: String): Boolean {
+    if (!supportedAmount(amount, source)) return false
+    if (unexecutedOrPromoStateRegex.containsMatchIn(source)) return false
+
+    val settledHits = settledTransactionNumberRegex.findAll(source)
+        .mapNotNull { it.groupValues[1].replace(",", "").toDoubleOrNull() }
+        .toList()
+    if (settledHits.any { kotlin.math.abs(it - amount) < 0.005 }) {
+        return true
+    }
+
+    val excludedNumbers = nonTransactionNumberRegex.findAll(source)
+        .mapNotNull { it.groupValues[1].replace(",", "").toDoubleOrNull() }
+        .toList()
+    val allOccurrences = number.findAll(source)
+        .mapNotNull { it.value.replace(",", "").toDoubleOrNull() }
+        .count { kotlin.math.abs(it - amount) < 0.005 }
+    val excludedOccurrences = excludedNumbers.count { kotlin.math.abs(it - amount) < 0.005 }
+
+    // Reject if every occurrence of `amount` in `source` belongs to a tail number / balance / discount / original price
+    return allOccurrences > excludedOccurrences
 }
 
 private val statistic = Regex("""[+\-−]?\d[\d,]*(?:\.\d+)?%?""")
