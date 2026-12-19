@@ -492,7 +492,9 @@ class LedgerQueryEngine(private val aiEngine: LocalAiEngine) {
             matchedEntries = matchedEntries,
             extraGroundingFacts = groundingFacts,
             compactDigest = !deepAnalysisMode && matchedEntries.isNotEmpty(),
-            enableThinking = deepAnalysisMode,
+            // Kotlin already pre-computes 100% of ground-truth numbers in digest + groundingFacts;
+            // keep noThink=true on mobile so Gemma streams visible text immediately without burning 150+ hidden thought tokens.
+            enableThinking = false,
         )?.takeIf { reply ->
             isGroundedNumericReply("$digestForValidation\n$groundingFacts", reply)
         }

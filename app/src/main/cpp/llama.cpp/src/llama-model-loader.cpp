@@ -12,6 +12,10 @@
 #include <cstring>
 #include <future>
 #include <regex>
+#if defined(__ANDROID__)
+#include <sys/mman.h>
+#include <fcntl.h>
+#endif
 
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
@@ -1527,6 +1531,35 @@ bool llama_model_loader::load_all_data(
             ggml_backend_name(upload_backend));
     }
 
+#if defined(__ANDROID__)
+    // Use direct anonymous mmap/munmap instead of std::vector so Scudo never retains a 360MB dirty heap arena after load!
+    struct AndroidStagingBuf {
+        uint8_t * ptr = nullptr;
+        size_t cap = 0;
+        void ensure(size_t needed) {
+            if (needed <= cap) return;
+            release();
+            size_t aligned = (needed + 4095ULL) & ~4095ULL;
+            void * p = mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p != MAP_FAILED) {
+                ptr = static_cast<uint8_t *>(p);
+                cap = aligned;
+            }
+        }
+        void release() {
+            if (ptr != nullptr && cap > 0) {
+                munmap(ptr, cap);
+                ptr = nullptr;
+                cap = 0;
+            }
+        }
+        ~AndroidStagingBuf() { release(); }
+    } android_repack_staging;
+#endif
+    int ctx_tensor_count = 0;
+    for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+        ctx_tensor_count++;
+    }
     for (struct ggml_tensor * cur = ggml_get_first_tensor(ctx); cur != NULL; cur = ggml_get_next_tensor(ctx, cur)) {
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
@@ -1563,12 +1596,77 @@ bool llama_model_loader::load_all_data(
                     const auto & lmlock = lmlocks->at(weight->idx);
                     lmlock->grow_to(weight->offs + n_size);
                 }
+#if defined(__ANDROID__)
+                if (n_size >= 65536) {
+                    const uintptr_t raw_start = reinterpret_cast<uintptr_t>(data);
+                    const uintptr_t aligned_start = raw_start & ~static_cast<uintptr_t>(4095);
+                    const uintptr_t aligned_end = (raw_start + n_size + 4095) & ~static_cast<uintptr_t>(4095);
+                    if (aligned_end > aligned_start) {
+                        const char * tname = ggml_get_name(cur);
+                        const bool has_extra_buft = ctx_map.size() > 1;
+                        const bool is_ple_table = (tname != nullptr && strstr(tname, "per_layer_tok_embd") != nullptr);
+                        const bool is_sparse_embd = (ctx_tensor_count <= 8) || is_ple_table ||
+                            (has_extra_buft && tname != nullptr && strcmp(tname, "token_embd.weight") == 0);
+                        if (is_sparse_embd) {
+                            posix_madvise(reinterpret_cast<void *>(aligned_start), aligned_end - aligned_start, POSIX_MADV_RANDOM);
+                            const size_t n_rows = (cur->ne[1] > 0) ? static_cast<size_t>(cur->ne[1]) : 0;
+                            if (is_ple_table && n_rows >= 250000 && n_size >= (256ULL * 1024ULL * 1024ULL)) {
+                                // Keep total VmRSS safely below ColorOS 3.1GB reclaim watermark while pre-faulting
+                                // the ~95MB CJK Chinese character slice [235000..246500) to avoid FUSE page-fault stalls.
+                                auto madvSlice = [&](size_t row_begin, size_t row_end, int advice) {
+                                    if (row_begin >= row_end || row_end > n_rows) return;
+                                    const uintptr_t s = (raw_start + (n_size * row_begin) / n_rows) & ~static_cast<uintptr_t>(4095);
+                                    const uintptr_t e = (raw_start + (n_size * row_end) / n_rows + 4095) & ~static_cast<uintptr_t>(4095);
+                                    if (e > s) {
+                                        posix_madvise(reinterpret_cast<void *>(s), e - s, advice);
+                                    }
+                                };
+                                madvSlice(0, 235000, POSIX_MADV_DONTNEED);
+                                madvSlice(246500, n_rows, POSIX_MADV_DONTNEED);
+                                madvSlice(235000, 246500, POSIX_MADV_WILLNEED);
+                            } else {
+                                posix_madvise(reinterpret_cast<void *>(aligned_start), aligned_end - aligned_start, POSIX_MADV_DONTNEED);
+                            }
+                        } else {
+                            posix_madvise(reinterpret_cast<void *>(aligned_start), aligned_end - aligned_start, POSIX_MADV_WILLNEED);
+                        }
+                    }
+                }
+#endif
 
                 auto & mmap_used = mmaps_used[weight->idx];
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
+#if defined(__ANDROID__)
+                const char * repack_hit_env = getenv("GGML_ANDROID_REPACK_CACHE_HIT");
+                const bool skip_cached_repack = !check_tensors &&
+                    repack_hit_env != nullptr && repack_hit_env[0] == '1' &&
+                    cur->buffer != nullptr &&
+                    strcmp(ggml_backend_buffer_name(cur->buffer), "CPU_REPACK") == 0;
+                if (skip_cached_repack) {
+                    // Already populated inside read-only file-backed RssFile mmap cache!
+                } else if (!check_tensors) {
+                    const auto & file = files.at(weight->idx);
+                    android_repack_staging.ensure(n_size);
+                    if (android_repack_staging.ptr != nullptr) {
+                        file->seek(weight->offs, SEEK_SET);
+                        file->read_raw(android_repack_staging.ptr, n_size);
+                        ggml_backend_tensor_set(cur, android_repack_staging.ptr, 0, n_size);
+                        const off_t drop_off = static_cast<off_t>(weight->offs & ~static_cast<size_t>(4095));
+                        const off_t drop_end = static_cast<off_t>((weight->offs + n_size) & ~static_cast<size_t>(4095));
+                        if (drop_end > drop_off) {
+                            posix_fadvise(file->file_id(), drop_off, drop_end - drop_off, POSIX_FADV_DONTNEED);
+                        }
+                    } else {
+                        ggml_backend_tensor_set(cur, data, 0, n_size);
+                    }
+                } else {
+                    ggml_backend_tensor_set(cur, data, 0, n_size);
+                }
+#else
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+#endif
             }
         } else {
             const auto & file = files.at(weight->idx);
@@ -1680,6 +1778,11 @@ bool llama_model_loader::load_all_data(
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
                 const auto & mmap_used = mmaps_used.at(idx);
                 auto & mapping = mappings.at(idx);
+#if defined(__ANDROID__)
+                if (idx < files.size()) {
+                    posix_fadvise(files.at(idx)->file_id(), 0, 0, POSIX_FADV_RANDOM);
+                }
+#endif
                 mapping->unmap_fragment(0, mmap_used.first);
                 if (mmap_used.second != 0) {
                     mapping->unmap_fragment(mmap_used.second, mapping->size());

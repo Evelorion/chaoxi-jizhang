@@ -172,6 +172,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
         refreshSystemStatus()
+        aiEngine.warmUpBestInstalledModel()
         startCapturePoller()
     }
 
@@ -249,6 +250,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
                 syncAutoCaptureNow(silent = true)
+                aiEngine.warmUp(book.settings)
                 refreshLiveExchangeRates(force = false, silent = true)
                 triggerSilentCloudSyncIfConfigured()
             }.onFailure {
@@ -277,6 +279,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
                         )
                     }
                     refreshModelStatuses()
+                    aiEngine.warmUp(book.settings)
                     syncAutoCaptureNow(silent = true)
                     refreshLiveExchangeRates(force = false, silent = true)
                     triggerSilentCloudSyncIfConfigured()
@@ -335,6 +338,7 @@ class ChaoxiViewModel(application: Application) : AndroidViewModel(application) 
         activity?.let { applyScreenshotPrivacy(it) }
         if (_uiState.value.authState == VaultAuthState.Unlocked) {
             refreshModelStatuses()
+            aiEngine.warmUp(_uiState.value.book.settings)
             syncAutoCaptureNow(silent = true)
             triggerSilentCloudSyncIfConfigured()
         }

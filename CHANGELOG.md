@@ -5,6 +5,20 @@
 
 ---
 
+## [v3.9.3] — 2026-12-19
+
+### 真机性能与稳定性深度修复（SM8845 / ColorOS 4.98GB Gemma 4 E4B 实测验证）
+- **文件映射型（`MAP_SHARED` `RssFile`）持久化 `CPU_REPACK` 权重缓存（`repack.cpp` + `jni_wrapper.cpp`）**：根治 Android / ColorOS `hybridswap` 对单进程 `> 2.0 GB` 匿名堆内存（`RssAnon`）强制压入 ZRAM 导致每 Token 反复解压换页（掉速至 `3–4 tok/s`）的核心瓶颈；将 `2.62 GB` 重排后的 `Q4_K_8x8` 权重持久化映射为 `no_backup/repack_cache` 下的只读 `RssFile` 页面（`RssAnon` 从 `2.89 GB` 降至 `~223 MB`，`VmSwap` 降至 `~31 MB`），二次冷启动仅需 `~3.2s` 完成预热挂载，在 `SM8845` 上实测 `gemma-4-e4b-q4.gguf (4.98 GB)` 稳态生成达 **`12.3–13.9 tok/s`**（前缀复用预填 **`37.4 tok/s`**），全程纯 IEEE-754 浮点累加零 `NaN` 乱码。
+- **修复上游 `llama.cpp` 在 Android Bionic 下线程绑核失效的隐藏缺陷（`ggml-cpu.c`）**：修正 `#elif defined(__gnu_linux__)` 在 Android NDK 下恒为假导致 `sched_setaffinity` 编译为空操作的问题，补齐 Android 线程高优先级（`setpriority -10`）与主计算线程绑核，并在 8 核全大核 SoC 上预留 1 颗核心供系统 UI / FUSE 服务调度以避免 `ggml_barrier` 抢占抖动；剔除 128-bit 谓词化 SVE 变体库，固定优选展开式 NEON `i8mm`（`libggml-cpu-android_armv8.6_1.so`）微内核。
+- **Gemma 4 `2.1 GB` PLE 词表精细按需驻留（`llama-mmap.cpp` + `llama-model-loader.cpp`）**：关闭 Android 端 `mmap` 全文件预读，对 `2.1 GB` `per_layer_tok_embd` 仅预热约 `95 MB` 中文高频字符区（`[235000..246500)`）并释放其余 `~1.9 GB` 冷门多语种页，消除 `/storage/emulated/0` FUSE 缺页毛刺的同时将常驻内存稳定控制在 `3.0 GB` 水位以内。
+- **修复超 256 Token 长通知/长上下文触发 `llama_decode` 原生 `SIGABRT` 闪退（`jni_wrapper.cpp`）**：将 `ctx_params.n_batch` 与 `n_ubatch` 统一提升至 `512` 并与分批上界严格对齐，彻底消除 `> 256` Token 提示词解码时的断言崩溃。
+- **通知实时入账分类提速与准确性升级（`AiNotificationBrain.kt` + `ClassificationEngine.kt` + `MerchantCanonicalizer.kt`）**：
+  - **修复跨业务平台垂直分类串台**：修正旧版 `"美团"` 排在餐饮词库首位导致「美团打车 / 美团买药 / 美团酒店 / 美团电影 / 京东大药房」被误判为餐饮的问题；精细拆分出行、医疗买药、商旅、水电网与餐饮外卖品牌别名。
+  - **扩展 `<3ms` 免模型快路径与自动记忆进化**：覆盖 75+ 单一品类高频连锁品牌、工资/奖金/副业/理财收入规则与用户自定义规则直走毫秒级快路径；Gemma 4 高置信度识别的新门店自动写入商户记忆缓存（不覆盖跨品类综合平台），二次消费即刻秒级归类。
+  - **Gemma 4 通知分类 KV 前缀 100% 复用 + 精简 JSON + 收支/自定义分类隔离校验**：固定 System Prompt 文本以 100% 命中 SWA KV 缓存前缀（`0ms` 系统提示词预填），剔除模型冗余长句生成将单批次推理耗时压缩约 65%；补齐后台锁定状态下的收入分类与用户自定义分类同步，杜绝收入通知被误归入支出分类。
+
+---
+
 ## [v3.9.2] — 2026-12-19
 
 ### 真机联调修复（基于真机 Logcat 崩溃栈与自定义短信应用检测）

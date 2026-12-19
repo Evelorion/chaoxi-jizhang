@@ -447,6 +447,12 @@ struct llama_mmap::impl {
         int fd = file->file_id();
         int flags = MAP_SHARED;
         if (numa) { prefetch = 0; }
+#if defined(__ANDROID__)
+        // On Android, GGUF files often reside on emulated FUSE storage and Gemma 4 contains ~2GB of
+        // sparse per-layer lookup tables (PLE). Synchronously faulting all 4-5GB via MAP_POPULATE
+        // stalls cold load for 30+ seconds and overflows RAM into ZRAM swap before CPU_REPACK runs.
+        prefetch = 0;
+#endif
 #ifdef __linux__
         if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
             LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",

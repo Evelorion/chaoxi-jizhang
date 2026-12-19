@@ -111,8 +111,15 @@ object MerchantCanonicalizer {
         Regex("""迪卡侬|迪卡儂|DECATHLON""", RegexOption.IGNORE_CASE) to "迪卡侬",
 
         // 出行 / 交通 / 物流
+        Regex("""美团打车""") to "美团打车",
+        Regex("""美团单车""") to "美团单车",
         Regex("""滴滴出行|滴滴打车|滴滴|小桔科技""", RegexOption.IGNORE_CASE) to "滴滴出行",
         Regex("""高德打车|高德地图""") to "高德打车",
+        Regex("""曹操出行""") to "曹操出行",
+        Regex("""T3出行""", RegexOption.IGNORE_CASE) to "T3出行",
+        Regex("""哈啰出行|哈啰单车|哈啰""") to "哈啰出行",
+        Regex("""特来电""") to "特来电",
+        Regex("""星星充电""") to "星星充电",
         Regex("""港铁|港鐵|(?:^|[^A-Za-z])MTR(?:[^A-Za-z]|$)""", RegexOption.IGNORE_CASE) to "港铁",
         Regex("""八达通|八達通|OCTOPUS""", RegexOption.IGNORE_CASE) to "八达通",
         Regex("""12306|中国铁路|铁路客票""") to "12306铁路",
@@ -121,13 +128,29 @@ object MerchantCanonicalizer {
         Regex("""顺丰|順豐|SF\s*EXPRESS""", RegexOption.IGNORE_CASE) to "顺丰速运",
         Regex("""携程|CTRIP|TRIP\.COM""", RegexOption.IGNORE_CASE) to "携程",
 
+        // 医疗买药 / 商超补充 / 水电网
+        Regex("""美团买药""") to "美团买药",
+        Regex("""京东大药房|京东健康""") to "京东健康",
+        Regex("""美宜佳""") to "美宜佳",
+        Regex("""永辉超市|永辉""") to "永辉超市",
+        Regex("""大润发""") to "大润发",
+        Regex("""胖东来""") to "胖东来",
+        Regex("""名创优品|MINISO""", RegexOption.IGNORE_CASE) to "名创优品",
+        Regex("""唯品会""") to "唯品会",
+        Regex("""得物""") to "得物",
+        Regex("""国家电网|网上国网""") to "国家电网",
+        Regex("""南方电网""") to "南方电网",
+
         // 外卖 / 电商平台
-        Regex("""北京三快|三快在线|美团外卖|美团点评|美团买药|美团|美團|(?:^|[^A-Za-z])KEETA(?:[^A-Za-z]|$)""", RegexOption.IGNORE_CASE) to "美团",
+        Regex("""美团外卖|(?:^|[^A-Za-z])KEETA(?:[^A-Za-z]|$)""", RegexOption.IGNORE_CASE) to "美团外卖",
+        Regex("""北京三快|三快在线|美团点评|美团|美團""") to "美团",
         Regex("""拉扎斯|饿了么""") to "饿了么",
         Regex("""拼多多|寻梦信息""") to "拼多多",
         Regex("""淘宝|浙江天猫|天猫超市|天猫|阿里巴巴""") to "淘宝",
-        Regex("""京东世纪|京东商城|京东到家|京东健康|京东|网银在线""") to "京东",
+        Regex("""京东世纪|京东商城|京东到家|京东|网银在线""") to "京东",
         Regex("""闲鱼""") to "闲鱼",
+        Regex("""抖音支付|抖音商城|抖音""") to "抖音",
+        Regex("""小红书""") to "小红书",
 
         // 数码 / 通信 / 收单兜底
         Regex("""Apple\s*Store|iTunes|Apple\.com|苹果公司""", RegexOption.IGNORE_CASE) to "Apple",
@@ -139,6 +162,17 @@ object MerchantCanonicalizer {
         Regex("""支付宝\(中国\)|蚂蚁集团|花呗""") to "支付宝",
         Regex("""财付通|財付通|腾讯科技|腾讯计算机""") to "腾讯",
     )
+
+    private val multiCategoryPlatforms = setOf(
+        "美团", "淘宝", "京东", "拼多多", "闲鱼", "抖音", "小红书",
+        "支付宝", "腾讯", "微信", "微信支付", "银行", "银行卡", "钱包", "其他应用",
+    )
+
+    /** 判断是否为跨品类综合平台/收单渠道（此类商户需结合商品/伴随消息或大模型判断具体品类，不可盲目套用单一固定分类）。 */
+    fun isMultiCategoryPlatform(canonical: String): Boolean {
+        val trimmed = canonical.trim()
+        return trimmed.isEmpty() || trimmed in multiCategoryPlatforms || trimmed.lowercase() in channelOnlyLabels
+    }
 
     fun canonicalize(rawMerchant: String, rawBody: String = ""): String {
         val rawTrimmed = rawMerchant.trim()

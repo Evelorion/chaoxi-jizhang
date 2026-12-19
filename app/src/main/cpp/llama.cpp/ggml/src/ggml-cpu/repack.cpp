@@ -15,6 +15,14 @@
 #include <cstring>
 #include <cassert>
 #include <cstdio>  // for GGML_ASSERT
+#if defined(__ANDROID__)
+#include <cstdlib>
+#include <string>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "repack.h"
 
@@ -4723,6 +4731,44 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
     return nullptr;
 }
 
+#if defined(__ANDROID__)
+struct ggml_android_repack_mmap_ctx {
+    void * ptr = nullptr;
+    size_t mapped_size = 0;
+    bool is_cached_readonly = false;
+};
+
+struct ggml_android_repack_ok_header {
+    uint64_t magic;
+    uint64_t byte_size;
+};
+
+static constexpr uint64_t GGML_ANDROID_REPACK_OK_MAGIC = 0x52504B314A495A02ULL;
+
+static void ggml_backend_cpu_repack_mmap_free_buffer(ggml_backend_buffer_t buffer) {
+    auto * ctx = static_cast<ggml_android_repack_mmap_ctx *>(buffer->context);
+    if (ctx != nullptr) {
+        if (ctx->ptr != nullptr && ctx->mapped_size > 0) {
+            munmap(ctx->ptr, ctx->mapped_size);
+        }
+        delete ctx;
+    }
+}
+
+static void * ggml_backend_cpu_repack_mmap_get_base(ggml_backend_buffer_t buffer) {
+    auto * ctx = static_cast<ggml_android_repack_mmap_ctx *>(buffer->context);
+    return ctx != nullptr ? ctx->ptr : nullptr;
+}
+
+static void ggml_backend_cpu_repack_mmap_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    auto * ctx = static_cast<ggml_android_repack_mmap_ctx *>(buffer->context);
+    if (ctx == nullptr || ctx->is_cached_readonly || value == 0) {
+        return;
+    }
+    memset(ctx->ptr, value, buffer->size);
+}
+#endif
+
 static enum ggml_status ggml_backend_cpu_repack_buffer_init_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor) {
     tensor->extra = (void *) const_cast<ggml::cpu::tensor_traits *>(ggml_repack_get_optimal_repack_type(tensor));
 
@@ -4734,6 +4780,15 @@ static void ggml_backend_cpu_repack_buffer_set_tensor(ggml_backend_buffer_t buff
                                                        const void * data, size_t offset, size_t size) {
     GGML_ASSERT(offset == 0);
     GGML_ASSERT(size == ggml_nbytes(tensor));
+
+#if defined(__ANDROID__)
+    if (buffer->iface.free_buffer == ggml_backend_cpu_repack_mmap_free_buffer) {
+        auto * ctx = static_cast<ggml_android_repack_mmap_ctx *>(buffer->context);
+        if (ctx != nullptr && ctx->is_cached_readonly) {
+            return;
+        }
+    }
+#endif
 
     auto tensor_traits = (ggml::cpu::repack::tensor_traits_base *) tensor->extra;
     auto OK            = tensor_traits->repack(tensor, data, size);
@@ -4749,6 +4804,87 @@ static const char * ggml_backend_cpu_repack_buffer_type_get_name(ggml_backend_bu
 }
 
 static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+#if defined(__ANDROID__)
+    const char * cache_prefix = getenv("GGML_ANDROID_REPACK_CACHE_PREFIX");
+    if (size >= (16ULL * 1024ULL * 1024ULL) && cache_prefix != nullptr && cache_prefix[0] != '\0') {
+        const size_t page_sz = 4096ULL;
+        const size_t mapped_size = (size + TENSOR_ALIGNMENT + page_sz - 1ULL) & ~(page_sz - 1ULL);
+        const std::string bin_path = std::string(cache_prefix) + "_" + std::to_string(size) + ".bin";
+        const std::string ok_path  = bin_path + ".ok";
+
+        bool cache_hit = false;
+        struct stat st_bin {};
+        if (stat(bin_path.c_str(), &st_bin) == 0 && static_cast<size_t>(st_bin.st_size) == mapped_size) {
+            int ok_fd = open(ok_path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (ok_fd >= 0) {
+                ggml_android_repack_ok_header hdr {};
+                if (read(ok_fd, &hdr, sizeof(hdr)) == static_cast<ssize_t>(sizeof(hdr)) &&
+                    hdr.magic == GGML_ANDROID_REPACK_OK_MAGIC &&
+                    hdr.byte_size == static_cast<uint64_t>(size)) {
+                    cache_hit = true;
+                }
+                close(ok_fd);
+            }
+        }
+
+        if (cache_hit) {
+            int fd = open(bin_path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                // Submit large sequential UFS 4.0 readahead chunks before wiring PTEs so first prompt runs at full RAM speed!
+                constexpr size_t chunk_sz = 32ULL * 1024ULL * 1024ULL;
+                for (size_t off = 0; off < mapped_size; off += chunk_sz) {
+                    const size_t len = (off + chunk_sz <= mapped_size) ? chunk_sz : (mapped_size - off);
+                    posix_fadvise(fd, static_cast<off_t>(off), static_cast<off_t>(len), POSIX_FADV_WILLNEED);
+                }
+                void * ptr = mmap(nullptr, mapped_size, PROT_READ, MAP_SHARED, fd, 0);
+                close(fd);
+                if (ptr != MAP_FAILED) {
+                    posix_madvise(ptr, mapped_size, POSIX_MADV_WILLNEED);
+                    volatile uint8_t fault_acc = 0;
+                    const uint8_t * raw_bytes = static_cast<const uint8_t *>(ptr);
+                    for (size_t off = 0; off < mapped_size; off += 4096ULL) {
+                        fault_acc ^= raw_bytes[off];
+                    }
+                    (void) fault_acc;
+                    setenv("GGML_ANDROID_REPACK_CACHE_HIT", "1", 1);
+                    auto * ctx = new ggml_android_repack_mmap_ctx { ptr, mapped_size, true };
+                    ggml_backend_buffer_i iface {};
+                    iface.free_buffer = ggml_backend_cpu_repack_mmap_free_buffer;
+                    iface.get_base    = ggml_backend_cpu_repack_mmap_get_base;
+                    iface.init_tensor = ggml_backend_cpu_repack_buffer_init_tensor;
+                    iface.set_tensor  = ggml_backend_cpu_repack_buffer_set_tensor;
+                    iface.clear       = ggml_backend_cpu_repack_mmap_clear;
+                    return ggml_backend_buffer_init(buft, iface, ctx, size);
+                }
+            }
+        }
+
+        unlink(ok_path.c_str());
+        int fd = open(bin_path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            if (ftruncate(fd, static_cast<off_t>(mapped_size)) == 0) {
+                void * ptr = mmap(nullptr, mapped_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                close(fd);
+                if (ptr != MAP_FAILED) {
+                    setenv("GGML_ANDROID_REPACK_CACHE_HIT", "0", 1);
+                    setenv("GGML_ANDROID_REPACK_PENDING_OK", ok_path.c_str(), 1);
+                    setenv("GGML_ANDROID_REPACK_PENDING_SIZE", std::to_string(size).c_str(), 1);
+                    auto * ctx = new ggml_android_repack_mmap_ctx { ptr, mapped_size, false };
+                    ggml_backend_buffer_i iface {};
+                    iface.free_buffer = ggml_backend_cpu_repack_mmap_free_buffer;
+                    iface.get_base    = ggml_backend_cpu_repack_mmap_get_base;
+                    iface.init_tensor = ggml_backend_cpu_repack_buffer_init_tensor;
+                    iface.set_tensor  = ggml_backend_cpu_repack_buffer_set_tensor;
+                    iface.clear       = ggml_backend_cpu_repack_mmap_clear;
+                    return ggml_backend_buffer_init(buft, iface, ctx, size);
+                }
+            } else {
+                close(fd);
+            }
+            unlink(bin_path.c_str());
+        }
+    }
+#endif
     ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
 
     if (buffer == nullptr) {

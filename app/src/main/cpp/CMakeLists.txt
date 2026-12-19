@@ -25,9 +25,7 @@ endif()
 
 set(GGML_CPU_AARCH64 ON CACHE BOOL "Enable ARM64 support" FORCE)
 set(GGML_CPU_REPACK ON CACHE BOOL "Enable runtime Q4_0/Q4_K weight repacking for ARM SIMD" FORCE)
-if(ANDROID_ABI STREQUAL "arm64-v8a")
-    set(GGML_CPU_KLEIDIAI ON CACHE BOOL "Enable ARM KleidiAI assembly micro-kernels on ARM64" FORCE)
-endif()
+set(GGML_CPU_KLEIDIAI OFF CACHE BOOL "Disable KleidiAI SME dual-slot RAM bloat & single-thread F16 pack on Android" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "Disable OpenMP on Android to avoid coroutine threadpool crashes" FORCE)
 set(GGML_LLAMAFILE OFF CACHE BOOL "Disable llamafile experimental kernels on Android" FORCE)
 set(GGML_VULKAN OFF CACHE BOOL "Enable Vulkan GPU backend" FORCE)
@@ -48,13 +46,23 @@ if(ANDROID_ABI STREQUAL "arm64-v8a" AND DEFINED CMAKE_LIBRARY_OUTPUT_DIRECTORY)
         ggml-cpu-android_armv8.2_1
         ggml-cpu-android_armv8.2_2
         ggml-cpu-android_armv8.6_1
-        ggml-cpu-android_armv9.0_1
-        ggml-cpu-android_armv9.2_1
-        ggml-cpu-android_armv9.2_2
     )
         if(TARGET ${_ggml_variant})
             set_target_properties(${_ggml_variant} PROPERTIES
                 LIBRARY_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}"
+            )
+        endif()
+    endforeach()
+    # Exclude 128-bit SVE/SME variants from APK jniLibs: Android ARMv9 SoCs (Oryon / Cortex-X4/X925) have
+    # 128-bit SVE (same width as NEON), where predicated SVE loops are slower than unrolled NEON i8mm (armv8.6_1).
+    foreach(_ggml_skip_variant IN ITEMS
+        ggml-cpu-android_armv9.0_1
+        ggml-cpu-android_armv9.2_1
+        ggml-cpu-android_armv9.2_2
+    )
+        if(TARGET ${_ggml_skip_variant})
+            set_target_properties(${_ggml_skip_variant} PROPERTIES
+                LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/excluded_variants"
             )
         endif()
     endforeach()

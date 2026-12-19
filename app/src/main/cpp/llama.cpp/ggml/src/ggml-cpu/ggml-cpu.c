@@ -2608,8 +2608,11 @@ static bool ggml_thread_apply_priority(int32_t prio) {
     return true;
 }
 
-#elif defined(__gnu_linux__)
-// TODO: this may not work on BSD, to be verified
+#elif defined(__linux__) || defined(__ANDROID__)
+// Linux (glibc and Android Bionic)
+#include <sched.h>
+#include <errno.h>
+#include <sys/resource.h>
 
 static bool ggml_thread_apply_affinity(const bool * mask) {
     cpu_set_t cpuset;
@@ -2619,7 +2622,7 @@ static bool ggml_thread_apply_affinity(const bool * mask) {
 
     for (uint32_t i = 0; i < GGML_MAX_N_THREADS; i++) {
         if (mask[i]) {
-            GGML_PRINT_DEBUG("Thread %lx: adding %d to cpuset\n", pthread_self(), i);
+            GGML_PRINT_DEBUG("Thread %lx: adding %d to cpuset\n", (unsigned long)pthread_self(), i);
             CPU_SET(i, &cpuset);
         }
     }
@@ -2641,6 +2644,20 @@ static bool ggml_thread_apply_affinity(const bool * mask) {
 }
 
 static bool ggml_thread_apply_priority(int32_t prio) {
+#ifdef __ANDROID__
+    // With 1-to-1 sched_setaffinity active on each worker, negative nice boosts schedutil frequency scaling
+    // on each dedicated core to full turbo clocks without allowing WALT to pack threads onto the same core.
+    int nice_val = 0;
+    switch (prio) {
+        case GGML_SCHED_PRIO_LOW:      nice_val = 5;   break;
+        case GGML_SCHED_PRIO_NORMAL:   nice_val = -4;  break;
+        case GGML_SCHED_PRIO_MEDIUM:   nice_val = -8;  break;
+        case GGML_SCHED_PRIO_HIGH:     nice_val = -10; break;
+        case GGML_SCHED_PRIO_REALTIME: nice_val = -12; break;
+    }
+    setpriority(PRIO_PROCESS, 0, nice_val);
+    return true;
+#else
     struct sched_param p;
     int32_t policy = SCHED_OTHER;
     switch (prio) {
@@ -2663,6 +2680,7 @@ static bool ggml_thread_apply_priority(int32_t prio) {
     }
 
     return true;
+#endif
 }
 
 #else // unsupported platforms
@@ -3404,6 +3422,13 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         GGML_LOG_WARN("cplan requested more threads (%d) than available (%d)\n", n_threads, threadpool->n_threads);
         n_threads = threadpool->n_threads;
     }
+
+    // Pin main calling thread (workers[0], which on Android JNI may be any coroutine pool thread)
+    // to its dedicated workers[0].cpumask core so it never collides on the same core as workers[1..n-1].
+    if (ggml_thread_cpumask_is_valid(threadpool->workers[0].cpumask)) {
+        ggml_thread_apply_affinity(threadpool->workers[0].cpumask);
+    }
+    ggml_thread_apply_priority(threadpool->prio);
 
     // Kick all threads to start the new graph
     ggml_graph_compute_kickoff(threadpool, n_threads);

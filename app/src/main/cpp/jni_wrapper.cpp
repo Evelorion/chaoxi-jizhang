@@ -11,10 +11,13 @@
 #include <algorithm>
 #include <fstream>
 #include <dlfcn.h>
+#include <dirent.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <sched.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <android/log.h>
 #include "llama.cpp/include/llama.h"
 #include "llama.cpp/ggml/include/ggml-backend.h"
@@ -22,7 +25,8 @@
 
 
 #define LOG_TAG "LlamaJNI"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+// Use ANDROID_LOG_WARN for operational perf telemetry so OEM ROMs (ColorOS/MIUI/Harmony) do not drop logs in release builds.
+#define LOGI(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 static llama_model* g_model = nullptr;
@@ -40,14 +44,17 @@ static std::mutex g_jni_mutex;
 
 using ggml_threadpool_new_fn_t = ggml_threadpool_t (*)(struct ggml_threadpool_params * params);
 using ggml_threadpool_free_fn_t = void (*)(ggml_threadpool_t threadpool);
+using ggml_threadpool_pause_fn_t = void (*)(ggml_threadpool_t threadpool);
 static ggml_threadpool_new_fn_t g_threadpool_new_fn = nullptr;
 static ggml_threadpool_free_fn_t g_threadpool_free_fn = nullptr;
+static ggml_threadpool_pause_fn_t g_threadpool_pause_fn = nullptr;
 
 struct CpuCoreMetric {
     int id;
-    long long max_freq_khz;
+    long long hw_max_freq_khz;
+    long long live_max_freq_khz;
     long long capacity;
-    bool is_little_part;
+    bool is_little_arch;
 };
 
 static long long readSysfsLong(const char* path) {
@@ -62,8 +69,25 @@ static long long readSysfsLong(const char* path) {
     return val;
 }
 
-static void detectRankedBigLittleCores() {
-    if (!g_ranked_perf_cpus.empty()) return;
+static long long readProcSelfStatusKb(const char* key) {
+    FILE* f = fopen("/proc/self/status", "r");
+    if (!f) return -1;
+    char line[128];
+    const size_t key_len = strlen(key);
+    long long val = -1;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, key, key_len) == 0) {
+            val = atoll(line + key_len);
+            break;
+        }
+    }
+    fclose(f);
+    return val;
+}
+
+static void detectRankedBigLittleCores(bool force_refresh = false) {
+    if (!force_refresh && !g_ranked_perf_cpus.empty()) return;
+    g_ranked_perf_cpus.clear();
     int n_cpus = static_cast<int>(sysconf(_SC_NPROCESSORS_CONF));
     if (n_cpus <= 0) n_cpus = static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN));
     if (n_cpus <= 0 || n_cpus > GGML_MAX_N_THREADS) n_cpus = 8;
@@ -93,65 +117,84 @@ static void detectRankedBigLittleCores() {
 
     std::vector<CpuCoreMetric> cores;
     cores.reserve(static_cast<size_t>(n_cpus));
-    long long min_freq = -1;
-    long long max_freq = -1;
+    long long min_hw_freq = -1;
+    long long max_hw_freq = -1;
     long long min_cap = -1;
     long long max_cap = -1;
 
     for (int i = 0; i < n_cpus; i++) {
         char path[128];
         snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
-        long long freq = readSysfsLong(path);
-        if (freq <= 0) {
-            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", i);
-            freq = readSysfsLong(path);
-        }
+        long long hw_freq = readSysfsLong(path);
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", i);
+        long long live_freq = readSysfsLong(path);
+        if (hw_freq <= 0) hw_freq = live_freq;
+        if (live_freq <= 0) live_freq = hw_freq;
+
         snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", i);
         long long cap = readSysfsLong(path);
 
-        if (freq > 0) {
-            if (min_freq < 0 || freq < min_freq) min_freq = freq;
-            if (freq > max_freq) max_freq = freq;
+        if (hw_freq > 0) {
+            if (min_hw_freq < 0 || hw_freq < min_hw_freq) min_hw_freq = hw_freq;
+            if (hw_freq > max_hw_freq) max_hw_freq = hw_freq;
         }
         if (cap > 0) {
             if (min_cap < 0 || cap < min_cap) min_cap = cap;
             if (cap > max_cap) max_cap = cap;
         }
-        cores.push_back({i, freq, cap, little_by_part[static_cast<size_t>(i)]});
+        cores.push_back({i, hw_freq, live_freq, cap, little_by_part[static_cast<size_t>(i)]});
     }
 
-    // Sort cores descending: non-little first -> higher max_freq -> higher cpu_capacity -> higher core index (ARM big cores usually cpu4..cpu7)
+    const bool has_little_freq_cluster = (min_hw_freq > 0 && max_hw_freq > (min_hw_freq * 115LL) / 100LL && min_hw_freq < 2700000LL);
+    const bool has_little_cap_cluster = (min_cap > 0 && max_cap > (min_cap * 125LL) / 100LL && min_cap < 600LL);
+    long long top_big_live_freq = -1;
+    for (auto& c : cores) {
+        if (has_little_freq_cluster && c.hw_max_freq_khz > 0 && c.hw_max_freq_khz <= (min_hw_freq * 112LL) / 100LL) {
+            c.is_little_arch = true;
+        } else if (!has_little_freq_cluster && has_little_cap_cluster && c.capacity > 0 && c.capacity <= (min_cap * 120LL) / 100LL) {
+            c.is_little_arch = true;
+        }
+        if (!c.is_little_arch && c.live_max_freq_khz > top_big_live_freq) {
+            top_big_live_freq = c.live_max_freq_khz;
+        }
+    }
+
+    // Sort cores descending by: non-little arch -> LIVE scaling_max_freq (crucial when OEM ROMs throttle Prime cores!)
+    // -> hardware max_freq -> cpu_capacity -> higher core index.
     std::sort(cores.begin(), cores.end(), [](const CpuCoreMetric& a, const CpuCoreMetric& b) {
-        if (a.is_little_part != b.is_little_part) return !a.is_little_part;
-        if (a.max_freq_khz != b.max_freq_khz) return a.max_freq_khz > b.max_freq_khz;
+        if (a.is_little_arch != b.is_little_arch) return !a.is_little_arch;
+        if (a.live_max_freq_khz != b.live_max_freq_khz) return a.live_max_freq_khz > b.live_max_freq_khz;
+        if (a.hw_max_freq_khz != b.hw_max_freq_khz) return a.hw_max_freq_khz > b.hw_max_freq_khz;
         if (a.capacity != b.capacity) return a.capacity > b.capacity;
         return a.id > b.id;
     });
 
-    int big_count = 0;
-    const bool has_heterogeneous_freq = (min_freq > 0 && max_freq > (min_freq * 115LL) / 100LL && min_freq < 2700000LL);
-    const bool has_heterogeneous_cap = (min_cap > 0 && max_cap > (min_cap * 125LL) / 100LL && min_cap < 600LL);
+    int unthrottled_big = 0;
+    int total_big = 0;
     for (const auto& c : cores) {
         g_ranked_perf_cpus.push_back(c.id);
-        bool is_big = !c.is_little_part;
-        if (has_heterogeneous_freq && c.max_freq_khz <= (min_freq * 112LL) / 100LL) {
-            is_big = false;
-        } else if (!has_heterogeneous_freq && has_heterogeneous_cap && c.capacity <= (min_cap * 120LL) / 100LL) {
-            is_big = false;
+        if (!c.is_little_arch) {
+            total_big++;
+            if (top_big_live_freq <= 0 || c.live_max_freq_khz >= (top_big_live_freq * 82LL) / 100LL) {
+                unthrottled_big++;
+            }
         }
-        if (is_big) big_count++;
     }
+    // If OEM thermal/battery governor throttled specific cores (e.g. ColorOS capping Prime cores cpu6..7 to 1.65GHz
+    // while cpu0..5 run at 2.19GHz), exclude the throttled cores whenever >= 4 fast unthrottled cores exist!
+    int big_count = (unthrottled_big >= 4) ? unthrottled_big : total_big;
     if (big_count < 2) {
-        // Fallback when sysfs/cpuinfo are restricted: upper half of cores on ARM big.LITTLE are performance cores
         big_count = std::max(2, std::min(6, n_cpus >= 8 ? (n_cpus - 4) : (n_cpus - 1)));
     }
     g_detected_big_core_count = big_count;
-    LOGI("Detected %d total CPUs, %d Big/Prime cores; top order: [%d, %d, %d, %d]",
-         n_cpus, g_detected_big_core_count,
-         g_ranked_perf_cpus.size() > 0 ? g_ranked_perf_cpus[0] : -1,
-         g_ranked_perf_cpus.size() > 1 ? g_ranked_perf_cpus[1] : -1,
-         g_ranked_perf_cpus.size() > 2 ? g_ranked_perf_cpus[2] : -1,
-         g_ranked_perf_cpus.size() > 3 ? g_ranked_perf_cpus[3] : -1);
+    LOGI("CPU rank refreshed: %d total, %d active unthrottled big cores (top_live=%lldkHz); order=[%d(%lld), %d(%lld), %d(%lld), %d(%lld), %d(%lld), %d(%lld)]",
+         n_cpus, g_detected_big_core_count, top_big_live_freq,
+         cores.size() > 0 ? cores[0].id : -1, cores.size() > 0 ? cores[0].live_max_freq_khz / 1000 : 0,
+         cores.size() > 1 ? cores[1].id : -1, cores.size() > 1 ? cores[1].live_max_freq_khz / 1000 : 0,
+         cores.size() > 2 ? cores[2].id : -1, cores.size() > 2 ? cores[2].live_max_freq_khz / 1000 : 0,
+         cores.size() > 3 ? cores[3].id : -1, cores.size() > 3 ? cores[3].live_max_freq_khz / 1000 : 0,
+         cores.size() > 4 ? cores[4].id : -1, cores.size() > 4 ? cores[4].live_max_freq_khz / 1000 : 0,
+         cores.size() > 5 ? cores[5].id : -1, cores.size() > 5 ? cores[5].live_max_freq_khz / 1000 : 0);
 }
 
 static long long detectTotalDeviceRamBytes() {
@@ -161,6 +204,127 @@ static long long detectTotalDeviceRamBytes() {
         return static_cast<long long>(pages) * static_cast<long long>(page_size);
     }
     return 8LL * 1024LL * 1024LL * 1024LL;
+}
+
+static std::string detectAndroidAppPackageName() {
+    FILE* f = fopen("/proc/self/cmdline", "rb");
+    if (!f) return "com.aline.jier.jier";
+    char buf[256] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (n == 0 || buf[0] == '\0') return "com.aline.jier.jier";
+    std::string pkg(buf);
+    size_t colon = pkg.find(':');
+    if (colon != std::string::npos) {
+        pkg.resize(colon);
+    }
+    return pkg.empty() ? "com.aline.jier.jier" : pkg;
+}
+
+static std::string prepareAndroidRepackCachePrefix(
+        const std::string& model_path,
+        long long file_bytes,
+        const struct stat& st,
+        const std::string& backend_tag) {
+    const std::string pkg = detectAndroidAppPackageName();
+    std::string base_dir = "/data/user/0/" + pkg + "/no_backup";
+    struct stat dir_st{};
+    if (stat(base_dir.c_str(), &dir_st) != 0) {
+        mkdir(base_dir.c_str(), 0700);
+        if (stat(base_dir.c_str(), &dir_st) != 0) {
+            base_dir = "/data/data/" + pkg + "/no_backup";
+            mkdir(base_dir.c_str(), 0700);
+        }
+    }
+    const std::string cache_dir = base_dir + "/repack_cache";
+    mkdir(cache_dir.c_str(), 0700);
+    if (stat(cache_dir.c_str(), &dir_st) != 0) {
+        return "";
+    }
+
+    auto fnvMix = [](uint64_t h, const void* data, size_t len) -> uint64_t {
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < len; i++) {
+            h ^= static_cast<uint64_t>(p[i]);
+            h *= 1099511628211ULL;
+        }
+        return h;
+    };
+    uint64_t hash = 14695981039346656037ULL;
+    hash = fnvMix(hash, model_path.data(), model_path.size());
+    hash = fnvMix(hash, &file_bytes, sizeof(file_bytes));
+    hash = fnvMix(hash, &st.st_mtim.tv_sec, sizeof(st.st_mtim.tv_sec));
+    hash = fnvMix(hash, &st.st_mtim.tv_nsec, sizeof(st.st_mtim.tv_nsec));
+    hash = fnvMix(hash, backend_tag.data(), backend_tag.size());
+    const char* ver_tag = "rpk_v2_armv8";
+    hash = fnvMix(hash, ver_tag, strlen(ver_tag));
+
+    char hex[32] = {0};
+    snprintf(hex, sizeof(hex), "rpk_%016llx", static_cast<unsigned long long>(hash));
+    const std::string prefix_name(hex);
+
+    bool has_existing_ok = false;
+    DIR* d = opendir(cache_dir.c_str());
+    if (d != nullptr) {
+        struct dirent* ent = nullptr;
+        while ((ent = readdir(d)) != nullptr) {
+            const std::string name(ent->d_name);
+            if (name == "." || name == "..") continue;
+            if (name.rfind(prefix_name, 0) == 0) {
+                if (name.size() > 3 && name.substr(name.size() - 3) == ".ok") {
+                    has_existing_ok = true;
+                }
+            } else if (name.rfind("rpk_", 0) == 0) {
+                // Auto-clean stale repack cache from previous model versions
+                std::string old_path = cache_dir + "/" + name;
+                unlink(old_path.c_str());
+            }
+        }
+        closedir(d);
+    }
+
+    if (!has_existing_ok) {
+        struct statvfs vfs{};
+        if (statvfs(cache_dir.c_str(), &vfs) == 0) {
+            const uint64_t avail_bytes = static_cast<uint64_t>(vfs.f_bavail) * static_cast<uint64_t>(vfs.f_frsize);
+            const uint64_t needed_bytes = static_cast<uint64_t>(std::max(512LL * 1024LL * 1024LL, (file_bytes * 68LL) / 100LL));
+            if (avail_bytes < needed_bytes) {
+                LOGI("Skipping file-backed CPU_REPACK cache: avail=%lluMB < needed=%lluMB",
+                     static_cast<unsigned long long>(avail_bytes / (1024ULL * 1024ULL)),
+                     static_cast<unsigned long long>(needed_bytes / (1024ULL * 1024ULL)));
+                return "";
+            }
+        }
+    }
+
+    return cache_dir + "/" + prefix_name;
+}
+
+static void commitAndroidRepackCacheIfPending() {
+    const char* ok_path = getenv("GGML_ANDROID_REPACK_PENDING_OK");
+    const char* sz_str  = getenv("GGML_ANDROID_REPACK_PENDING_SIZE");
+    if (ok_path != nullptr && ok_path[0] != '\0' && sz_str != nullptr && sz_str[0] != '\0') {
+        struct OkHdr {
+            uint64_t magic;
+            uint64_t byte_size;
+        } hdr { 0x52504B314A495A02ULL, static_cast<uint64_t>(strtoull(sz_str, nullptr, 10)) };
+        if (hdr.byte_size > 0) {
+            int fd = open(ok_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            if (fd >= 0) {
+                ssize_t written = write(fd, &hdr, sizeof(hdr));
+                fsync(fd);
+                close(fd);
+                if (written == static_cast<ssize_t>(sizeof(hdr))) {
+                    LOGI("Committed file-backed CPU_REPACK cache (%lluMB): %s",
+                         static_cast<unsigned long long>(hdr.byte_size / (1024ULL * 1024ULL)), ok_path);
+                } else {
+                    unlink(ok_path);
+                }
+            }
+        }
+    }
+    unsetenv("GGML_ANDROID_REPACK_PENDING_OK");
+    unsetenv("GGML_ANDROID_REPACK_PENDING_SIZE");
 }
 
 static void destroyPersistentThreadpools() {
@@ -500,6 +664,8 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeDetectGpu(
 
 static std::string g_active_backend_desc;
 static std::string g_last_perf_summary;
+static bool g_has_vulkan_gpu = false;
+static size_t g_vulkan_total_bytes = 0;
 
 static void ensureGgmlBackendsLoaded() {
     if (ggml_backend_reg_count() > 0) {
@@ -521,16 +687,42 @@ static void ensureGgmlBackendsLoaded() {
     ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (cpu_dev) {
         const char* desc = ggml_backend_dev_description(cpu_dev);
-        g_active_backend_desc = desc ? desc : "";
+        g_active_backend_desc = desc ? desc : "CPU";
         ggml_backend_reg_t cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
         if (cpu_reg) {
             g_threadpool_new_fn = reinterpret_cast<ggml_threadpool_new_fn_t>(
                 ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_new"));
             g_threadpool_free_fn = reinterpret_cast<ggml_threadpool_free_fn_t>(
                 ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_free"));
+            g_threadpool_pause_fn = reinterpret_cast<ggml_threadpool_pause_fn_t>(
+                ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_pause"));
+            if (g_threadpool_new_fn != nullptr) {
+                Dl_info cpu_dl{};
+                if (dladdr(reinterpret_cast<const void*>(g_threadpool_new_fn), &cpu_dl) != 0 && cpu_dl.dli_fname) {
+                    std::string cpath(cpu_dl.dli_fname);
+                    size_t cslash = cpath.find_last_of('/');
+                    std::string cbase = (cslash != std::string::npos) ? cpath.substr(cslash + 1) : cpath;
+                    g_active_backend_desc += " [" + cbase + "]";
+                }
+            }
         }
         LOGI("Active CPU backend: %s (threadpool_api=%d)",
              g_active_backend_desc.c_str(), g_threadpool_new_fn != nullptr ? 1 : 0);
+    }
+    ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!gpu_dev) {
+        gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+    }
+    if (gpu_dev) {
+        const char* gdesc = ggml_backend_dev_description(gpu_dev);
+        size_t free_b = 0, total_b = 0;
+        ggml_backend_dev_memory(gpu_dev, &free_b, &total_b);
+        g_has_vulkan_gpu = true;
+        g_vulkan_total_bytes = total_b;
+        std::string gpu_label = gdesc ? gdesc : "Vulkan GPU";
+        g_active_backend_desc = gpu_label + " (Vulkan GPU) + " + g_active_backend_desc;
+        LOGI("Active Vulkan GPU backend: '%s' (free=%zuMB, total=%zuMB)",
+             gpu_label.c_str(), free_b / (1024 * 1024), total_b / (1024 * 1024));
     }
     detectRankedBigLittleCores();
 }
@@ -558,6 +750,7 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeLoadModel(
     
     std::lock_guard<std::mutex> lock(g_jni_mutex);
     ensureGgmlBackendsLoaded();
+    detectRankedBigLittleCores(/*force_refresh=*/true);
     destroyPersistentThreadpools();
     if (g_sampler) { llama_sampler_free(g_sampler); g_sampler = nullptr; }
     if (g_ctx) { llama_free(g_ctx); g_ctx = nullptr; }
@@ -565,73 +758,144 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeLoadModel(
     g_vocab = nullptr;
     g_n_past = 0;
     g_cached_tokens.clear();
+
+    // Pin loader thread onto fastest unthrottled cores during repacking too!
+#if defined(__linux__)
+    cpu_set_t prev_load_mask;
+    CPU_ZERO(&prev_load_mask);
+    const bool saved_load_affinity = (sched_getaffinity(0, sizeof(cpu_set_t), &prev_load_mask) == 0);
+    if (!g_ranked_perf_cpus.empty()) {
+        cpu_set_t load_mask;
+        CPU_ZERO(&load_mask);
+        const int pin_count = std::min(static_cast<int>(g_ranked_perf_cpus.size()), std::max(2, g_detected_big_core_count));
+        for (int i = 0; i < pin_count; i++) {
+            CPU_SET(g_ranked_perf_cpus[static_cast<size_t>(i)], &load_mask);
+        }
+        sched_setaffinity(0, sizeof(cpu_set_t), &load_mask);
+    }
+    struct LoadAffinityGuard {
+        bool active;
+        cpu_set_t mask;
+        ~LoadAffinityGuard() { if (active) sched_setaffinity(0, sizeof(cpu_set_t), &mask); }
+    } load_affinity_guard{saved_load_affinity, prev_load_mask};
+#endif
+
+    const auto load_start = std::chrono::steady_clock::now();
     const char* model_path = env->GetStringUTFChars(path, nullptr);
     struct stat st{};
     long long file_bytes = (stat(model_path, &st) == 0) ? static_cast<long long>(st.st_size) : 0LL;
     const long long total_ram = detectTotalDeviceRamBytes();
-    // Enable CPU_REPACK / KleidiAI extra buffer types (ARM64 i8mm/dotprod interleaved GEMM/GEMV)
-    // whenever device RAM comfortably holds repacked matmul weights (~1.1GB for E2B, ~2.2GB for E4B;
-    // Gemma 4's ~1.7GB PLE lookup tables remain zero-copy mmap-ed on disk).
-    const long long min_ram_for_repack = (file_bytes >= 4000000000LL)
+    std::string model_path_copy(model_path);
+    env->ReleaseStringUTFChars(path, model_path);
+
+    // Back CPU_REPACK (ARMv8.6 i8mm q4_K_8x8 / dotprod q4_K_8x4) with a file-backed MAP_SHARED RssFile cache:
+    // ColorOS/Android ZRAM swaps anonymous heap > 2.0GB (RssAnon), whereas file-backed RssFile stays 100% resident
+    // in physical LPDDR5X RAM with ~0MB VmSwap AND subsequent cold launches load pre-repacked weights in <0.5s!
+    const std::string repack_cache_prefix = (file_bytes > 0)
+        ? prepareAndroidRepackCachePrefix(model_path_copy, file_bytes, st, g_active_backend_desc)
+        : "";
+    if (!repack_cache_prefix.empty()) {
+        setenv("GGML_ANDROID_REPACK_CACHE_PREFIX", repack_cache_prefix.c_str(), 1);
+    } else {
+        unsetenv("GGML_ANDROID_REPACK_CACHE_PREFIX");
+    }
+    unsetenv("GGML_ANDROID_REPACK_PENDING_OK");
+    unsetenv("GGML_ANDROID_REPACK_PENDING_SIZE");
+    setenv("GGML_ANDROID_REPACK_CACHE_HIT", "0", 1);
+
+    const long long min_ram_for_repack = !repack_cache_prefix.empty()
         ? (7200LL * 1024LL * 1024LL)
-        : (5000LL * 1024LL * 1024LL);
+        : ((file_bytes >= 3500000000LL) ? (15000LL * 1024LL * 1024LL) : (11500LL * 1024LL * 1024LL));
     const bool enable_repack_bufts = total_ram >= min_ram_for_repack;
 
+    // Leave at least 1 big core free on 8-core SoCs so OS/UI/FUSE MediaProvider never preempts a ggml_barrier worker!
+    const int32_t max_big_decode = (g_detected_big_core_count >= 7) ? 7 : 6;
     const int32_t effective_decode_threads = (g_detected_big_core_count >= 2)
-        ? std::max(static_cast<int32_t>(n_threads), std::min(6, g_detected_big_core_count))
+        ? std::min(max_big_decode, g_detected_big_core_count)
         : static_cast<int32_t>(n_threads);
-    const int32_t effective_batch_threads = std::max(
-        effective_decode_threads,
-        static_cast<int32_t>(n_threads_batch > 0 ? n_threads_batch : effective_decode_threads)
-    );
+    const int32_t effective_batch_threads = (g_detected_big_core_count >= 4)
+        ? std::max(effective_decode_threads, std::min(8, g_detected_big_core_count))
+        : std::max(effective_decode_threads, static_cast<int32_t>(n_threads_batch > 0 ? n_threads_batch : effective_decode_threads));
 
-    LOGI("Loading model: %s (size=%lld, ram=%lldMB, decodeThreads=%d, batchThreads=%d, extraBufts=%d)",
-         model_path, file_bytes, total_ram / (1024LL * 1024LL),
-         effective_decode_threads, effective_batch_threads,
-         enable_repack_bufts ? 1 : 0);
+    // Prefer file-backed ARMv8.6 i8mm / multi-big-core CPU_REPACK over mobile UMA Vulkan when repack cache is active:
+    // Mobile Adreno UMA shares the same LPDDR5X bus while requiring ~9 KGSL submits/token (~10 tok/s), whereas
+    // file-backed CPU_REPACK runs bit-exact IEEE-754 + i8mm vmmlaq_s32 directly out of RssFile RAM with zero swap!
+    std::vector<int32_t> gpu_layer_candidates;
+    if (!enable_repack_bufts && n_gpu_layers > 0 && g_has_vulkan_gpu) {
+        gpu_layer_candidates.push_back(static_cast<int32_t>(n_gpu_layers));
+    }
+    gpu_layer_candidates.push_back(0);
 
-    llama_model_params model_params = llama_model_default_params();
-    model_params.n_gpu_layers = n_gpu_layers;
-    model_params.use_mmap = true;
-    model_params.use_extra_bufts = enable_repack_bufts;
-    
-    // Load model
-    g_model = llama_model_load_from_file(model_path, model_params);
-    env->ReleaseStringUTFChars(path, model_path);
-    
-    if (!g_model) {
-        LOGE("Failed to load model");
+    const uint32_t tuned_ctx = (file_bytes >= 4000000000LL && ctx_size > 1536) ? 1536U : static_cast<uint32_t>(ctx_size);
+    int32_t active_ngl = 0;
+
+    for (int32_t try_ngl : gpu_layer_candidates) {
+        LOGI("Loading model: %s (size=%lldMB, ram=%lldMB, backend='%s', tryGpuLayers=%d, decodeThreads=%d, batchThreads=%d, extraBufts=%d)",
+             model_path_copy.c_str(), file_bytes / (1024LL * 1024LL), total_ram / (1024LL * 1024LL),
+             g_active_backend_desc.c_str(), try_ngl, effective_decode_threads, effective_batch_threads,
+             enable_repack_bufts ? 1 : 0);
+
+        ggml_backend_dev_t cpu_only_devs[2] = {
+            ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU),
+            nullptr
+        };
+        llama_model_params model_params = llama_model_default_params();
+        model_params.n_gpu_layers = try_ngl;
+        model_params.use_mmap = true;
+        model_params.use_extra_bufts = enable_repack_bufts;
+        if (try_ngl == 0 && cpu_only_devs[0] != nullptr) {
+            model_params.devices = cpu_only_devs;
+        }
+
+        g_model = llama_model_load_from_file(model_path_copy.c_str(), model_params);
+        if (!g_model) {
+            LOGE("llama_model_load_from_file failed with n_gpu_layers=%d, trying fallback...", try_ngl);
+            continue;
+        }
+
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx = tuned_ctx;
+        ctx_params.n_threads = effective_decode_threads;
+        ctx_params.n_threads_batch = effective_batch_threads;
+        ctx_params.n_batch = 512;
+        ctx_params.n_ubatch = 512;
+        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        if (try_ngl == 0) {
+            ctx_params.op_offload = false;
+        }
+        ctx_params.no_perf = true;
+
+        g_ctx = llama_init_from_model(g_model, ctx_params);
+        if (!g_ctx) {
+            LOGE("llama_init_from_model failed with n_gpu_layers=%d, trying fallback...", try_ngl);
+            llama_model_free(g_model);
+            g_model = nullptr;
+            continue;
+        }
+        active_ngl = try_ngl;
+        commitAndroidRepackCacheIfPending();
+        const char* hit_env = getenv("GGML_ANDROID_REPACK_CACHE_HIT");
+        LOGI("CPU_REPACK cache status: enabled=%d, hit=%s, prefix='%s'",
+             enable_repack_bufts ? 1 : 0,
+             (hit_env != nullptr ? hit_env : "0"),
+             repack_cache_prefix.c_str());
+        break;
+    }
+
+    if (!g_model || !g_ctx) {
+        LOGE("Failed to load model / create context across all fallbacks");
+        if (g_model) { llama_model_free(g_model); g_model = nullptr; }
         jclass exception = env->FindClass("java/lang/RuntimeException");
         env->ThrowNew(exception, "Failed to load model");
         return;
     }
-
-    // Context parameters tuned for ARM64 big.LITTLE:
-    // - persistent threadpool keeps worker threads warm on Big + Prime cores (zero per-token pthread_create/join!)
-    llama_context_params ctx_params = llama_context_default_params();
-    ctx_params.n_ctx = static_cast<uint32_t>(ctx_size);
-    ctx_params.n_threads = effective_decode_threads;
-    ctx_params.n_threads_batch = effective_batch_threads;
-    ctx_params.n_batch = 512;
-    ctx_params.n_ubatch = 512;
-    ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
-    ctx_params.no_perf = true;
-
-    // Create context (using new API)
-    g_ctx = llama_init_from_model(g_model, ctx_params);
-    if (!g_ctx) {
-        llama_model_free(g_model);
-        g_model = nullptr;
-        jclass exception = env->FindClass("java/lang/RuntimeException");
-        env->ThrowNew(exception, "Failed to create context");
-        return;
-    }
+    LOGI("Context initialized with n_gpu_layers=%d, n_ctx=%u", active_ngl, tuned_ctx);
 
     // Attach persistent Big/Prime-pinned ggml threadpools so ggml never falls back to disposable_threadpool per token!
     if (g_threadpool_new_fn != nullptr) {
         struct ggml_threadpool_params tp_decode = ggml_threadpool_params_default(effective_decode_threads);
         tp_decode.prio = GGML_SCHED_PRIO_HIGH;
-        tp_decode.poll = 50;
+        tp_decode.poll = 35;
         if (static_cast<int>(g_ranked_perf_cpus.size()) >= effective_decode_threads) {
             memset(tp_decode.cpumask, 0, sizeof(tp_decode.cpumask));
             for (int i = 0; i < effective_decode_threads; i++) {
@@ -665,6 +929,12 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeLoadModel(
 
         if (g_threadpool != nullptr) {
             llama_attach_threadpool(g_ctx, g_threadpool, g_threadpool_batch ? g_threadpool_batch : g_threadpool);
+            if (g_threadpool_pause_fn != nullptr) {
+                g_threadpool_pause_fn(g_threadpool);
+                if (g_threadpool_batch != nullptr && g_threadpool_batch != g_threadpool) {
+                    g_threadpool_pause_fn(g_threadpool_batch);
+                }
+            }
             LOGI("Attached persistent big-core threadpool (decode=%d, batch=%d, strict_cpu=%d)",
                  effective_decode_threads, effective_batch_threads, tp_decode.strict_cpu ? 1 : 0);
         }
@@ -703,7 +973,14 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeLoadModel(
         env->DeleteLocalRef(callbackClass);
     }
 
-    LOGI("Model loaded successfully");
+    const auto load_end = std::chrono::steady_clock::now();
+    const double load_sec = std::chrono::duration<double>(load_end - load_start).count();
+    LOGI("Model loaded in %.2fs (VmRSS=%lldMB, RssAnon=%lldMB, RssFile=%lldMB, VmSwap=%lldMB)",
+         load_sec,
+         readProcSelfStatusKb("VmRSS:") / 1024LL,
+         readProcSelfStatusKb("RssAnon:") / 1024LL,
+         readProcSelfStatusKb("RssFile:") / 1024LL,
+         readProcSelfStatusKb("VmSwap:") / 1024LL);
 }
 
 static jobject g_token_callback = nullptr;
@@ -722,23 +999,16 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeGenerate(
     // Pin Thread 0 (the calling Dispatchers.IO / Service thread) onto the Big/Prime cluster during active inference
     // so it never stalls the ggml barrier on a Little core, and restore its original mask on scope exit.
 #if defined(__linux__)
+    // Save caller thread's original CPU affinity so ggml_graph_compute's 1-to-1 workers[0] pinning
+    // does not remain permanently locked onto a single CPU core after JNI returns to Kotlin Dispatchers.IO.
     cpu_set_t prev_cpu_mask;
     CPU_ZERO(&prev_cpu_mask);
     const bool saved_prev_affinity = (sched_getaffinity(0, sizeof(cpu_set_t), &prev_cpu_mask) == 0);
-    if (!g_ranked_perf_cpus.empty()) {
-        cpu_set_t perf_mask;
-        CPU_ZERO(&perf_mask);
-        const int pin_count = std::min(static_cast<int>(g_ranked_perf_cpus.size()), std::max(2, g_detected_big_core_count));
-        for (int i = 0; i < pin_count; i++) {
-            CPU_SET(g_ranked_perf_cpus[static_cast<size_t>(i)], &perf_mask);
-        }
-        sched_setaffinity(0, sizeof(cpu_set_t), &perf_mask);
-        setpriority(PRIO_PROCESS, 0, -8);
-    }
     struct ThreadAffinityRestoreGuard {
         bool active;
         cpu_set_t mask;
         ~ThreadAffinityRestoreGuard() {
+            setpriority(PRIO_PROCESS, 0, 0);
             if (active) {
                 sched_setaffinity(0, sizeof(cpu_set_t), &mask);
             }
@@ -828,8 +1098,9 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeGenerate(
     }
     const int reused_prefix_tokens = common;
 
-    // Process only uncached suffix tokens[common .. tokens.size()) in batches
-    const int max_batch_size = 512;
+    // Process only uncached suffix tokens[common .. tokens.size()) in batches capped to llama_n_batch(g_ctx)
+    const int ctx_n_batch = static_cast<int>(llama_n_batch(g_ctx));
+    const int max_batch_size = (ctx_n_batch > 0) ? std::min(512, ctx_n_batch) : 256;
     int tokens_processed = common;
     const int new_prompt_tokens = (int)tokens.size() - common;
 
@@ -1035,6 +1306,11 @@ Java_com_aline_jier_jier_ai_LlamaJniBridge_nativeGenerate(
         g_last_perf_summary = perf_buf;
     }
     LOGI("Generation loop finished: %d tokens in %.2fs (%.1f t/s)", generated_tokens, gen_sec, gen_tps);
+
+    if (g_threadpool_pause_fn != nullptr) {
+        if (g_threadpool != nullptr) g_threadpool_pause_fn(g_threadpool);
+        if (g_threadpool_batch != nullptr && g_threadpool_batch != g_threadpool) g_threadpool_pause_fn(g_threadpool_batch);
+    }
 
     if (g_token_callback != nullptr) {
         env->DeleteGlobalRef(g_token_callback);

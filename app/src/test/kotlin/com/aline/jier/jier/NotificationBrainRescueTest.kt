@@ -118,4 +118,114 @@ class NotificationBrainRescueTest {
         )
         assertNull(rejected)
     }
+
+    @Test
+    fun `meituan and jd vertical services classify accurately instead of collapsing into generic food`() {
+        val book = com.aline.jier.jier.model.LedgerBook()
+        fun cap(merchant: String, body: String, type: String = "expense") = LedgerCapture(
+            id = "c-$merchant",
+            title = merchant,
+            merchant = merchant,
+            counterpartyName = "",
+            itemName = "",
+            rawBody = body,
+            scenario = "merchantPayment",
+            detailSummary = body,
+            amount = 25.0,
+            currency = "CNY",
+            entryType = type,
+            channel = "wechatPay",
+            source = "wechat",
+            capturedAt = "2026-12-19T06:00:00Z",
+            postedAtMillis = 1_766_124_000_000L,
+            confidence = 0.9,
+            defaultCategoryId = "daily",
+            profileId = 0,
+            mergeKey = "",
+            relatedSources = emptyList(),
+        )
+
+        val ride = com.aline.jier.jier.engine.ClassificationEngine.ruleVerdictForCapture(
+            cap("美团打车", "微信支付 美团打车 扣款 18.50元"), book
+        )
+        assertEquals("mobility", ride.categoryId)
+        assertTrue(ride.confident)
+
+        val pharma = com.aline.jier.jier.engine.ClassificationEngine.ruleVerdictForCapture(
+            cap("美团买药", "微信支付 美团买药 扣款 32.00元"), book
+        )
+        assertEquals("health", pharma.categoryId)
+        assertTrue(pharma.confident)
+
+        val jdHealth = com.aline.jier.jier.engine.ClassificationEngine.ruleVerdictForCapture(
+            cap("京东大药房", "京东支付 京东大药房 45.00元"), book
+        )
+        assertEquals("health", jdHealth.categoryId)
+        assertTrue(jdHealth.confident)
+
+        val hotel = com.aline.jier.jier.engine.ClassificationEngine.ruleVerdictForCapture(
+            cap("美团", "美团酒店预订 支付 299.00元"), book
+        )
+        assertEquals("travel", hotel.categoryId)
+
+        val waimai = com.aline.jier.jier.engine.ClassificationEngine.ruleVerdictForCapture(
+            cap("美团外卖", "美团外卖 支付 24.00元"), book
+        )
+        assertEquals("food", waimai.categoryId)
+        assertTrue(waimai.confident)
+
+        // Bare multi-category platform stays non-confident so Gemma 4 Brain inspects context
+        assertTrue(com.aline.jier.jier.engine.MerchantCanonicalizer.isMultiCategoryPlatform("美团"))
+        assertTrue(com.aline.jier.jier.engine.MerchantCanonicalizer.isMultiCategoryPlatform("淘宝"))
+        assertFalse(com.aline.jier.jier.engine.MerchantCanonicalizer.isMultiCategoryPlatform("霸王茶姬"))
+
+        val grid = com.aline.jier.jier.engine.ClassificationEngine.ruleVerdictForCapture(
+            cap("国家电网", "支付宝 网上国网电费缴纳 120.00元"), book
+        )
+        assertEquals("housing", grid.categoryId)
+        assertTrue(grid.confident)
+    }
+
+    @Test
+    fun `brain json parser enforces income vs expense category safety and supports custom categories`() {
+        val customCat = com.aline.jier.jier.model.CustomCategory(
+            id = "custom_coffee",
+            name = "精品咖啡",
+            type = EntryType.expense,
+        )
+        val settings = com.aline.jier.jier.model.VaultSettings(customCategories = listOf(customCat))
+
+        // Non-refund income notification must reject an expense category hallucination
+        val wrongIncomeCat = org.json.JSONObject("""{"tx":true,"t":"收款到账","m":"客户","c":"餐饮"}""")
+        assertNull(
+            AiNotificationBrain.jsonToAiCaptureFields(
+                obj = wrongIncomeCat,
+                expectedType = EntryType.income,
+                isRefundHint = false,
+                settings = settings,
+            )
+        )
+
+        // Valid income category succeeds
+        val validSalary = org.json.JSONObject("""{"tx":true,"t":"12月工资","m":"公司代发","c":"工资"}""")
+        val parsedSalary = AiNotificationBrain.jsonToAiCaptureFields(
+            obj = validSalary,
+            expectedType = EntryType.income,
+            isRefundHint = false,
+            settings = settings,
+        )
+        assertNotNull(parsedSalary)
+        assertEquals("salary", parsedSalary!!.categoryId)
+
+        // Refund (income entry with isRefundHint = true) properly accepts original expense category
+        val validRefund = org.json.JSONObject("""{"tx":true,"t":"瑞幸退款","m":"瑞幸咖啡","c":"精品咖啡"}""")
+        val parsedRefund = AiNotificationBrain.jsonToAiCaptureFields(
+            obj = validRefund,
+            expectedType = EntryType.income,
+            isRefundHint = true,
+            settings = settings,
+        )
+        assertNotNull(parsedRefund)
+        assertEquals("custom_coffee", parsedRefund!!.categoryId)
+    }
 }

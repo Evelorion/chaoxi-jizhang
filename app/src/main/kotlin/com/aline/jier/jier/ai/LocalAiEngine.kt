@@ -154,7 +154,7 @@ private object NativeInferenceRuntime {
     fun scheduleIdleRelease() {
         idleJob?.cancel()
         idleJob = scope.launch {
-            delay(10 * 60_000L)
+            delay(20 * 60_000L)
             if (!generating.get()) {
                 mutex.withLock {
                     if (!generating.get()) releaseLocked()
@@ -233,6 +233,20 @@ class LocalAiEngine(private val context: Context) {
     fun warmUp(settings: VaultSettings) {
         if (!LlamaJniBridge.nativeLibAvailable) return
         val model = activeChatModel(settings)
+        warmUpModelInternal(model)
+    }
+
+    /**
+     * 应用冷启动时（甚至在指纹/口令解锁界面期间）后台静默预热已安装的公共 GGUF 模型权重（零触碰加密账本）：
+     * 预先完成 GGUF 零拷贝挂载、CPU_REPACK 权重重排及系统前缀 KV 缓存预填，消除首次提问时的模型冷加载等待。
+     */
+    fun warmUpBestInstalledModel() {
+        if (!LlamaJniBridge.nativeLibAvailable) return
+        val model = installedModels().maxByOrNull { it.byteSize } ?: return
+        warmUpModelInternal(model)
+    }
+
+    private fun warmUpModelInternal(model: LocalAiModel) {
         val path = resolvedModelPath(model) ?: return
         if (NativeInferenceRuntime.generating.get() || NativeInferenceRuntime.loadedModelPath == path) {
             if (NativeInferenceRuntime.loadedModelPath == path) {
@@ -262,10 +276,35 @@ class LocalAiEngine(private val context: Context) {
                         nThreads = decodeThreads,
                         nThreadsBatch = batchThreads,
                         ctxSize = ctxSize,
-                        nGpuLayers = 0L,
+                        nGpuLayers = 99L,
                         progressCallback = {},
                     )
                     NativeInferenceRuntime.loadedModelPath = path
+                    // 2-token pass faults in active mmap pages & pre-computes shared system KV prefix
+                    val pageInPrompt = buildGemmaPrompt(
+                        systemPrompt = "你是「知账」本地隐私记账助手。",
+                        userPrompt = "好",
+                        noThink = true,
+                    )
+                    LlamaJniBridge.nativeGenerate(
+                        prompt = pageInPrompt,
+                        maxTokens = 2L,
+                        temperature = 0.0,
+                        topP = 0.9,
+                        topK = 32L,
+                        minP = 0.05,
+                        typicalP = 1.0,
+                        repeatPenalty = 1.0,
+                        frequencyPenalty = 0.0,
+                        presencePenalty = 0.0,
+                        repeatLastN = 32L,
+                        mirostat = 0L,
+                        mirostatTau = 5.0,
+                        mirostatEta = 0.1,
+                        seed = 42L,
+                        penalizeNewline = false,
+                        tokenCallback = {},
+                    )
                 }.onFailure {
                     NativeInferenceRuntime.releaseLocked()
                 }
@@ -508,7 +547,7 @@ class LocalAiEngine(private val context: Context) {
                         nThreads = decodeThreads,
                         nThreadsBatch = batchThreads,
                         ctxSize = ctxSize,
-                        nGpuLayers = 0L,
+                        nGpuLayers = 99L,
                         progressCallback = {},
                     )
                     NativeInferenceRuntime.loadedModelPath = path

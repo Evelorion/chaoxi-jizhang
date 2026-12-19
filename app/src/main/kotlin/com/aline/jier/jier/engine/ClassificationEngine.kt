@@ -65,19 +65,50 @@ object ClassificationEngine {
         return maxOf(BASE_MERGE_WINDOW_MS, learned)
     }
 
-    private val categoryKeywords = mapOf(
-        "food" to listOf("餐", "饭", "奶茶", "咖啡", "麦当劳", "肯德基", "星巴克", "瑞幸", "喜茶", "奈雪", "美团", "饿了么", "海底捞", "食堂", "水果", "外卖", "超市", "盒马"),
-        "mobility" to listOf("滴滴", "高德", "打车", "地铁", "公交", "高铁", "火车", "机票", "停车", "加油", "中石化", "中石油", "高速", "ETC", "哈啰", "单车"),
-        "shopping" to listOf("淘宝", "天猫", "京东", "拼多多", "闲鱼", "百货", "服饰", "鞋", "数码", "日用品", "快递"),
-        "housing" to listOf("房租", "水费", "电费", "燃气", "物业", "宽带", "话费", "联通", "移动", "电信"),
-        "health" to listOf("医院", "药店", "药房", "诊所", "挂号", "体检", "牙科", "医疗"),
-        "education" to listOf("书店", "课程", "教育", "培训", "学费", "考试", "报名", "得到", "知乎"),
-        "entertainment" to listOf("电影", "影院", "游戏", "Steam", "网易云", "QQ音乐", "爱奇艺", "腾讯视频", "哔哩哔哩", "KTV"),
-        "digital" to listOf("云服务", "iCloud", "Apple", "App Store", "Google Play", "会员", "服务器", "域名", "AI"),
-        "fitness" to listOf("健身", "瑜伽", "游泳", "球馆", "迪卡侬", "运动"),
+    // Specific verticals are ordered BEFORE generic food/shopping so "美团打车/美团买药/美团酒店/美团电影" hit the exact vertical first!
+    private val categoryKeywords: List<Pair<String, List<String>>> = listOf(
+        "health" to listOf("美团买药", "京东健康", "京东大药房", "医院", "药店", "药房", "诊所", "挂号", "体检", "牙科", "医疗", "医保"),
+        "mobility" to listOf("滴滴", "高德打车", "美团打车", "美团单车", "曹操出行", "t3出行", "哈啰", "单车", "打车", "网约车", "地铁", "港铁", "八达通", "公交", "高铁", "火车", "12306", "机票", "航空", "停车", "加油", "中石化", "中石油", "特来电", "星星充电", "充电桩", "高速", "etc"),
+        "travel" to listOf("酒店", "民宿", "携程", "去哪儿", "飞猪", "景区", "门票", "度假"),
+        "housing" to listOf("房租", "水费", "自来水", "电费", "国家电网", "网上国网", "南方电网", "燃气", "物业", "宽带", "话费", "中国移动", "中国联通", "中国电信", "联通", "电信"),
+        "entertainment" to listOf("电影", "影院", "游戏", "steam", "网易云", "qq音乐", "爱奇艺", "腾讯视频", "优酷", "哔哩哔哩", "ktv", "密室", "剧本杀"),
+        "digital" to listOf("云服务", "icloud", "apple", "app store", "google play", "自动续费", "会员", "服务器", "域名", "chatgpt", "claude"),
+        "fitness" to listOf("健身", "瑜伽", "游泳", "球馆", "羽毛球", "网球", "迪卡侬", "运动"),
         "pets" to listOf("宠物", "猫粮", "狗粮", "猫砂", "宠物医院"),
-        "travel" to listOf("酒店", "民宿", "携程", "去哪儿", "飞猪", "景区", "门票"),
+        "education" to listOf("书店", "课程", "教育", "培训", "学费", "考试", "报名", "得到", "知乎"),
         "family" to listOf("母婴", "亲子", "家政", "父母", "孩子", "宝宝"),
+        "food" to listOf("美团外卖", "饿了么", "麦当劳", "肯德基", "汉堡王", "必胜客", "达美乐", "赛百味", "塔斯汀", "萨莉亚", "海底捞", "吉野家", "食其家", "大家乐", "大快活", "太兴", "谭仔", "老乡鸡", "真功夫", "外婆家", "费大厨", "太二", "星巴克", "瑞幸", "库迪", "manner", "tims", "喜茶", "奈雪", "霸王茶姬", "蜜雪冰城", "茶百道", "古茗", "茶颜悦色", "一点点", "好利来", "鲍师傅", "7-eleven", "全家便利", "罗森", "美宜佳", "盒马", "叮咚买菜", "朴朴", "餐", "饭", "奶茶", "咖啡", "食堂", "烧烤", "火锅", "面馆", "粉", "外卖", "水果"),
+        "shopping" to listOf("山姆", "沃尔玛", "开市客", "永辉", "大润发", "胖东来", "百佳", "惠康", "屈臣氏", "万宁", "名创优品", "优衣库", "无印良品", "宜家", "唯品会", "得物", "顺丰", "淘宝", "天猫", "京东", "拼多多", "闲鱼", "百货", "服饰", "鞋", "数码", "日用品", "超市", "快递"),
+    )
+
+    // Single-vertical canonical brands with deterministic categories (<3ms zero-LLM fast path when no cross-app shopping companion exists)
+    private val unambiguousBrandCategories: Map<String, String> = mapOf(
+        "麦当劳" to "food", "肯德基" to "food", "汉堡王" to "food", "必胜客" to "food",
+        "达美乐" to "food", "赛百味" to "food", "塔斯汀" to "food", "萨莉亚" to "food",
+        "海底捞" to "food", "吉野家" to "food", "食其家" to "food", "大家乐" to "food",
+        "大快活" to "food", "太兴" to "food", "谭仔" to "food", "老乡鸡" to "food",
+        "真功夫" to "food", "外婆家" to "food", "费大厨" to "food", "太二酸菜鱼" to "food",
+        "星巴克" to "food", "瑞幸咖啡" to "food", "库迪咖啡" to "food", "Manner咖啡" to "food",
+        "Tims咖啡" to "food", "太平洋咖啡" to "food", "喜茶" to "food", "奈雪的茶" to "food",
+        "霸王茶姬" to "food", "蜜雪冰城" to "food", "茶百道" to "food", "古茗" to "food",
+        "茶颜悦色" to "food", "一点点" to "food", "好利来" to "food", "鲍师傅" to "food",
+        "美团外卖" to "food", "饿了么" to "food", "盒马" to "food", "叮咚买菜" to "food", "朴朴超市" to "food",
+        "7-ELEVEN" to "food", "全家便利店" to "food", "罗森" to "food", "OK便利店" to "food", "美宜佳" to "food",
+        "滴滴出行" to "mobility", "高德打车" to "mobility", "美团打车" to "mobility", "美团单车" to "mobility",
+        "曹操出行" to "mobility", "T3出行" to "mobility", "哈啰出行" to "mobility", "港铁" to "mobility",
+        "八达通" to "mobility", "12306铁路" to "mobility", "中石化" to "mobility", "中石油" to "mobility",
+        "特来电" to "mobility", "星星充电" to "mobility",
+        "美团买药" to "health", "京东健康" to "health",
+        "中国移动" to "housing", "中国联通" to "housing", "中国电信" to "housing",
+        "国家电网" to "housing", "南方电网" to "housing",
+        "山姆/沃尔玛" to "shopping", "开市客" to "shopping", "永辉超市" to "shopping", "大润发" to "shopping",
+        "胖东来" to "shopping", "百佳超市" to "shopping", "惠康超市" to "shopping", "屈臣氏" to "shopping",
+        "万宁" to "shopping", "名创优品" to "shopping", "优衣库" to "shopping", "无印良品" to "shopping",
+        "宜家" to "shopping", "唯品会" to "shopping", "得物" to "shopping", "顺丰速运" to "shopping",
+        "迪卡侬" to "fitness",
+        "携程" to "travel",
+        "Steam" to "entertainment", "哔哩哔哩" to "entertainment",
+        "Apple" to "digital",
     )
 
     fun ruleVerdictForCapture(
@@ -112,13 +143,29 @@ object ClassificationEngine {
             return RuleClassificationVerdict(categoryId = "transfer", confident = true)
         }
         if (capture.entryType == "income") {
-            val cat = when {
-                haystack.contains("工资") || haystack.contains("薪资") -> "salary"
-                haystack.contains("奖金") -> "bonus"
-                haystack.contains("投资") || haystack.contains("分红") || haystack.contains("收益") -> "investment"
-                else -> "salary"
+            if (capture.scenario == "refund" || haystack.contains("退款") || haystack.contains("退回")) {
+                // Refund entry: match original merchant's expense category if recognizable, otherwise fallback cleanly
+                val canonical = MerchantCanonicalizer.canonicalize(capture.merchant, capture.rawBody)
+                unambiguousBrandCategories[canonical]?.let { brandCat ->
+                    return RuleClassificationVerdict(categoryId = brandCat, confident = true)
+                }
             }
-            return RuleClassificationVerdict(categoryId = cat, confident = false)
+            val (cat, isConfident) = when {
+                haystack.contains("工资") || haystack.contains("薪资") || haystack.contains("发薪") || haystack.contains("代发") -> "salary" to true
+                haystack.contains("奖金") || haystack.contains("年终奖") || haystack.contains("报销") || haystack.contains("补贴") -> "bonus" to true
+                haystack.contains("副业") || haystack.contains("兼职") || haystack.contains("劳务") || haystack.contains("稿费") -> "freelance" to true
+                haystack.contains("投资") || haystack.contains("分红") || haystack.contains("理财") || haystack.contains("利息") || haystack.contains("收益") -> "investment" to true
+                else -> "salary" to false
+            }
+            return RuleClassificationVerdict(categoryId = cat, confident = isConfident)
+        }
+
+        val canonicalBrand = MerchantCanonicalizer.canonicalize(capture.merchant, capture.rawBody)
+        unambiguousBrandCategories[canonicalBrand]?.let { brandCat ->
+            return RuleClassificationVerdict(
+                categoryId = brandCat,
+                 confident = true,
+            )
         }
 
         for ((catId, kws) in categoryKeywords) {
